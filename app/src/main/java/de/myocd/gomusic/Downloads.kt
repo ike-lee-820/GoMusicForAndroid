@@ -2,12 +2,16 @@ package de.myocd.gomusic
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -24,9 +28,40 @@ data class DownloadRecord(
     val audio: String = "",
     val cover: String = "",
     val lyric: String = "",
+    /** 26.11.96：yrc 原文文件（yrc 优先；没有 yrc 时为空） */
+    val yrc: String = "",
+    /** 26.11.96：在线查到的网易云 id，播放本地音乐时据此查信息 */
+    val nmId: Long = 0L,
     /** 译文：Download/GoMusic/翻译 下的 JSON 文件（按逻辑行对齐） */
     val trans: String = "",
+    /** 26.11.96：meta 元信息 JSON（yrc/lrc/封面/专辑/歌手/网易云 id） */
     val meta: String = "",
+    val time: Long = 0L,
+)
+
+/**
+ * 26.11.96：下载完成后写入的 meta 元信息。
+ *
+ * yrc 优先（有逐字原文就存原文），lrc 始终保留一份供行级歌词链路读取；
+ * 专辑图片转 webp 后存 [cover]，[coverWebp] 标明转换是否成功；
+ * 专辑名 / 歌手名 / 网易云 id 都来自在线查找（[Netease.onlineSong] /
+ * [Netease.resolveSongId]），播放本地音乐时按 ssid 读这份 meta 即可查信息。
+ */
+@Serializable
+data class DownloadMeta(
+    val ssid: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val nmId: Long = 0L,
+    val quality: String = "",
+    val audioUrl: String = "",
+    val cover: String = "",
+    val coverWebp: Boolean = false,
+    val yrc: String = "",
+    val lrc: String = "",
+    val yrcRef: String = "",
+    val lrcRef: String = "",
     val time: Long = 0L,
 )
 
@@ -204,102 +239,186 @@ object LocalLib {
         else -> null
     }
 
-    /** 下载一首歌：音频 + 封面 + 歌词 + 歌曲信息（meta.json），返回记录 */
+    /** 带 UA / Referer 取封面字节，http 明文先升 https，失败再退原地址 */
+    private fun fetchCoverBytes(raw: String): ByteArray? {
+        val secure = if (raw.startsWith("http://")) "https://" + raw.removePrefix("http://") else raw
+        listOf(secure, raw).distinct().forEach { u ->
+            val b = runCatching {
+                val req = Request.Builder().url(u)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 GoMusic")
+                    .header("Referer", "https://music.163.com/")
+                    .build()
+                Http.client.newCall(req).execute().use { r ->
+                    if (r.isSuccessful) r.body?.bytes() else null
+                }
+            }.getOrNull()
+            if (b != null && b.size > 1024) return b
+        }
+        return null
+    }
+
+    /** 26.11.96：专辑图片转 webp。大图先降采样到 1024 以内，避免解码 OOM */
+    private fun toWebp(bytes: ByteArray): ByteArray? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) sample *= 2
+        val opt = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opt) ?: return@runCatching null
+        val out = ByteArrayOutputStream()
+        val ok = bmp.compress(Bitmap.CompressFormat.WEBP, 90, out)
+        bmp.recycle()
+        out.toByteArray().takeIf { ok && it.isNotEmpty() }
+    }.getOrNull()
+
+    /** 本地音乐（设备音频 / 导入歌单）的 meta 放应用私有目录，不污染公共下载目录 */
+    private fun localMetaFile(ctx: Context, ssid: String) =
+        File(ctx.filesDir, "localmeta_${ssid.hashCode()}.json")
+
+    fun localMeta(ctx: Context, ssid: String): DownloadMeta? = runCatching {
+        val f = localMetaFile(ctx, ssid)
+        if (f.isFile) Http.json.decodeFromString<DownloadMeta>(f.readText()) else null
+    }.getOrNull()
+
+    fun saveLocalMeta(ctx: Context, ssid: String, meta: DownloadMeta) {
+        runCatching { localMetaFile(ctx, ssid).writeText(Http.json.encodeToString(meta)) }
+    }
+
+    /**
+     * 26.11.96：下载一首歌的指定音质，完成后写 meta 元信息。
+     *
+     * 流程：音频（用户选的档位）→ 专辑图片转 webp → yrc（优先）/ lrc →
+     * meta.json（含专辑名、歌手名、在线查到的网易云 id、歌词原文、封面引用）。
+     * 在线查找（resolveSongId / song/detail / lyric/new）全部包了异常兜底，
+     * 任何一步失败都不影响音频落盘，只是 meta 里对应字段为空。
+     */
     fun download(
         ctx: Context,
         song: Song,
         quality: String,
         onProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): DownloadRecord {
-        // 26.11.95：旧曲库源站已移除。网易云歌曲走网易云接口；
-        // 其余歌没有在线详情，封面与歌词只取本地已下载 / 列表里已有的那一份。
-        val nmId = neteaseIdOf(song.ssid)
-        val isNm = nmId != null
-        val d = if (isNm) {
-            SongDetail(song.ssid, runCatching { Netease.lyric(nmId!!) }.getOrDefault(""), song.coverUrl, emptyMap())
-        } else {
-            SongDetail(song.ssid, "", Http.abs(song.coverUrl), emptyMap())
+        val nmId = neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
+        // ① 在线查找信息：本地音乐按「歌名 + 歌手」搜出网易云 id，再取权威详情
+        var resolvedId = nmId ?: 0L
+        if (resolvedId <= 0L) {
+            resolvedId = runCatching { Netease.resolveSongId(song.title, song.artist) }.getOrDefault(0L)
         }
-        // 网易云：取地址并带回**实际拿到的档位**。
-        // 请求 lossless 而歌曲只有 320k 时会一路降档，仍按请求的档位记录的话，
-        // 下载记录里的音质就是假的（存着「无损」实际是 320k），
-        // 离线播放、文件命名、再次判断「是否已下载」都会跟着错。
+        val online = if (resolvedId > 0L)
+            runCatching { Netease.onlineSong(resolvedId) }.getOrNull() else null
+        val info = if (online != null) song.copy(
+            title = song.title.ifBlank { online.title },
+            artist = song.artist.ifBlank { online.artist },
+            album = song.album.ifBlank { online.album },
+            coverUrl = song.coverUrl?.takeIf { it.isNotBlank() } ?: online.coverUrl,
+        ) else song
+
+        // ② 取地址并带回实际拿到的档位（请求 lossless 可能降档到 exhigh）
         var nmReal = quality
-        val url = if (isNm) {
-            val hit = Netease.audioWithLevel(nmId!!, quality)
-                ?: throw java.io.IOException("网易云没有可用音源")
+        val url = if (nmId != null) {
+            val hit = Netease.audioWithLevel(nmId, quality)
+                ?: throw IOException("网易云没有可用音源")
             nmReal = hit.second
             hit.first
-        } else if (d.audio.isEmpty()) {
-            throw java.io.IOException(
+        } else {
+            throw IOException(
                 "没有可用在线音频：旧曲库源站已移除，仅网易云歌曲可下载；本地文件请直接播放"
             )
-        } else {
-            val key = d.audio.keys.minByOrNull { kotlin.math.abs(Http.rank(it) - Http.rank(quality)) }!!
-            d.audio[key]!!.first()
         }
-        // 同一首歌下多个音质时，文件名带上音质，避免后下的把先下的覆盖掉
         val hasOther = qualitiesOf(ctx, song.ssid).isNotEmpty()
         val base = if (hasOther && nmReal.isNotBlank()) {
-            safe("${song.artist} - ${song.title} [$nmReal]")
+            safe("${info.artist} - ${info.title} [$nmReal]")
         } else {
-            safe("${song.artist} - ${song.title}")
+            safe("${info.artist} - ${info.title}")
         }
         val ext = url.substringBefore('?').substringAfterLast('.', "mp3")
             .takeIf { it.length in 2..4 } ?: "mp3"
 
-        // 1. 音频
+        // 1. 音频（用户选择的音质）
         val (au, af) = openOut(ctx, AUDIO_DIR, "$base.$ext", "audio/$ext")
-        val os = stream(ctx, au, af) ?: throw java.io.IOException("无法写入下载目录")
+        val os = stream(ctx, au, af) ?: throw IOException("无法写入下载目录")
         os.use { Http.fetch(url, it, onProgress) }
         finish(ctx, au)
         val audioRef = uriText(au, af)
 
-        // 2. 封面
+        // 2. 专辑图片 → webp
         var coverRef = ""
-        val coverUrl = d.cover ?: Http.abs(song.coverUrl)
+        var coverWebp = false
+        val coverUrl = Http.abs(info.coverUrl)
         if (!coverUrl.isNullOrBlank()) {
-            Http.bytes(coverUrl)?.let {
-                coverRef = write(ctx, COVER_DIR, "$base.jpg", "image/jpeg", it)
+            val bytes = fetchCoverBytes(coverUrl)
+            if (bytes != null) {
+                val w = toWebp(bytes)
+                if (w != null) {
+                    coverRef = write(ctx, COVER_DIR, "$base.webp", "image/webp", w)
+                    coverWebp = coverRef.isNotBlank()
+                }
+                // 转码失败（解码不了 / 系统不支持）时退回原图，不让封面整个丢失
+                if (!coverWebp) {
+                    coverRef = write(ctx, COVER_DIR, "$base.jpg", "image/jpeg", bytes)
+                }
             }
         }
 
-        // 3. 歌词
-        var lrc = d.lyrics
-        if (lrc.isBlank() && !isNm)
-            lrc = runCatching { LocalAudio.loadLyric(ctx, song.ssid, song.audioUri) }.getOrDefault("")
-        var lyricRef = ""
-        if (lrc.isNotBlank()) {
-            lyricRef = write(ctx, LYRIC_DIR, "$base.lrc", "application/octet-stream", lrc.toByteArray())
+        // 3. 歌词：yrc 优先，其次 lrc，再退老接口 / 本地歌词
+        var yrcRaw = ""
+        var lrcRaw = ""
+        if (resolvedId > 0L) {
+            val raw = runCatching { Netease.lyricRawNew(resolvedId) }.getOrNull()
+            if (raw != null) { yrcRaw = raw.first; lrcRaw = raw.second }
+            if (lrcRaw.isBlank()) {
+                lrcRaw = runCatching { Netease.lyric(resolvedId) }.getOrDefault("")
+            }
         }
+        if (lrcRaw.isBlank()) {
+            lrcRaw = runCatching {
+                LocalAudio.loadLyric(ctx, song.ssid, song.audioUri)
+            }.getOrDefault("")
+        }
+        // rec.lyric 必须是标准 LRC（行级歌词链路按它解析），逐字 yrc 单独存
+        val lrcRef = if (lrcRaw.isNotBlank())
+            write(ctx, LYRIC_DIR, "$base.lrc", "application/octet-stream", lrcRaw.toByteArray()) else ""
+        val yrcRef = if (yrcRaw.isNotBlank())
+            write(ctx, LYRIC_DIR, "$base.yrc", "application/octet-stream", yrcRaw.toByteArray()) else ""
 
-        // 4. 歌曲信息
+        // 4. meta 元信息：yrc / lrc 原文 + webp 封面 + 专辑名 / 歌手名 / 网易云 id
         val rec = DownloadRecord(
             ssid = song.ssid,
-            title = song.title,
-            artist = song.artist,
-            album = song.album,
+            title = info.title,
+            artist = info.artist,
+            album = info.album,
             quality = nmReal,
             audio = audioRef,
             cover = coverRef,
-            lyric = lyricRef,
+            lyric = lrcRef,
+            yrc = yrcRef,
+            nmId = resolvedId,
             meta = "",
             time = System.currentTimeMillis(),
         )
-        val metaText = buildString {
-            appendLine("标题：${song.title}")
-            appendLine("歌手：${song.artist}")
-            appendLine("专辑：${song.album}")
-            appendLine("ssid：${song.ssid}")
-            appendLine("音质：$nmReal")
-            appendLine("音频地址：$url")
-            appendLine("封面：${song.coverUrl ?: ""}")
-            appendLine("歌词：${if (lyricRef.isEmpty()) "无" else "$base.lrc"}")
-            appendLine("下载时间：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(rec.time))}")
-            appendLine()
-            appendLine(lrc)
-        }
-        val metaRef = write(ctx, META_DIR, "$base.txt", "text/plain", metaText.toByteArray())
+        val meta = DownloadMeta(
+            ssid = song.ssid,
+            title = info.title,
+            artist = info.artist,
+            album = info.album,
+            nmId = resolvedId,
+            quality = nmReal,
+            audioUrl = url,
+            cover = coverRef,
+            coverWebp = coverWebp,
+            yrc = yrcRaw,
+            lrc = lrcRaw,
+            yrcRef = yrcRef,
+            lrcRef = lrcRef,
+            time = rec.time,
+        )
+        val metaRef = write(
+            ctx, META_DIR, "$base.json", "application/json",
+            Http.json.encodeToString(meta).toByteArray(),
+        )
+        // 同一份 meta 也落到应用私有目录：播放本地音乐（设备音频 / 导入歌单）
+        // 时按 ssid 读它，就能拿到网易云 id 去在线查歌词 / 信息。
+        saveLocalMeta(ctx, song.ssid, meta)
         return rec.copy(meta = metaRef)
     }
 
@@ -330,6 +449,7 @@ object LocalLib {
                 artist = it.artist,
                 album = it.album,
                 coverUrl = it.cover.ifBlank { null },
+                nmId = it.nmId,
             )
         }
 
@@ -403,9 +523,11 @@ object LocalLib {
         listOf(rec.audio, rec.meta).forEach { ref -> deleteRef(ctx, ref) }
         // 译文是整首歌共用的：同一 ssid 的每条下载记录都记着同一个引用，
         // 删到只剩这一条时才真的删文件
-        listOf(rec.cover, rec.lyric, rec.trans).forEach { ref ->
+        listOf(rec.cover, rec.lyric, rec.yrc, rec.trans).forEach { ref ->
             if (ref.isBlank()) return@forEach
-            if (others.none { it.cover == ref || it.lyric == ref || it.trans == ref }) deleteRef(ctx, ref)
+            if (others.none {
+                    it.cover == ref || it.lyric == ref || it.yrc == ref || it.trans == ref
+                }) deleteRef(ctx, ref)
         }
     }
 

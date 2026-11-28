@@ -398,6 +398,8 @@ fun MainScreen(vm: MainViewModel) {
         if (vm.showLyricsSheet) LyricsSheet(vm)
         // 26.11.82：歌曲 / 专辑 / 歌单的「私聊分享」选人弹层（最外层，盖住播放器）
         if (vm.pendingShare != null) ShareTargetSheet(vm)
+        // 26.11.96：下载先查询、再选音质。放在最外层，盖住播放器与所有二级页
+        vm.downloadPick?.let { DownloadQualitySheet(vm, it) }
         vm.pickReq?.let { PickSheet(vm, it) }
 
         // MV：放在所有内容之后组合，才在最上层。
@@ -1533,6 +1535,67 @@ fun ConfirmDialog(text: String, onDismiss: () -> Unit, onOk: () -> Unit) {
 }
 
 /**
+ * 26.11.96：点击「下载」后的两段式弹窗。
+ *
+ * 打开时先显示「正在查询实际可用音质…」（VM 并发探测网易云各档位），
+ * 查完列出真实可用档位供选择；选完才按该档位下载。查询失败会退回常用档位，
+ * 不会把用户卡在转圈里。
+ */
+@Composable
+fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
+    val go = LocalGo.current
+    val levels = vm.downloadLevels
+    GoSheet({ vm.closeDownloadPick() }, "下载 · 选择音质") {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+        ) {
+            Txt("已选 ${pick.songs.size} 首", 13, color = go.muted)
+            VS(12)
+            if (levels == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = go.primary,
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    HS(10)
+                    Txt("正在查询实际可用音质…", 14, color = go.on)
+                }
+                VS(8)
+                Txt("逐档探测网易云音源，通常几秒完成", 12, color = go.muted)
+            } else {
+                vm.downloadLevelsNote.takeIf { it.isNotBlank() }?.let {
+                    Txt(it, 12, color = go.muted)
+                    VS(12)
+                }
+                if (levels.isEmpty()) {
+                    Txt("没有可用音质", 13, color = go.muted)
+                } else {
+                    levels.forEach { lv ->
+                        val done = pick.songs.count { vm.isDownloadedWithQuality(it.ssid, lv) }
+                        Row(
+                            Modifier.fillMaxWidth().height(52.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(go.surfaceHi)
+                                .clickable { vm.confirmDownloadPick(lv) }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Txt(nmLevelLabel(lv), 15, Modifier.weight(1f), color = go.on)
+                            if (done > 0) Txt("已下载 $done 首", 12, color = go.muted)
+                        }
+                        VS(8)
+                    }
+                }
+            }
+            VS(16)
+            GoButton("取消") { vm.closeDownloadPick() }
+        }
+    }
+}
+
+/**
  * 音质选择：批量下载前先选档位。
  *
  * 选项由调用方按歌单内容拼好（网易云档位 / 本地音质键），
@@ -1744,8 +1807,6 @@ fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
     val p = vm.playlists.firstOrNull { it.id == s.id }
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
-    // 下载全部：先选音质。歌单里可能混着本地与网易云歌曲，两套音质键不同
-    var pickingQuality by remember { mutableStateOf(false) }
     if (p == null) {
         LaunchedEffect(Unit) { if (vm.stack.isNotEmpty()) vm.stack.removeAt(vm.stack.lastIndex) }
         return
@@ -1771,7 +1832,7 @@ fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
                         GoButton(
                             "下载全部", icon = Icons.Outlined.Download,
                             enabled = songs.isNotEmpty() && !vm.nmSyncing,
-                        ) { pickingQuality = true }
+                        ) { vm.download(songs) }
                     }
                     Spacer(Modifier.height(8.dp))
                     GoButton("私聊分享歌单", icon = Icons.Outlined.ChatBubbleOutline) {
@@ -1780,8 +1841,8 @@ fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
                         ) else vm.toast("本地歌单没有云端 id，无法发送歌单私信")
                     }
                     Txt(
-                        "下载会用当前选中的音质；网易云歌曲若没有该档位会自动降到可用的最高档，" +
-                            "下载记录里记的是实际拿到的档位",
+                        "点击下载后先查询实际可用音质，再选档位；没有该档位会自动降档，" +
+                            "记录里写的是实际拿到的档位。本地歌曲没有在线音质，会跳过",
                         11, color = go.muted,
                     )
 
@@ -1811,23 +1872,6 @@ fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
                     IconBtn(Icons.Outlined.Close, "从歌单移除") { vm.removeFromPl(p.id, song.ssid) }
                 }
             }
-        }
-    }
-    if (pickingQuality) {
-        // 选项按歌单内容拼：网易云歌曲用网易云档位，本地歌曲用本地音质键
-        val hasNm = songs.any { it.source == SRC_NETEASE }
-        val hasLocal = songs.any { it.source != SRC_NETEASE }
-        val opts = buildList {
-            if (hasNm) NM_LEVELS.take(5).forEach { add(it to nmLevelLabel(it)) }
-            if (hasLocal) {
-                add("lossless" to "无损")
-                add("high" to "高品质")
-                add("normal" to "标准")
-            }
-        }.distinctBy { it.first }
-        QualityPickDialog("下载全部（${songs.size} 首）", opts) { q ->
-            pickingQuality = false
-            if (q != null) vm.downloadAllWithQuality(songs, q)
         }
     }
     if (renaming) NameDialog("重命名歌单", p.name, { renaming = false }) { vm.renamePlaylist(p.id, it); renaming = false }

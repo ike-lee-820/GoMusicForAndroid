@@ -3416,24 +3416,61 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             pushHistory(id) // 本地与网易云统一记录
             rememberSongs(listOfNotNull(songMap[id] ?: nmKnown[id] ?: snapshots[id]))
         }
-        // 26.11.34：设备本地音频 —— 信息全在文件里，绝不发网络请求
+        // 26.11.34 / 26.11.96：设备本地音频 —— 信息主要来自文件标签；
+        // 缺网易云 id 时按歌名+歌手在线查找并写入本地 meta，播放时就能用
+        // 这个 id 在线补齐逐字歌词 / 封面等（detail 也一并存进 meta）。
         if (LocalAudio.isDevice(id)) {
             qualities = emptyList()
             qualitiesAbsent = emptySet()
             updateCover(snapshots[id]?.coverUrl ?: item?.mediaMetadata?.artworkUri?.toString())
             lyricJob = viewModelScope.launch {
-                val t = try {
+                val result: Pair<String, WordLyric?> = try {
                     withContext(Dispatchers.IO) {
-                        LocalAudio.loadLyric(
+                        var raw = LocalAudio.loadLyric(
                             app, id, snapshots[id]?.audioUri ?: songMap[id]?.audioUri
                         ).ifBlank { localLyrics(id) }
+                        val snap = snapshots[id]
+                        val title = snap?.title?.takeIf { it.isNotBlank() }
+                            ?: item?.mediaMetadata?.title?.toString().orEmpty()
+                        val artist = snap?.artist?.takeIf { it.isNotBlank() }
+                            ?: item?.mediaMetadata?.artist?.toString().orEmpty()
+                        var nid = LocalLib.localMeta(app, id)?.nmId ?: 0L
+                        if (nid <= 0L && title.isNotBlank()) {
+                            nid = runCatching { Netease.resolveSongId(title, artist) }.getOrDefault(0L)
+                            if (nid > 0L) {
+                                val online = runCatching { Netease.onlineSong(nid) }.getOrNull()
+                                LocalLib.saveLocalMeta(
+                                    app, id,
+                                    DownloadMeta(
+                                        ssid = id,
+                                        title = online?.title?.takeIf { it.isNotBlank() } ?: title,
+                                        artist = online?.artist?.takeIf { it.isNotBlank() } ?: artist,
+                                        album = online?.album ?: snap?.album.orEmpty(),
+                                        nmId = nid,
+                                        cover = snap?.coverUrl.orEmpty(),
+                                        time = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                        }
+                        var word: WordLyric? = null
+                        // 本地没有内嵌歌词时，用刚查到的网易云 id 在线取一份
+                        if (raw.isBlank() && nid > 0L) {
+                            val lr = runCatching { Prefetcher.warmLyric(nid) }.getOrNull()
+                            if (lr != null && lr.lrc.isNotBlank()) {
+                                raw = lr.lrc
+                                word = lr.word
+                            }
+                        }
+                        raw to word
                     }
-                } catch (e: Exception) { "" }
+                } catch (e: Exception) { "" to null }
+                val t = result.first
                 if (curSsid == id) {
                     lyric = lyricLines(t)
-                    // 老 /lyric、本地、本地、离线歌词也统一进逐字模型：
+                    // 老 /lyric、本地、离线歌词也统一进逐字模型：
                     // 没有 yrc 时退化成「整行一个字组」，仍用新版大字样式渲染。
-                    installWordLyric(null, id, t)
+                    installWordLyric(result.second, id, t)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -4393,6 +4430,71 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ================= 下载音质选择弹窗（26.11.96） =================
+
+    /** 一次「点击下载」的请求；token 用来丢弃过期查询的回调 */
+    data class DownloadPick(val songs: List<Song>, val token: Long = System.nanoTime())
+
+    var downloadPick by mutableStateOf<DownloadPick?>(null); private set
+    /** null = 正在查询可用音质；查询完成后是档位 key 列表 */
+    var downloadLevels by mutableStateOf<List<String>?>(null); private set
+    var downloadLevelsNote by mutableStateOf(""); private set
+
+    fun closeDownloadPick() {
+        downloadPick = null
+        downloadLevels = null
+        downloadLevelsNote = ""
+    }
+
+    /**
+     * ② 弹窗里查询音质：对选中歌曲（最多 2 首）并发探测网易云各档位，
+     * 多首取交集、交集为空取并集、全查不到才退回常用档位。
+     * 探测本身是纯查询，不下载；结果回来前弹窗显示「正在查询」。
+     */
+    private fun openDownloadPick(list: List<Song>) {
+        downloadLevels = null
+        downloadLevelsNote = ""
+        val pick = DownloadPick(list)
+        downloadPick = pick
+        viewModelScope.launch {
+            val ids = list.mapNotNull { song ->
+                neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
+            }.distinct().take(2)
+            val probes = withContext(Dispatchers.IO) {
+                ids.map { id ->
+                    runCatching { Netease.availableLevels(id).ok }.getOrDefault(emptyList())
+                }
+            }
+            if (downloadPick !== pick) return@launch  // 用户关了或重开了弹窗
+            val common = when {
+                probes.isEmpty() -> emptyList()
+                probes.size == 1 -> probes[0]
+                else -> probes.reduce { a, b -> a.filter { it in b } }
+            }
+            val union = probes.flatten().distinct()
+            val raw = if (common.isNotEmpty()) common else union
+            val levels = if (raw.isEmpty()) NM_LEVELS.take(5) else NM_LEVELS.filter { it in raw }
+            downloadLevels = levels
+            downloadLevelsNote = when {
+                ids.isEmpty() -> "选中的歌曲没有网易云 id，无法查询在线音质"
+                raw.isEmpty() -> "未能查到可用档位，列出常用档位；下载时会自动降到实际可用档"
+                common.isEmpty() && probes.size > 1 -> "多首歌可用档位不同，已列出并集；没有该档位的歌自动降档"
+                else -> "已查询到 ${levels.size} 个实际可用档位"
+            }
+        }
+    }
+
+    /** ③④ 选完档位：只下网易云歌曲，按所选档位下载 */
+    fun confirmDownloadPick(q: String) {
+        val p = downloadPick ?: return
+        closeDownloadPick()
+        val nm = p.songs.filter { neteaseIdOf(it.ssid) != null || it.nmId > 0L }
+        val skipped = p.songs.size - nm.size
+        if (skipped > 0) toast("跳过 $skipped 首本地歌曲（没有在线音质）")
+        if (nm.isEmpty()) { toast("没有可下载的网易云歌曲"); return }
+        downloadWithQuality(nm, q)
+    }
+
     // ================= 下载 / 提示 / 链接 =================
     fun isDownloaded(ssid: String): Boolean = ssid in downloadedIds
 
@@ -4410,30 +4512,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         downloads.filter { it.ssid == ssid && it.audio.isNotBlank() }
             .map { it.quality }.filter { it.isNotBlank() }.distinct()
 
-    /** 下载歌曲本体 + 封面 + 歌词 + 歌曲信息，并写入本地记录（离线可用） */
+    /**
+     * 26.11.96：点击「下载」不再按当前设置直接下，而是先弹窗查询实际可用音质，
+     * 用户在弹窗里选档位后才由 [confirmDownloadPick] 真正下载。
+     *
+     * 旧的「当前音质」路径保留在 [downloadAllWithQuality] / [downloadWithQuality]，
+     * 供批量下载与重新下载使用，不受这次流程改动影响。
+     */
     fun download(list: List<Song>) {
         if (list.isEmpty()) return
         if (offline) { toast("离线模式下无法下载，请恢复网络"); return }
-        // 同一首歌可以下多个音质：按（歌曲 + 音质）判断是否已下载
-        val todo = list.filter { s ->
-            val q = downloadQuality(s)
-            s.ssid !in downloading && !isDownloadedWithQuality(s.ssid, q)
-        }
-        if (todo.isEmpty()) {
-            toast(
-                when {
-                    list.all { isDownloadedWithQuality(it.ssid, downloadQuality(it)) } ->
-                        "这个音质已下载过，换一个音质可在播放页切换后再下载"
-                    else -> "已在下载队列中"
-                }
-            )
+        val nm = list.filter { neteaseIdOf(it.ssid) != null || it.nmId > 0L }
+        if (nm.isEmpty()) {
+            toast("本地歌曲没有在线音质，请用网易云搜索对应歌曲后下载")
             return
         }
-        // 列表里可能混着本地 / 网易云，按音质是否一致分组下载
-        val groups = todo.groupBy { downloadQuality(it) }
-        downloading = downloading + todo.map { it.ssid }
-        toast("开始下载 ${todo.size} 首（${qualityLabel(todo.first().let { downloadQuality(it) })}）")
-        groups.forEach { (q, items) -> runDownload(items, q) }
+        openDownloadPick(list)
     }
 
     /** 实际执行下载：逐个顺序下载，进度同时更新到通知与应用内进度条 */
@@ -4560,11 +4654,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun downloadPlaylist(pl: Playlist) {
         val list = songsByIds(pl.songs)
         if (list.isEmpty()) { toast("歌单里没有歌曲"); return }
-        val pending = list.filter { !isDownloadedWithQuality(it.ssid, downloadQuality(it)) }
-        if (pending.isEmpty()) {
-            toast("这个音质已全部下载过，换音质可在播放页切换后再下载")
-            return
-        }
+        // 26.11.96：不再按「当前音质」提前判断，统一交给弹窗查询 + 选择档位
         download(list)
     }
 
@@ -4596,7 +4686,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (list.isEmpty()) return
         if (offline) { toast("离线模式下无法下载，请恢复网络"); return }
         val todo = list.filter { it.ssid !in downloading && !isDownloadedWithQuality(it.ssid, q) }
-        if (todo.isEmpty()) { toast("这个音质已下载过"); return }
+        if (todo.isEmpty()) {
+            toast(if (list.any { it.ssid in downloading }) "已在下载队列中" else "这个音质已下载过")
+            return
+        }
+        downloading = downloading + todo.map { it.ssid }
         runDownload(todo, q)
     }
 

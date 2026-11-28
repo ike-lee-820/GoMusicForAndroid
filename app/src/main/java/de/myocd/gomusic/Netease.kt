@@ -1399,6 +1399,45 @@ object Netease {
     }
 
     /**
+     * 26.11.96：下载写 meta 用 —— 取 /lyric/new 的**原始 yrc / lrc 文本**。
+     *
+     * [lyricNew] 会把 yrc 解析成 WordLyric 再拼回行级 LRC，原始逐字时间轴
+     * 已经丢了；meta 元信息要存的是「yrc 优先、没有 yrc 才 lrc」的原文，
+     * 所以这里单独返回两段字符串。任何失败返回 null，由下载侧退回老 /lyric。
+     */
+    fun lyricRawNew(id: Long): Pair<String, String>? {
+        val url = "$NM_BASE/lyric/new?id=$id"
+        val body = try {
+            val req = Request.Builder().url(url).build()
+            lyricClient.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) null else r.body?.string()?.takeIf { it.isNotBlank() }
+            }
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return try {
+            val o = json.parseToJsonElement(body) as? JsonObject ?: return null
+            val code = o["code"]?.jsonPrimitive?.content?.toIntOrNull()
+            if (code != null && code != 200) return null
+            fun field(k: String): String =
+                (o[k] as? JsonObject)?.get("lyric")?.jsonPrimitive?.content.orEmpty()
+            val yrc = field("yrc")
+            val lrc = field("lrc")
+            if (yrc.isBlank() && lrc.isBlank()) null else yrc to lrc
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 26.11.96：按网易云 id 在线查一首歌的权威信息（标题 / 歌手 / 专辑 / 封面）。
+     * 下载写 meta 时用来补全本地音乐缺的字段，以及拿到「在线查找」到的 nmId。
+     */
+    fun onlineSong(id: Long): Song? = runCatching {
+        songDetail(listOf(id))[id]
+    }.getOrNull()
+
+    /**
      * 歌词总入口：新 /lyric/new 优先，**任何失败一律退回老 /lyric**（再退本地文件）。
      * 老接口拿到的 LRC 也过一遍 WordLyricParser，保证逐字渲染链路统一，
      * 第 3 期换 UI 时不用再改数据层。

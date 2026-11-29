@@ -3933,10 +3933,23 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("清除缓存", 14, weight = FontWeight.Medium)
-                    Txt("封面、歌词翻译、播放缓存与更新安装包，不影响歌单与已下载歌曲", 12, color = go.muted)
+                    Txt("封面、歌词翻译、播放缓存、更新安装包与搜索结果，不影响歌单与已下载歌曲", 12, color = go.muted)
                 }
                 HS(8)
                 GoButton("清除") { vm.clearCache() }
+            }
+            VS(8)
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surfaceHi)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Txt("清除搜索缓存", 14, weight = FontWeight.Medium)
+                    Txt("下载新歌或曲库更新后搜不到时点这里，重新搜索即打真实请求", 12, color = go.muted)
+                }
+                HS(8)
+                GoButton("清除") { vm.clearSearchCache() }
             }
             VS(8)
         }

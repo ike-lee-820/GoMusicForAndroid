@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.DropdownMenu
@@ -87,6 +88,10 @@ fun SearchPage(vm: MainViewModel) {
             ) {
                 HigPageTitle("搜索", go)
                 Spacer(Modifier.weight(1f))
+                // 26.11.100：强制不走缓存重搜，曲库更新后立刻能看到新歌
+                IconBtn(Icons.Outlined.Refresh, "清除搜索缓存并重新搜索") {
+                    vm.forceRefreshSearch()
+                }
                 HigSettingsButton(vm, go)
             }
             Spacer(Modifier.height(10.dp))

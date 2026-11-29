@@ -1150,8 +1150,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (online) buildLocalLibrary() else LocalLib.songs(app, prefs.downloads)
             }
             loading = false
-            if (wasOffline && online) toast("网络已恢复，已退出离线模式")
-            else if (!online) toast("当前无网络，已进入离线模式")
+            if (wasOffline && online) {
+                toast("网络已恢复，已退出离线模式")
+                // 26.11.100：离线期间曲库可能变过，恢复联网时清掉旧搜索结果，
+                // 有搜索词就立刻重搜一次，避免停留在离线前那批旧歌上。
+                if (query.isNotBlank()) forceRefreshSearch()
+                else clearSearchCache(notify = false)
+            } else if (!online) toast("当前无网络，已进入离线模式")
             pendingLink?.let { pendingLink = null; handleLink(it) }
             if (online) {
                 // 26.11.66：进入应用即静默同步网易云歌单（登录过才跑，一次会话只跑一次）
@@ -1925,12 +1930,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 这些都在 ctx.cacheDir 下，删掉不影响歌单、下载记录与登录态。
      */
     fun clearCache() {
+        // 26.11.100：搜索结果缓存在内存里，跟磁盘缓存一起清，别留旧结果挡新歌
+        clearSearchCache(notify = false)
         viewModelScope.launch(Dispatchers.IO) {
             val freed = AppCache.clear(app)
             withContext(Dispatchers.Main) {
                 toast(
-                    if (freed > 0) "已清除缓存 ${freed / 1024 / 1024} MB"
-                    else "没有可清除的缓存",
+                    if (freed > 0) "已清除缓存 ${freed / 1024 / 1024} MB（含搜索结果）"
+                    else "磁盘缓存已清空，搜索结果缓存已清除",
                 )
             }
         }
@@ -2818,6 +2825,42 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         prefs.recentItems = emptyList()
     }
 
+    /**
+     * 26.11.100：清除**搜索结果缓存**，专治「下载了新歌 / 曲库更新后搜不到」。
+     *
+     * 只清内存里的聚合搜索结果与专辑/歌手详情页缓存，并掐掉在途搜索；
+     * 歌单、下载记录、登录态、搜索历史都不动。清完把当前结果置空，
+     * 界面重新回车就会打真实请求。曲库指纹 + 2 分钟 TTL 已能自动失效，
+     * 这里是给「就想立刻重搜一次」用的手动入口。
+     */
+    fun clearSearchCache(notify: Boolean = true) {
+        synchronized(aggregateCache) { aggregateCache.clear() }
+        nmPageCache.clear()
+        ++searchSeq
+        ++nmGen
+        searchJob?.cancel(); searchJob = null
+        nmJob?.cancel(); nmJob = null
+        searchBusy = false
+        nmSearching = false
+        nmLoadingMore = false
+        aggregate = null
+        nmSongs = emptyList()
+        nmAlbums = emptyList()
+        nmArtists = emptyList()
+        if (notify) toast("搜索缓存已清除，重新搜索即可看到新歌")
+    }
+
+    /**
+     * 26.11.100：忽略缓存重搜当前关键词（搜索页「刷新」用）。
+     * 标签页那套 searchNetease 本来就不缓存结果，不需要强制重搜。
+     */
+    fun forceRefreshSearch() {
+        val k = query.trim()
+        clearSearchCache(notify = false)
+        if (k.isBlank() || offline) { toast("搜索缓存已清除"); return }
+        searchAll(k, force = true)
+    }
+
     /** 逐字歌词（第 1 期只落数据层；播放器老歌词列表仍用行级 lyric） */
     var wordLyric by mutableStateOf<WordLyric?>(null); private set
     /**
@@ -2865,7 +2908,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         /** 本机曲库混入的数量，翻页时算 offset 要扣掉 */
         val localCount: Int = 0,
     )
-    private val searchCacheTtl = 10 * 60 * 1000L
+    /** 26.11.100：从 10 分钟缩到 2 分钟，网易云新歌 / 曲库更新别被旧结果挡住 */
+    private val searchCacheTtl = 2 * 60 * 1000L
     /** 按关键词缓存聚合结果（LRU 20 条）：重复回车 / 切板块都不再打网络 */
     private val aggregateCache = LinkedHashMap<String, SearchCacheEntry>(20, 0.75f, true)
     private var searchJob: Job? = null
@@ -2873,10 +2917,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var searchSeq = 0L
 
     /**
-     * 26.11.94：缓存键加版本。旧缓存是「只打 /search」时代写的，歌单板块
-     * 恒为空，命中后直接 return 会把 cloudsearch 歌单请求整个挡掉。
+     * 26.11.100：曲库指纹。下载新歌、删除下载、导入歌单、同步云端歌单、
+     * 进/出离线模式都会让本机曲库变化，旧搜索缓存随即失效 —— 不需要手动
+     * 清也能搜到新歌。这是「搜不到新歌」的主因：以前同关键词 10 分钟内
+     * 一直复用第一次的结果，连本机新下载的歌都被挡在外面。
      */
-    private fun searchCacheKey(k: String) = "v2_$k"
+    private fun libraryFingerprint(): Int {
+        var h = songs.size
+        h = h * 31 + downloads.size
+        h = h * 31 + playlists.size
+        downloads.forEach { h = h * 31 + it.ssid.hashCode() }
+        playlists.forEach { h = h * 31 + it.songs.size }
+        return h
+    }
+
+    /** 缓存键 = 版本 + 曲库指纹 + 关键词 */
+    private fun searchCacheKey(k: String) = "v3_${libraryFingerprint()}_$k"
 
     private fun readAggregateCache(k: String): SearchCacheEntry? = synchronized(aggregateCache) {
         val key = searchCacheKey(k)
@@ -2957,7 +3013,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         aggregate = null
     }
 
-    fun searchAll(q: String) {
+    fun searchAll(q: String, force: Boolean = false) {
         val k = q.trim()
         val seq = ++searchSeq
         searchPending = false
@@ -2969,13 +3025,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         recordSearch(k)
         searchFilter = 0
         resetSearchPages()
-        readAggregateCache(k)?.let { e ->
+        val hit = if (force) null else readAggregateCache(k)
+        hit?.let { e ->
             searchJob?.cancel(); searchJob = null
-            aggregate = e.agg
-            searchLocalCount = e.localCount
+            // 26.11.100：命中缓存也重新匹配一次本机曲库。缓存里存的是「搜索
+            // 那一刻」的本地结果，期间新下载 / 导入的歌不能靠它显示；同时把
+            // 已经从曲库里删掉的旧本地条目滤掉，避免删了下载还搜得到。
+            val curIds = songs.mapTo(HashSet()) { it.ssid }
+            val freshLocal = localMatch(k)
+            val keepOnline = e.agg.songs.filter {
+                it.ssid.startsWith("nm_") || it.ssid in curIds
+            }
+            aggregate = e.agg.copy(songs = (freshLocal + keepOnline).distinctBy { it.ssid })
+            searchLocalCount = freshLocal.size
             searchBusy = false; searchHint = ""
             // 26.11.94：即便命中缓存，歌单为空时仍单独补一次 cloudsearch 歌单，
-            // 不让旧结果挡住新接口（缓存本身已换 v2 键，这里是双保险）。
+            // 不让旧结果挡住新接口。
             if (e.agg.playlists.isEmpty()) {
                 searchJob = viewModelScope.launch {
                     val pl = runCatching {

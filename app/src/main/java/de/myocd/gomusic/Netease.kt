@@ -1190,7 +1190,12 @@ object Netease {
         level: String?,
         client: OkHttpClient,
     ): Pair<String, String>? {
+        // 26.11.97：调用方可能直接传网易云档位 key（下载弹窗选的 exhigh / hires…）。
+        // 以前无脑过 nmLevelOfQuality，它只认 lossless/high/normal，exhigh/hires 会
+        // 掉到 standard —— 用户选「极高 320k」实际下到 128k，文件名档位与真实音质
+        // 对不上。这里先判断是不是完整档位 key，是就从它开始降档；不是再按老键映射。
         val start = level?.takeIf { it.isNotBlank() }?.let { nmLevelKey(it) }
+            ?: nmLevelKey(quality).takeIf { it in NM_LEVELS }
             ?: nmLevelOfQuality(quality)
         val chain = descendingLevels(start)
         // 26.11.69：整条链最多等 6 秒，单次请求超时也已压到 4 秒

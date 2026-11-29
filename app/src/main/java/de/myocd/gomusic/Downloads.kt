@@ -62,6 +62,8 @@ data class DownloadMeta(
     val lrc: String = "",
     val yrcRef: String = "",
     val lrcRef: String = "",
+    /** 26.11.97：是否已把以上信息写进音频文件自身的 ID3 标签 */
+    val tagsWritten: Boolean = false,
     val time: Long = 0L,
 )
 
@@ -325,12 +327,10 @@ object LocalLib {
                 "没有可用在线音频：旧曲库源站已移除，仅网易云歌曲可下载；本地文件请直接播放"
             )
         }
-        val hasOther = qualitiesOf(ctx, song.ssid).isNotEmpty()
-        val base = if (hasOther && nmReal.isNotBlank()) {
-            safe("${info.artist} - ${info.title} [$nmReal]")
-        } else {
-            safe("${info.artist} - ${info.title}")
-        }
+        // 26.11.97：文件名一律带「实际拿到的档位」，且用与界面同一个标签函数。
+        // 以前只在同歌已有别的音质时才带后缀、后缀写英文 key，界面却显示另一套
+        // 中文名；再叠加档位映射 bug，就出现「文件名音质 ≠ 真实音质」。
+        val base = safe("${info.artist} - ${info.title} [${qualityLabel(nmReal)}]")
         val ext = url.substringBefore('?').substringAfterLast('.', "mp3")
             .takeIf { it.length in 2..4 } ?: "mp3"
 
@@ -344,10 +344,13 @@ object LocalLib {
         // 2. 专辑图片 → webp
         var coverRef = ""
         var coverWebp = false
+        // 26.11.97：原图字节留一份写进音频文件的 ID3 封面帧（webp 另存用于 App 内显示）
+        var coverOriginal: ByteArray? = null
         val coverUrl = Http.abs(info.coverUrl)
         if (!coverUrl.isNullOrBlank()) {
             val bytes = fetchCoverBytes(coverUrl)
             if (bytes != null) {
+                coverOriginal = bytes
                 val w = toWebp(bytes)
                 if (w != null) {
                     coverRef = write(ctx, COVER_DIR, "$base.webp", "image/webp", w)
@@ -396,7 +399,7 @@ object LocalLib {
             meta = "",
             time = System.currentTimeMillis(),
         )
-        val meta = DownloadMeta(
+        val baseMeta = DownloadMeta(
             ssid = song.ssid,
             title = info.title,
             artist = info.artist,
@@ -412,6 +415,15 @@ object LocalLib {
             lrcRef = lrcRef,
             time = rec.time,
         )
+        // 26.11.97：把标题 / 歌手 / 专辑 / 网易云 id / 实际档位 / yrc / lrc /
+        // 封面写进音频文件自身的 ID3v2.4 标签，播放端直接从文件读回。
+        // 写失败不影响下载：sidecar JSON 仍是完整兜底。
+        // 只有「URL 明确是 .mp3」才前置 ID3：无扩展名的 CDN 地址可能实际是
+        // FLAC / M4A，往容器头部塞 ID3 会把文件弄坏，那种情况只留 sidecar JSON。
+        val canTag = ext.equals("mp3", ignoreCase = true) &&
+            url.substringBefore('?').lowercase().endsWith(".mp3")
+        val embedded = if (canTag) SongTags.embed(ctx, audioRef, baseMeta, coverOriginal) else false
+        val meta = baseMeta.copy(tagsWritten = embedded)
         val metaRef = write(
             ctx, META_DIR, "$base.json", "application/json",
             Http.json.encodeToString(meta).toByteArray(),
@@ -440,16 +452,42 @@ object LocalLib {
         Prefs(ctx).downloads.filter { it.ssid == ssid && it.audio.isNotBlank() }
             .map { it.quality }.filter { it.isNotBlank() }.distinct()
 
+    /** 标签读取缓存：列表 getter 会反复组合，避免每次都去读一遍文件头 */
+    private val tagCache = java.util.concurrent.ConcurrentHashMap<String, SongTags.TagInfo>()
+
+    /** 26.11.97：播放 / 离线列表读取歌曲文件自身的元数据 */
+    fun tagsOf(ctx: Context, rec: DownloadRecord): SongTags.TagInfo? {
+        if (rec.audio.isBlank()) return null
+        return tagCache[rec.audio] ?: runCatching {
+            SongTags.read(ctx, rec.audio)
+        }.getOrNull()?.also { tagCache[rec.audio] = it }
+    }
+
+    /** 读一条下载记录的 meta JSON，失败退回私有目录那份 */
+    fun readMeta(ctx: Context, rec: DownloadRecord): DownloadMeta? = runCatching {
+        val t = readText(ctx, rec.meta)
+        if (t.isNotBlank()) Http.json.decodeFromString<DownloadMeta>(t)
+        else localMeta(ctx, rec.ssid)
+    }.getOrNull() ?: localMeta(ctx, rec.ssid)
+
     /** 已下载的歌曲转换成列表用的 Song（同 ssid 多音质只留一条，避免列表 key 重复） */
     fun songs(recs: List<DownloadRecord>): List<Song> =
-        recs.distinctBy { it.ssid }.map {
+        songs(null, recs)
+
+    /**
+     * 26.11.97：有 Context 时优先用音频文件里的 ID3 标签，读不到再用下载记录。
+     * 这样离线主页 / 歌单显示的标题、歌手、专辑与「播放歌曲读到的元数据」同源。
+     */
+    fun songs(ctx: Context?, recs: List<DownloadRecord>): List<Song> =
+        recs.distinctBy { it.ssid }.map { rec ->
+            val t = if (ctx != null) tagsOf(ctx, rec) else null
             Song(
-                ssid = it.ssid,
-                title = it.title,
-                artist = it.artist,
-                album = it.album,
-                coverUrl = it.cover.ifBlank { null },
-                nmId = it.nmId,
+                ssid = rec.ssid,
+                title = t?.title?.takeIf { it.isNotBlank() } ?: rec.title,
+                artist = t?.artist?.takeIf { it.isNotBlank() } ?: rec.artist,
+                album = t?.album?.takeIf { it.isNotBlank() } ?: rec.album,
+                coverUrl = rec.cover.ifBlank { null },
+                nmId = if (t != null && t.nmId > 0L) t.nmId else rec.nmId,
             )
         }
 

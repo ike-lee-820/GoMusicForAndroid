@@ -10,6 +10,9 @@ import android.os.PowerManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.BitmapDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
 import androidx.compose.runtime.derivedStateOf
@@ -258,7 +261,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var playlists by mutableStateOf(prefs.playlists); private set
     var counts by mutableStateOf(prefs.playCounts); private set
 
-    /** 连不上服务器时为 true：只展示已下载内容 */
+    /** 26.11.97：没有联网时为 true。由系统网络回调自动进入 / 退出，也可手动刷新 */
     var offline by mutableStateOf(false); private set
     /** 已下载索引 */
     var downloads by mutableStateOf(prefs.downloads); private set
@@ -267,6 +270,55 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 当前下载进度（含速度），界面上显示用 */
     var dlStatus by mutableStateOf<DlStatus?>(null); private set
+
+    // ---------- 26.11.97 离线模式：按真实网络状态自动切换 ----------
+    private val connectivity: ConnectivityManager?
+        get() = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    /** 有可用网络即算在线；VALIDATED 缺失时按传输类型兜底，避免门户 WiFi 误判 */
+    private fun isOnline(): Boolean {
+        val cm = connectivity ?: return false
+        val n = cm.activeNetwork ?: return false
+        val c = cm.getNetworkCapabilities(n) ?: return false
+        if (!c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        return c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
+            c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun enterOffline() {
+        if (offline) return
+        offline = true
+        songs = LocalLib.songs(app, prefs.downloads)
+        toast("网络已断开，进入离线模式")
+    }
+
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) {
+            viewModelScope.launch { if (!isOnline()) enterOffline() }
+        }
+        override fun onAvailable(network: Network) {
+            // 刚连上不一定已验证可用，等一小会儿再由 capabilities 判定
+            viewModelScope.launch {
+                delay(900L)
+                if (offline && isOnline()) { toast("网络已恢复，退出离线模式"); load() }
+            }
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            viewModelScope.launch {
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (validated && offline) { toast("网络已恢复，退出离线模式"); load() }
+                else if (!validated && !offline && !isOnline()) enterOffline()
+            }
+        }
+    }
+
+    /**
+     * 26.11.97：手动刷新。网络已恢复就退出离线并重新组装曲库；
+     * 仍然没网则保持离线（首页只列已下载歌曲、歌单页照常显示所有歌单）。
+     */
+    fun refreshOffline() = load()
 
     /** 已下载 ssid 集合：列表里做 O(1) 判断，避免滑动时逐首线性扫描 */
     val downloadedIds: Set<String> by derivedStateOf { downloads.mapTo(HashSet()) { it.ssid } }
@@ -1059,16 +1111,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             loading = true
             error = null
-            // 26.11.95：旧曲库源站已彻底移除，启动时不存在任何源站请求。
-            // 曲库完全由网易云歌曲与本地数据组装：设备音频、已下载、
-            // 还原字符导入的歌单、搜索过的网易云歌曲。网易云接口仍独立可用，
-            // 所以这里不置 offline，下载与音质探测照常可用。
-            songs = withContext(Dispatchers.IO) { buildLocalLibrary() }
-            offline = false
+            // 26.11.97：先看真实网络。没网就进离线模式，曲库只保留已下载歌曲；
+            // 有网则退出离线，按本地 + 网易云完整组装，并恢复首页/歌单同步。
+            val online = withContext(Dispatchers.IO) { isOnline() }
+            val wasOffline = offline
+            offline = !online
+            songs = withContext(Dispatchers.IO) {
+                if (online) buildLocalLibrary() else LocalLib.songs(app, prefs.downloads)
+            }
             loading = false
+            if (wasOffline && online) toast("网络已恢复，已退出离线模式")
+            else if (!online) toast("当前无网络，已进入离线模式")
             pendingLink?.let { pendingLink = null; handleLink(it) }
-            // 26.11.66：进入应用即静默同步网易云歌单（登录过才跑，一次会话只跑一次）
-            autoSyncNmPlaylists()
+            if (online) {
+                // 26.11.66：进入应用即静默同步网易云歌单（登录过才跑，一次会话只跑一次）
+                autoSyncNmPlaylists()
+            }
         }
     }
 
@@ -1082,7 +1140,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     private fun buildLocalLibrary(): List<Song> {
         val out = LinkedHashMap<String, Song>()
-        val downloaded = runCatching { LocalLib.songs(prefs.downloads) }
+        val downloaded = runCatching { LocalLib.songs(app, prefs.downloads) }
             .getOrDefault(emptyList())
         downloaded.forEach { out[it.ssid] = it }
         // 歌单引用的 ssid（还原字符导入 / 自建歌单）必须保留
@@ -1103,8 +1161,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         return out.values.toList()
     }
 
-    /** 设置里手动重新载入本地曲库（不连任何源站） */
-    fun reconnect() = load()
+    /** 设置 / 顶部离线条手动刷新：网络恢复即退出离线模式 */
+    fun reconnect() = refreshOffline()
 
 
 
@@ -1230,6 +1288,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 搜索网易云（防抖）。未开启或未登录时直接清空，不发请求 */
     fun searchNetease(q: String) {
+        // 26.11.97：离线时绝不发搜索请求，其它页面点「刷新」退出离线后会自动重搜
+        if (offline) {
+            nmSearching = false
+            nmLoadingMore = false
+            nmSongs = emptyList()
+            nmAlbums = emptyList()
+            nmArtists = emptyList()
+            return
+        }
         nmJob?.cancel()
         val kw = q.trim()
         NmLog.note("searchNetease 调用：kw=$kw nmReady=$nmReady")
@@ -1331,6 +1398,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * [kind]：0 歌曲 1 专辑 2 歌手，各自维护偏移量。
      */
     fun loadMoreNetease(kind: Int = 0) {
+        if (offline) return
         val kw = nmKeyword
         if (kw.isBlank() || !nmReady || nmLoadingMore) return
         val off = when (kind) {
@@ -1975,7 +2043,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 榜单（/toplist） */
     var homeTops by mutableStateOf<List<Group>>(emptyList()); private set
     /** 离线模式下首页要展示的已下载歌曲 */
-    val homeDownloaded: List<Song> get() = LocalLib.songs(downloads)
+    val homeDownloaded: List<Song> get() = LocalLib.songs(app, downloads)
     /** 热搜词 */
     var homeHotWords by mutableStateOf<List<String>>(emptyList()); private set
     /** 26.11.87：首页新增六个推荐位 */
@@ -1998,6 +2066,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 默认只在第一次进入首页时真正请求；[force] = true 用于手动刷新。
      */
     fun loadHome(force: Boolean = false) {
+        // 26.11.97：离线首页只列已下载歌曲，不发任何推荐位请求
+        if (offline) {
+            homeLoading = false
+            homeRecommend = emptyList()
+            homeNewSongs = emptyList()
+            homeHotWords = emptyList()
+            homeTopArtists = emptyList()
+            homeNewAlbums = emptyList()
+            homeTops = emptyList()
+            homeRecommendPlaylists = emptyList()
+            homeTopPlaylists = emptyList()
+            homeHqPlaylists = emptyList()
+            homeRecommendMv = emptyList()
+            homeFirstMv = emptyList()
+            return
+        }
         // 换回首页直接用缓存，不再重复请求
         if (homeLoaded && !force) {
             NmLog.note("首页已加载过，使用缓存（force=$force）")
@@ -3563,17 +3647,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 离线模式：直接读本地歌词，绝不发网络请求
         // （否则会走 3 次重试 + 退避等待，歌词要十几秒才出来，还会拖住其他请求）
         if (offline) {
-            // 离线只能播已下载的音质，菜单里就不列没下载的
+            // 26.11.97：离线只播已下载文件，歌词与歌曲信息一律从文件自身读
             qualities = downloadedQualities(id)
             lyricJob = viewModelScope.launch {
-                val t = withTimeoutOrNull(lyricTimeoutMs) {
-                    withContext(Dispatchers.IO) { localLyrics(id) }
-                } ?: ""
+                val (tagLrc, tagWord) = withContext(Dispatchers.IO) { tagLyrics(id) }
+                val t = tagLrc.ifBlank {
+                    withTimeoutOrNull(lyricTimeoutMs) {
+                        withContext(Dispatchers.IO) { localLyrics(id) }
+                    } ?: ""
+                }
                 if (curSsid == id) {
                     lyric = lyricLines(t)
-                    // 老 /lyric、本地、本地、离线歌词也统一进逐字模型：
-                    // 没有 yrc 时退化成「整行一个字组」，仍用新版大字样式渲染。
-                    installWordLyric(null, id, t)
+                    // ID3 里有 yrc 就用逐字模型，没有才退化成整行一组
+                    installWordLyric(tagWord, id, t)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -3581,16 +3667,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        // 26.11.95：旧曲库源站已彻底移除。非网易云、非设备本地的歌没有任何
-        // 在线详情 / 在线音质 / 在线歌词，只认已下载文件与本地歌词。
+        // 26.11.95 / 26.11.97：旧曲库源站已彻底移除。非网易云、非设备本地的歌
+        // 没有在线详情 / 在线音质，歌词先从已下载音频的 ID3 标签读，再退本地文件。
         qualities = downloadedQualities(id)
         lyricJob = viewModelScope.launch {
-            val t = withTimeoutOrNull(lyricTimeoutMs) {
-                withContext(Dispatchers.IO) { localLyrics(id) }
-            } ?: ""
+            val (tagLrc, tagWord) = withContext(Dispatchers.IO) { tagLyrics(id) }
+            val t = tagLrc.ifBlank {
+                withTimeoutOrNull(lyricTimeoutMs) {
+                    withContext(Dispatchers.IO) { localLyrics(id) }
+                } ?: ""
+            }
             if (curSsid == id) {
                 lyric = lyricLines(t)
-                installWordLyric(null, id, t)
+                installWordLyric(tagWord, id, t)
                 lyricLoading = false
                 lyricSsid = id
             }
@@ -3759,6 +3848,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 云端列表拉空也照样上传本地歌单。云端删掉的歌单本地仍保留。
      */
     fun syncNmPlaylists(quiet: Boolean = false, force: Boolean = true) {
+        if (offline) { if (!quiet) toast("离线模式下无法同步，请先刷新恢复网络"); return }
         if (!nmOn) { if (!quiet) toast("请先开启「接入网易云曲库」"); return }
         if (prefs.nmCookie.isBlank()) { if (!quiet) toast("请先登录网易云"); return }
         if (nmSyncing) {
@@ -4578,7 +4668,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         } + rec
                         prefs.downloads = l
                         downloads = l
-                        if (offline) songs = LocalLib.songs(l)
+                        if (offline) songs = LocalLib.songs(app, l)
                         done += s to rec
                         ok++
                         noti.done("${s.title} 下载完成")
@@ -4623,7 +4713,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             prefs.downloads = l
             withContext(Dispatchers.Main) {
                 downloads = l
-                if (offline) songs = LocalLib.songs(l)
+                if (offline) songs = LocalLib.songs(app, l)
                 toast("已删除：${rec.title}（${qualityLabel(rec.quality)}）")
             }
         }
@@ -4637,7 +4727,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             prefs.downloads = l
             withContext(Dispatchers.Main) {
                 downloads = l
-                if (offline) songs = LocalLib.songs(l)
+                if (offline) songs = LocalLib.songs(app, l)
                 toast("已删除下载")
             }
         }
@@ -4706,6 +4796,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 26.11.97：播放已下载歌曲时，从音频文件自身的 ID3 标签读回歌词。
+     * yrc 逐字原文优先，没有 yrc 才用 lrc；两者都没有返回空，由调用方退本地兜底。
+     */
+    private fun tagLyrics(id: String): Pair<String, WordLyric?> {
+        val rec = downloads.firstOrNull { it.ssid == id && it.audio.isNotBlank() }
+            ?: return "" to null
+        val t = runCatching { LocalLib.tagsOf(app, rec) }.getOrNull() ?: return "" to null
+        if (t.yrc.isNotBlank()) {
+            val w = runCatching { WordLyricParser.parse(yrc = t.yrc, lrc = t.lrc) }.getOrNull()
+            return (t.lrc.ifBlank { w?.toLrc().orEmpty() }) to w
+        }
+        return t.lrc to null
+    }
+
     /** 本地歌词：在线取不到时用 */
     fun localLyrics(ssid: String): String {
         val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
@@ -4765,6 +4870,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // 放在最后：初始化顺序依赖上面的属性
     init {
+        runCatching { connectivity?.registerDefaultNetworkCallback(netCallback) }
         load()
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val f = MediaController.Builder(app, token).buildAsync()
@@ -6413,6 +6519,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 shareFriendsError = "没有取到好友（该账号可能没有关注，或接口需要登录）"
             }
         }
+    }
+
+
+    override fun onCleared() {
+        runCatching { connectivity?.unregisterNetworkCallback(netCallback) }
+        super.onCleared()
     }
 
 }

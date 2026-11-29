@@ -642,8 +642,12 @@ fun HomeContent(vm: MainViewModel, listStates: List<LazyListState>) {
                         Txt("还没有下载歌曲，联网后可在歌曲右侧点下载", 13, color = go.muted, align = TextAlign.Center)
                         VS(12)
                     }
-                    GoButton("重试", primary = true) { vm.reconnect() }
+                    GoButton("刷新重试", primary = true) { vm.refreshOffline() }
                 }
+            // 26.11.97：离线时首页列全部已下载歌曲、歌单页列全部歌单；
+            // 其余标签统一显示「刷新离开离线模式」，不发任何网络请求。
+            vm.offline && vm.tab != TAB_HOME && vm.tab != TAB_PLAYLISTS ->
+                OfflineRefreshHint(vm)
             else -> when (vm.tab) {
                 TAB_SONGS -> SongsTab(vm, listStates[0])
                 TAB_ALBUMS -> AlbumsTab(vm, listStates[1])
@@ -706,9 +710,35 @@ fun OfflineBar(vm: MainViewModel) {
         Icon(Icons.Outlined.CloudOff, null, tint = go.primary, modifier = Modifier.size(20.dp))
         HS(8)
         Txt("离线模式 · 已下载 ${vm.downloads.size} 首", 13, Modifier.weight(1f), color = go.muted)
-        GoButton("重试", primary = true) { vm.reconnect() }
+        GoButton("刷新", primary = true) { vm.refreshOffline() }
     }
     VS(8)
+}
+
+/**
+ * 26.11.97：离线模式下除「首页 / 歌单」以外的页面。
+ * 明确告诉用户能看什么，并把退出离线模式的唯一动作放在「刷新」上：
+ * 网络恢复后点它（或系统网络回调自动）就重新组装曲库、恢复在线内容。
+ */
+@Composable
+fun OfflineRefreshHint(vm: MainViewModel) {
+    val go = LocalGo.current
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(Icons.Outlined.CloudOff, null, tint = go.muted, modifier = Modifier.size(44.dp))
+        VS(14)
+        Txt("当前处于离线模式", 16, weight = FontWeight.SemiBold)
+        VS(8)
+        Txt("首页可查看全部已下载歌曲", 13, color = go.muted, align = TextAlign.Center)
+        Txt("歌单页可查看全部歌单", 13, color = go.muted, align = TextAlign.Center)
+        VS(8)
+        Txt("网络恢复后点刷新即可退出离线模式", 12, color = go.muted, align = TextAlign.Center)
+        VS(18)
+        GoButton("刷新并重新检测网络", primary = true) { vm.refreshOffline() }
+    }
 }
 
 /**
@@ -721,7 +751,7 @@ fun OfflineBar(vm: MainViewModel) {
 fun HomeTab(vm: MainViewModel) {
     val go = LocalGo.current
     // 只在第一次进入首页时加载，换回首页直接用缓存
-    LaunchedEffect(vm.nmReady) { vm.loadHome() }
+    LaunchedEffect(vm.nmReady, vm.offline) { vm.loadHome() }
     val rec = vm.homeRecommend
     val news = vm.homeNewSongs
     val hots = vm.homeHotWords
@@ -1084,7 +1114,7 @@ fun SongsTab(vm: MainViewModel, state: LazyListState) {
     // 两套曲库不合并（不去重），按规则交错展示
     val list = remember(local, vm.nmSongs) { vm.mix(local, vm.nmSongs) }
     // tab 也作为 key：切标签进页面时必定重新发起搜索
-    LaunchedEffect(vm.tab, q, vm.nmReady) {
+    LaunchedEffect(vm.tab, q, vm.nmReady, vm.offline) {
         NmLog.note("界面触发搜索 tab=${vm.tab} q=$q")
         vm.searchNetease(q)
     }
@@ -1182,7 +1212,7 @@ fun AlbumsTab(vm: MainViewModel, state: LazyListState) {
             .distinctBy { if (it.nmId > 0) "nm" + it.nmId else "loc" + it.title + "|" + it.artist }
     }
     // tab 也作为 key：切标签进页面时必定重新发起搜索
-    LaunchedEffect(vm.tab, q, vm.nmReady) {
+    LaunchedEffect(vm.tab, q, vm.nmReady, vm.offline) {
         NmLog.note("界面触发搜索 tab=" + vm.tab + " q=$q")
         vm.searchNetease(q)
     }
@@ -1232,7 +1262,7 @@ fun ArtistsTab(vm: MainViewModel) {
         vm.mix(local, vm.nmArtists).distinctBy { if (it.nmId > 0) "nm" + it.nmId else "loc" + it.title }
     }
     // tab 也作为 key：切标签进页面时必定重新发起搜索
-    LaunchedEffect(vm.tab, q, vm.nmReady) {
+    LaunchedEffect(vm.tab, q, vm.nmReady, vm.offline) {
         NmLog.note("界面触发搜索 tab=" + vm.tab + " q=$q")
         vm.searchNetease(q)
     }
@@ -3594,10 +3624,10 @@ fun SettingsSheet(vm: MainViewModel) {
                 )
                 HS(8)
                 Txt(
-                    if (vm.offline) "离线：仅本地文件与已下载内容" else "在线曲库：网易云；本地曲库已就绪",
+                    if (vm.offline) "离线模式：无网络，仅显示已下载歌曲与全部歌单" else "在线：网易云曲库与本地曲库已就绪",
                     13, Modifier.weight(1f), color = go.muted,
                 )
-                GoButton("重新载入本地曲库", primary = vm.offline) { vm.reconnect() }
+                GoButton("刷新网络", primary = vm.offline) { vm.refreshOffline() }
             }
             VS(16)
 

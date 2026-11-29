@@ -321,6 +321,9 @@ object Http {
 
 /** 标签中文名，未知键原样显示 */
 fun qualityLabel(k: String): String = when (k) {
+    "standard" -> "标准"
+    "higher" -> "较高"
+    "exhigh" -> "极高"
     "lossless" -> "无损"
     "high" -> "高品质"
     "normal" -> "标准"

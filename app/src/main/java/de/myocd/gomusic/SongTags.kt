@@ -484,8 +484,10 @@ object SongTags {
                 ssid = v("SSID").ifBlank { inline?.ssid.orEmpty() },
                 quality = v("QUALITY").ifBlank { inline?.quality.orEmpty() },
                 yrc = v("YRC").ifBlank { inline?.yrc.orEmpty() },
-                lrc = v("UNSYNCEDLYRICS").ifBlank { v("LYRICS") }
-                    .ifBlank { inline?.lrc.orEmpty() },
+                // LYRICS / UNSYNCEDLYRICS 存的是纯文本，时间轴在 GOMUSIC_LRC /
+                // SYNCEDLYRICS 里；优先读这两项，否则行级歌词会丢时间戳。
+                lrc = v("GOMUSIC_LRC").ifBlank { v("SYNCEDLYRICS") }
+                    .ifBlank { v("LYRICS") }.ifBlank { inline?.lrc.orEmpty() },
                 metaJson = v("GOMUSIC_META"),
                 transJson = v("GOMUSIC_TRANS").ifBlank { inline?.trans.orEmpty() },
                 cover = cover,

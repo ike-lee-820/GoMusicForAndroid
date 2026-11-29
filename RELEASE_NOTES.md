@@ -9,7 +9,7 @@
 按 FLAC 规范重建文件头 METADATA_BLOCK（音频帧原样拷贝，不重编码）：
 
 - 保留 `STREAMINFO`（必须第一块），丢弃旧的 VORBIS_COMMENT / PICTURE / PADDING / SEEKTABLE，重建：
-  - `VORBIS_COMMENT`：`TITLE`、`ARTIST`、`ALBUMARTIST`、`ALBUM`、`UNSYNCEDLYRICS`（标准歌词字段）、`LYRICS`、`YRC`（逐字原文）、`NM_ID`、`SSID`、`QUALITY`、完整 `GOMUSIC_META` JSON、译文 `GOMUSIC_TRANS`
+  - `VORBIS_COMMENT`：`TITLE`、`ARTIST`、`ALBUMARTIST`、`ALBUM`、`DATE`、`GENRE`、`TRACKNUMBER`、`LYRICS` / `UNSYNCEDLYRICS`（纯文本歌词）、`SYNCEDLYRICS` / `GOMUSIC_LRC`（带时间轴 LRC）、`YRC`（逐字原文）、`NM_ID`、`SSID`、`QUALITY`、完整 `GOMUSIC_META` JSON、译文 `GOMUSIC_TRANS`、封面的 `METADATA_BLOCK_PICTURE` base64
   - `PICTURE`：type=3 前置封面，mime 用 `image/jpeg` / `image/png`（不写 webp，保证第三方播放器识别）；webp/gif 原图会先解码压成 JPEG
   - 末尾 4KB `PADDING`，方便后续补译文时重写标签
 - 这些是 FLAC 标准字段，foobar2000 / VLC / Poweramp / 多数音乐播放器直接读得到**歌名、歌手、专辑、歌词、封面**；`GOMUSIC_*` 自定义字段被忽略但不影响。
@@ -30,6 +30,6 @@
 - 26.11.97 的档位修复、真实离线模式（无网自动进 / 恢复退出 / 首页只列已下载 / 歌单全显示 / 其余页刷新）全部保留。
 
 ## 说明与限制
-`mapi.myocd.de5.net` 在沙盒返回 403，本次**未做实机联网 / 画面验收**，以 CI 编译＋签名校验为准。内嵌只覆盖 **FLAC 与 MP3**：若无损档位实际返回 M4A/OGG，不改容器（避免弄坏文件），信息完整留在 App 索引里，但第三方播放器看不到自定义字段。重建 FLAC metadata 会丢弃原 SEEKTABLE，个别播放器首次 seek 会重新扫描。译文回写用 `ContentResolver.openOutputStream(uri, "w")` 截断重写同一文件，失败时音频不受影响、译文留内存缓存。内嵌封面是原图 JPEG/PNG，不再转 WebP（兼容性优先）。旧版下载记录的新字段都带默认值，可正常反序列化。
+`mapi.myocd.de5.net` 在沙盒返回 403，本次**未做实机联网 / 画面验收**，以 CI 编译＋签名校验为准。内嵌只覆盖 **FLAC 与 MP3**：若无损档位实际返回 M4A/OGG，不改容器（避免弄坏文件），信息完整留在 App 索引里，但第三方播放器看不到自定义字段。重建 FLAC metadata 会丢弃原 SEEKTABLE，个别播放器首次 seek 会重新扫描。译文回写优先用 `ContentResolver.openOutputStream(uri, "wt")` 截断重写同一文件（失败回退 `"w"`），失败时音频不受影响、译文留内存缓存。内嵌封面是原图 JPEG/PNG，不再转 WebP（兼容性优先）。旧版下载记录的新字段都带默认值，可正常反序列化。
 
 附带资源（25 张封面图与 4 个接口链接）解析全部失败，未用于本次改动。

@@ -1137,6 +1137,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val online = withContext(Dispatchers.IO) { isOnline() }
             val wasOffline = offline
             offline = !online
+            if (!online) {
+                // 26.11.99：清掉「在线加载超时」留下的空歌词缓存，否则切回
+                // 同一首歌时 onItem 的 id == lyricSsid 会直接复用那份空结果。
+                lyricJob?.cancel()
+                lyric = emptyList()
+                wordLyric = null
+                lyricSsid = null
+                lyricLoadingFor = null
+            }
             songs = withContext(Dispatchers.IO) {
                 if (online) buildLocalLibrary() else LocalLib.songs(app, prefs.downloads)
             }
@@ -3521,6 +3530,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             pushHistory(id) // 本地与网易云统一记录
             rememberSongs(listOfNotNull(songMap[id] ?: nmKnown[id] ?: snapshots[id]))
         }
+
         // 26.11.34 / 26.11.96：设备本地音频 —— 信息主要来自文件标签；
         // 缺网易云 id 时按歌名+歌手在线查找并写入本地 meta，播放时就能用
         // 这个 id 在线补齐逐字歌词 / 封面等（detail 也一并存进 meta）。
@@ -3540,7 +3550,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         val artist = snap?.artist?.takeIf { it.isNotBlank() }
                             ?: item?.mediaMetadata?.artist?.toString().orEmpty()
                         var nid = LocalLib.localMeta(app, id)?.nmId ?: 0L
-                        if (nid <= 0L && title.isNotBlank()) {
+                        if (!offline && nid <= 0L && title.isNotBlank()) {
                             nid = runCatching { Netease.resolveSongId(title, artist) }.getOrDefault(0L)
                             if (nid > 0L) {
                                 val online = runCatching { Netease.onlineSong(nid) }.getOrNull()
@@ -3560,7 +3570,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         }
                         var word: WordLyric? = null
                         // 本地没有内嵌歌词时，用刚查到的网易云 id 在线取一份
-                        if (raw.isBlank() && nid > 0L) {
+                        if (!offline && raw.isBlank() && nid > 0L) {
                             val lr = runCatching { Prefetcher.warmLyric(nid) }.getOrNull()
                             if (lr != null && lr.lrc.isNotBlank()) {
                                 raw = lr.lrc
@@ -3583,6 +3593,34 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             return
         }
+        // 26.11.99：离线模式必须排在网易云在线分支之前（设备本地分支保持在
+        // 前，但它内部已用 !offline 关掉联网，只读文件标签 / 同目录歌词）。
+        // 下载的歌 ssid 多是 nm_xxx，以前先命中网易云在线分支，
+        // 离线时 Prefetcher.warmLyric / Netease.lyric 重试退避直到 8s 超时，
+        // 而 localLyrics 兜底写在 withTimeoutOrNull 块内、网络请求之后 ——
+        // 超时后根本执行不到，歌词永远为空。这里统一只读本地、一个包都不发。
+        if (offline) {
+            updateCover(
+                (songMap[id] ?: nmKnown[id])?.coverUrl
+                    ?: item?.mediaMetadata?.artworkUri?.toString()
+                    ?: downloads.firstOrNull { it.ssid == id }?.cover?.takeIf { it.isNotBlank() }
+            )
+            loadLocalTransIfNeeded(id)
+            qualities = downloadedQualities(id)
+            lyricJob = viewModelScope.launch {
+                val (lrc, word) = withContext(Dispatchers.IO) { tagLyrics(id) }
+                if (curSsid == id) {
+                    lyric = lyricLines(lrc)
+                    // 有 yrc 就用逐字模型；没有则按整行一组渲染，绝不留空
+                    installWordLyric(word, id, lrc)
+                    lyricLoading = false
+                    lyricSsid = id
+                }
+                if (lyricLoadingFor == id) lyricLoadingFor = null
+            }
+            return
+        }
+
         updateCover((songMap[id] ?: nmKnown[id])?.coverUrl ?: item?.mediaMetadata?.artworkUri?.toString())
         // 缓存里没有译文时，从随下载保存的文件里调回来（离线播放尤其需要）
         loadLocalTransIfNeeded(id)
@@ -3658,29 +3696,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     // 老 /lyric、本地、本地、离线歌词也统一进逐字模型；
                     // 同时把持久化的接口译文重新贴回，切歌回来不会丢。
                     installWordLyric(w, id, t)
-                    lyricLoading = false
-                    lyricSsid = id
-                }
-                if (lyricLoadingFor == id) lyricLoadingFor = null
-            }
-            return
-        }
-        // 离线模式：直接读本地歌词，绝不发网络请求
-        // （否则会走 3 次重试 + 退避等待，歌词要十几秒才出来，还会拖住其他请求）
-        if (offline) {
-            // 26.11.97：离线只播已下载文件，歌词与歌曲信息一律从文件自身读
-            qualities = downloadedQualities(id)
-            lyricJob = viewModelScope.launch {
-                val (tagLrc, tagWord) = withContext(Dispatchers.IO) { tagLyrics(id) }
-                val t = tagLrc.ifBlank {
-                    withTimeoutOrNull(lyricTimeoutMs) {
-                        withContext(Dispatchers.IO) { localLyrics(id) }
-                    } ?: ""
-                }
-                if (curSsid == id) {
-                    lyric = lyricLines(t)
-                    // ID3 里有 yrc 就用逐字模型，没有才退化成整行一组
-                    installWordLyric(tagWord, id, t)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -4821,22 +4836,76 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 26.11.97：播放已下载歌曲时，从音频文件自身的 ID3 标签读回歌词。
      * yrc 逐字原文优先，没有 yrc 才用 lrc；两者都没有返回空，由调用方退本地兜底。
      */
+    /**
+     * 26.11.99：离线 / 本地歌词统一入口，**绝不发网络请求**。
+     *
+     * 之前只读 FLAC/ID3 标签，可 26.11.98 单文件化后这些情况全都拿不到词：
+     *  - M4A / OGG 音源没内嵌标签，信息只留在下载索引 metaInline 里；
+     *  - 标签写入失败、或文件被别的工具重写过；
+     *  - 旧版下载记录只有 .lrc / .yrc sidecar。
+     * 现在按「文件内嵌标签 → 索引内联 meta → 旧 sidecar → 文件头通用标签
+     * → 设备本地歌词」依次兜底，任何一层有词都能播。
+     */
     private fun tagLyrics(id: String): Pair<String, WordLyric?> {
-        val rec = downloads.firstOrNull { it.ssid == id && it.audio.isNotBlank() }
-            ?: return "" to null
-        val t = runCatching { LocalLib.tagsOf(app, rec) }.getOrNull() ?: return "" to null
-        if (t.yrc.isNotBlank()) {
-            val w = runCatching { WordLyricParser.parse(yrc = t.yrc, lrc = t.lrc) }.getOrNull()
-            return (t.lrc.ifBlank { w?.toLrc().orEmpty() }) to w
+        val rec = downloads.firstOrNull { it.ssid == id }
+        var lrc = ""
+        var yrc = ""
+
+        // 1. 单个音频文件内嵌标签（FLAC VORBIS_COMMENT / MP3 ID3）
+        val t = rec?.let { runCatching { LocalLib.tagsOf(app, it) }.getOrNull() }
+        if (t != null) { lrc = t.lrc; yrc = t.yrc }
+
+        // 2. 下载索引里的完整 DownloadMeta（metaInline / 旧 meta.json / localmeta）
+        val meta = rec?.let { runCatching { LocalLib.readMeta(app, it) }.getOrNull() }
+        if (meta != null) {
+            if (lrc.isBlank()) lrc = meta.lrc
+            if (yrc.isBlank()) yrc = meta.yrc
         }
-        return t.lrc to null
+
+        // 3. 旧版独立歌词文件
+        if (rec != null) {
+            if (lrc.isBlank() && rec.lyric.isNotBlank())
+                lrc = runCatching { LocalLib.readText(app, rec.lyric) }.getOrDefault("")
+            if (yrc.isBlank() && rec.yrc.isNotBlank())
+                yrc = runCatching { LocalLib.readText(app, rec.yrc) }.getOrDefault("")
+        }
+
+        // 4. 别的工具写进容器头尾的歌词（Vorbis / ID3 / MP4 / APE…）
+        if (lrc.isBlank() && rec != null && rec.audio.isNotBlank()) {
+            val u = runCatching { Uri.parse(rec.audio) }.getOrNull()
+            if (u != null) lrc = runCatching {
+                TagLyrics.best(app, u, 0L)?.text.orEmpty()
+            }.getOrDefault("")
+        }
+
+        // 5. 只有 yrc 没有 lrc 时，用逐字模型反推出可解析的 LRC
+        val word = if (yrc.isNotBlank())
+            runCatching { WordLyricParser.parse(yrc = yrc, lrc = lrc) }.getOrNull()
+        else null
+        if (lrc.isBlank() && word != null)
+            lrc = runCatching { word.toLrc() }.getOrDefault("")
+
+        // 6. 纯文本歌词补时间轴，否则「有词但不会滚动 / 看起来没解析」
+        return ensureTimed(lrc) to word
+    }
+
+    /** 给没有时间轴的纯文本歌词补递增时间戳（每句 5 秒） */
+    private fun ensureTimed(lrc: String): String {
+        if (lrc.isBlank() || lrc.contains(Regex("""\[\d{1,3}:\d{2}"""))) return lrc
+        val lines = lrc.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && it != "Music" }
+        if (lines.isEmpty()) return lrc
+        return lines.mapIndexed { i, line ->
+            val sec = i * 5
+            "[%02d:%02d.00]%s".format(sec / 60, sec % 60, line)
+        }.joinToString("\n")
     }
 
     /** 本地歌词：26.11.98 起优先从单个音频文件内嵌标签读，旧 sidecar 兼容兜底 */
     fun localLyrics(ssid: String): String {
-        val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
         val inline = tagLyrics(ssid).first
         if (inline.isNotBlank()) return inline
+        val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
         return LocalLib.readText(app, rec.lyric)
     }
 

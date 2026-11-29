@@ -519,8 +519,13 @@ object LocalLib {
             it.endsWith(".flac") || it.endsWith(".mp3") || it.endsWith(".m4a") ||
                 it.endsWith(".ogg")
         } || Prefs(ctx).downloads.any { it.audio == ref }
-        val t = if (tag != null) tag.transJson
-        else if (looksAudio) "" else readText(ctx, ref)
+        var t = tag?.transJson.orEmpty()
+        if (t.isBlank() && looksAudio) {
+            // 26.11.99：M4A/OGG 或标签没写成时，译文仍在下载索引的 metaInline 里
+            val rec = Prefs(ctx).downloads.firstOrNull { it.audio == ref }
+            if (rec != null) t = readMeta(ctx, rec)?.trans.orEmpty()
+        }
+        if (t.isBlank() && !looksAudio) t = readText(ctx, ref)
         if (t.isBlank()) return emptyList()
         return runCatching {
             val arr = Http.json.parseToJsonElement(t) as? kotlinx.serialization.json.JsonArray

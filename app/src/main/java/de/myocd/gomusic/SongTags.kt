@@ -254,7 +254,7 @@ object SongTags {
                 val si = streamInfo ?: return@runCatching false
                 val blocks = ArrayList<ByteArray>()
                 blocks += block(0, si, false)
-                blocks += vorbisBlock(meta)
+                blocks += vorbisBlock(meta, cover, mime)
                 pictureBlock(cover, mime)?.let { blocks += it }
                 // 末尾留 4KB PADDING，方便后续更新译文时重写标签
                 blocks += block(1, ByteArray(4096), true)

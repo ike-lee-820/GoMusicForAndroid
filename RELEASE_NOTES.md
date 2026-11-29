@@ -25,7 +25,7 @@
 
 ### 播放读回来
 
-- `SongTags.read()` 先解析 FLAC VORBIS_COMMENT + PICTURE，再 ID3，再系统 `MediaMetadataRetriever` 兜底。
+- `SongTags.read()` 先解析 FLAC VORBIS_COMMENT + PICTURE（独立 PICTURE 块缺失时从 `METADATA_BLOCK_PICTURE` 的 Base64 兜底还原封面），再 ID3，再系统 `MediaMetadataRetriever` 兜底；歌词优先读 `GOMUSIC_LRC` / `SYNCEDLYRICS` 保住时间轴。
 - 离线首页 / 歌单列表、`onItem()` 歌词、`localLyrics()`、`readTrans()` 统一从**这一个音频文件**读：yrc 逐字原文优先喂逐字模型，其次 lrc，译文从 `GOMUSIC_TRANS` 读，标题/歌手/专辑/网易云 id 与通知栏、锁屏同源。
 - 26.11.97 的档位修复、真实离线模式（无网自动进 / 恢复退出 / 首页只列已下载 / 歌单全显示 / 其余页刷新）全部保留。
 

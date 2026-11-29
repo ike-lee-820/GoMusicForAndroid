@@ -185,7 +185,8 @@ object SongTags {
         put("GOMUSIC_TRANS", meta.trans)
         if (cover != null && cover.isNotEmpty()) {
             put("METADATA_BLOCK_PICTURE",
-                Base64.encodeToString(picturePayload(cover, mime), Base64.NO_WRAP))
+                Base64.encodeToString(
+                    block(6, picturePayload(cover, mime), false), Base64.NO_WRAP))
         }
         return out
     }
@@ -468,6 +469,16 @@ object SongTags {
                     4 -> parseVorbis(p, kv)
                     6 -> {
                         val pic = parsePicture(p)
+                        if (pic != null) { cover = pic.first; coverMime = pic.second }
+                    }
+                }
+            }
+            if (cover == null) {
+                val b64 = kv["METADATA_BLOCK_PICTURE"]
+                if (!b64.isNullOrBlank()) {
+                    val raw = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                    if (raw != null && raw.size > 4 && (raw[0].toInt() and 0x7f) == 6) {
+                        val pic = parsePicture(raw.copyOfRange(4, raw.size))
                         if (pic != null) { cover = pic.first; coverMime = pic.second }
                     }
                 }

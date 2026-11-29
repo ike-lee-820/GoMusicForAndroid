@@ -1,44 +1,35 @@
-# GoMusic 26.11.97
+# GoMusic 26.11.98
 
-## ① 修掉「文件名音质 ≠ 实际音质」
+## 修正上一版理解偏差：元信息合并进 FLAC 本身，交付只有一个文件
 
-根因在取地址链：`audioWithLevel(id, quality)` 里 `level` 为空时，代码无脑把 `quality` 过一遍 `nmLevelOfQuality()`，而这个函数只认 `lossless / high / normal`。下载弹窗选的是网易云档位 key（`exhigh`、`hires`、`jyeffect`…），到这儿一律掉到 `standard` —— 选「极高 320k」实际下到 128k，文件名却按所选/另一套标签写，于是档位对不上。
+26.11.96/97 把「meta 元信息」做成了 `歌曲信息/*.json` sidecar + 封面 webp + `.lrc`/`.yrc`，26.11.97 还只对 MP3 写了 ID3。这版按你的要求**全部塞进音频文件自身**，且以 **FLAC 原生标签**为主：`Download/GoMusic/音乐/` 里每首歌只产生**一个** `.flac`（或其它真实容器），拷走这一个文件，别的播放器也认。
 
-- `Netease.resolveAudioUrl()`：先判断传入的是不是完整档位 key（在 `NM_LEVELS` 里），是就从它开始降档；不是才按老键映射。播放侧传 `high/exhigh` 的既有路径仍兼容。
-- 文件名一律带**实际拿到的档位**，且用与界面同一个 `qualityLabel()`（中文），不再只在「同歌已有别的音质」时才带后缀、后缀写英文 key。
-- `qualityLabel()` 补齐 `standard / higher / exhigh` 的中文映射，下载记录、toast、文件名三处显示同源。
-- 下载记录仍写服务端返回的真实档位（请求 lossless 降到 exhigh 就记 exhigh），不做冒充。
+### FLAC 里写什么
 
-## ② 真·离线模式：没网自动进，恢复可退出
+按 FLAC 规范重建文件头 METADATA_BLOCK（音频帧原样拷贝，不重编码）：
 
-`MainViewModel` 注册 `ConnectivityManager` 默认网络回调，按 `activeNetwork + NET_CAPABILITY_INTERNET / VALIDATED` 判真实联网：
+- 保留 `STREAMINFO`（必须第一块），丢弃旧的 VORBIS_COMMENT / PICTURE / PADDING / SEEKTABLE，重建：
+  - `VORBIS_COMMENT`：`TITLE`、`ARTIST`、`ALBUMARTIST`、`ALBUM`、`UNSYNCEDLYRICS`（标准歌词字段）、`LYRICS`、`YRC`（逐字原文）、`NM_ID`、`SSID`、`QUALITY`、完整 `GOMUSIC_META` JSON、译文 `GOMUSIC_TRANS`
+  - `PICTURE`：type=3 前置封面，mime 用 `image/jpeg` / `image/png`（不写 webp，保证第三方播放器识别）；webp/gif 原图会先解码压成 JPEG
+  - 末尾 4KB `PADDING`，方便后续补译文时重写标签
+- 这些是 FLAC 标准字段，foobar2000 / VLC / Poweramp / 多数音乐播放器直接读得到**歌名、歌手、专辑、歌词、封面**；`GOMUSIC_*` 自定义字段被忽略但不影响。
+- MP3 仍写 ID3v2.4（`TIT2/TPE1/TALB/USLT/APIC` + `TXXX`），并补上 `GOMUSIC_META` / `GOMUSIC_TRANS` 自包含。
 
-- 启动时、断网 `onLost`、能力变化 `onCapabilitiesChanged` 都会判定；没网自动进入离线，网络恢复自动退出并重新组装曲库（带 toast 提示）。
-- 顶部离线条、设置页、错误页的按钮统一改成「刷新」→ `refreshOffline()`：网络已恢复就退出离线并重载，仍无网则保持离线。
-- 离线时 `songs` 只由已下载记录组成；搜索、首页推荐位、翻页、歌单同步全部提前返回，不发任何网络请求。
+### 真·单文件
 
-**页面分工**：
-- **首页**：只显示全部已下载歌曲（沿用离线专属列表，标题/歌手/专辑来自文件元数据）
-- **歌单**：照常显示所有歌单，歌单里的歌名从快照 / 下载记录兜底，不因离线消失
-- **歌曲 / 专辑 / 歌手**：显示「离线模式 · 刷新并重新检测网络」提示页，要恢复在线内容就点刷新（或等网络自动恢复）
+- 下载流程改为：音频先落到 App 私有临时文件 → 按魔数识别真实容器（`fLaC` / `ID3` / `ftyp` / `OggS`，不再靠 URL 扩展名猜）→ 取封面与 yrc/lrc → 把全部 meta 写进这个文件 → 再以正确扩展名**一次性**写入公共下载目录。
+- **不再生成** `封面/*.webp`、`歌词/*.lrc/.yrc`、`歌曲信息/*.json`、`翻译/*.trans.json`、私有 `localmeta_*.json`（下载歌曲）。旧记录仍可读取、删除时照常清理。
+- 译文也不再另存文件：`ensureTranslated` 通过 `SongTags.updateInline()` 改写同一个音频文件的 `GOMUSIC_TRANS`，保留原 PICTURE 封面。
+- 完整 `DownloadMeta` 同时存一份在 App 的下载索引里（`DownloadRecord.metaInline`），容器不支持内嵌时兜底；这只是数据库记录，不是交付文件。
+- 列表封面缩略图放 App 私有 `filesDir/covers/`，清掉可从 FLAC 里的 PICTURE 自动重建，不随交付、不占下载目录。
 
-## ③ 下载的音乐信息写进歌曲文件本身，播放时读回来
+### 播放读回来
 
-新增 `SongTags.kt`：下载完成后把 `DownloadMeta` 写进音频文件的 **ID3v2.4 标签**——
-
-- 标准帧：`TIT2` 标题、`TPE1` 歌手、`TALB` 专辑、`USLT` 歌词、`APIC` 封面（统一标 `image/jpeg`，兼容第三方播放器）
-- 自定义 `TXXX`：`NM_ID` 网易云 id、`SSID`、`QUALITY` 实际档位、`YRC` 逐字歌词原文
-- 写入是流式前置/替换标签，临时文件完整生成后才覆盖原音频；失败不动音频文件，`meta.json` 与私有目录 sidecar 仍是完整兜底
-- 只对 **URL 明确为 .mp3** 的文件写：无扩展名的 CDN 地址可能是 FLAC/M4A，往容器头塞 ID3 会弄坏文件，这种情况只留 sidecar
-
-播放端：
-
-- `LocalLib.songs(ctx, recs)` 优先用 `SongTags.read()` 读文件标签构造 `Song`，标题/歌手/专辑/网易云 id 与「播放时读到的元数据」同源；读不到再退回下载记录（带缓存，不反复读文件头）
-- `onItem()` 的离线 / 非网易云分支新增 `tagLyrics()`：**yrc 逐字原文优先**，直接喂给 `WordLyric` 逐字模型；没有 yrc 才用 lrc，再退本地 .lrc 文件
-- 队列 `MediaItem` 的 `MediaMetadata` 本来就带这些信息，离线播放通知栏/锁屏也是同一份
-
-## 保留
-26.11.96 的两段式下载弹窗、WebP 封面、sidecar meta、cloudsearch、一起听、电台、私信、歌单双向同步、旧曲库源站移除等全部不变。
+- `SongTags.read()` 先解析 FLAC VORBIS_COMMENT + PICTURE，再 ID3，再系统 `MediaMetadataRetriever` 兜底。
+- 离线首页 / 歌单列表、`onItem()` 歌词、`localLyrics()`、`readTrans()` 统一从**这一个音频文件**读：yrc 逐字原文优先喂逐字模型，其次 lrc，译文从 `GOMUSIC_TRANS` 读，标题/歌手/专辑/网易云 id 与通知栏、锁屏同源。
+- 26.11.97 的档位修复、真实离线模式（无网自动进 / 恢复退出 / 首页只列已下载 / 歌单全显示 / 其余页刷新）全部保留。
 
 ## 说明与限制
-`mapi.myocd.de5.net` 在沙盒返回 403，本次**未做实机联网 / 画面验收**，以 CI 编译＋签名校验为准。ID3 写入只覆盖 MP3；FLAC / M4A 仍靠 `meta.json` 与私有目录 sidecar（信息不丢，但换设备用别的播放器打开时看不到自定义字段）。联网判定以系统 `NetworkCapabilities` 为准， captive portal 这类「连上 WiFi 但未认证」的场景按传输类型兜底算在线，必要时手动刷新即可。`DownloadMeta` 新增 `tagsWritten` 带默认值，旧记录可正常反序列化。
+`mapi.myocd.de5.net` 在沙盒返回 403，本次**未做实机联网 / 画面验收**，以 CI 编译＋签名校验为准。内嵌只覆盖 **FLAC 与 MP3**：若无损档位实际返回 M4A/OGG，不改容器（避免弄坏文件），信息完整留在 App 索引里，但第三方播放器看不到自定义字段。重建 FLAC metadata 会丢弃原 SEEKTABLE，个别播放器首次 seek 会重新扫描。译文回写用 `ContentResolver.openOutputStream(uri, "w")` 截断重写同一文件，失败时音频不受影响、译文留内存缓存。内嵌封面是原图 JPEG/PNG，不再转 WebP（兼容性优先）。旧版下载记录的新字段都带默认值，可正常反序列化。
+
+附带资源（25 张封面图与 4 个接口链接）解析全部失败，未用于本次改动。

@@ -53,6 +53,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.encodeToString
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -1042,13 +1043,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 2. 缓存里已有译文：跳过接口请求，但照样一起保存
         val cached = transCache[id]?.takeIf { it.any { v -> v.isNotBlank() } }
         if (cached != null) { saveTrans(id, s, cached); return }
-        // 3. 取歌词（以随下载保存的那份为准，保证离线时行序一致）
-        var lrc = withContext(Dispatchers.IO) { LocalLib.readText(app, rec.lyric) }
+        // 3. 取歌词：26.11.98 单文件后从 FLAC/MP3 内嵌标签读，保证离线行序一致
+        var lrc = withContext(Dispatchers.IO) {
+            LocalLib.readMeta(app, rec)?.lrc.orEmpty().ifBlank { localLyrics(id) }
+        }
         if (lrc.isBlank()) {
             lrc = withContext(Dispatchers.IO) {
                 val nid = neteaseIdOf(id)
                 if (nid != null) runCatching { Netease.lyric(nid) }.getOrDefault("")
-                else runCatching { localLyrics(id) }.getOrDefault("")
+                else ""
             }
         }
         if (lrc.isBlank()) return
@@ -1067,16 +1070,34 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 把译文写进下载目录，并更新记录与缓存（在线播放也能立刻用） */
     private suspend fun saveTrans(id: String, s: Song, lines: List<String>) {
-        val ref = withContext(Dispatchers.IO) { LocalLib.writeTrans(app, s, lines) }
+        val pair = withContext(Dispatchers.IO) {
+            val ref = LocalLib.writeTrans(app, s, lines)
+            // 译文已写进同一个音频文件；索引里也留一份，容器不支持内嵌时兜底
+            val inline = if (ref.isBlank()) "" else runCatching {
+                val rec = prefs.downloads.firstOrNull { it.ssid == id }
+                val m = rec?.let { LocalLib.readMeta(app, it) } ?: DownloadMeta(ssid = id)
+                val body = Http.json.encodeToString(lines)
+                Http.json.encodeToString(m.copy(trans = body))
+            }.getOrDefault("")
+            ref to inline
+        }
+        val ref = pair.first
         if (ref.isBlank()) return
         withContext(Dispatchers.Main) {
-            val l = prefs.downloads.map { if (it.ssid == id) it.copy(trans = ref) else it }
+            // 26.11.98：trans 现在指向「那一个音频文件」。同歌多音质时只给
+            // audio 匹配的那条写引用，否则删另一个音质会误删这一个文件。
+            val l = prefs.downloads.map {
+                if (it.ssid == id) it.copy(
+                    trans = if (it.audio == ref) ref else "",
+                    metaInline = pair.second,
+                ) else it
+            }
             prefs.downloads = l
             downloads = l
             transCache = transCache + (id to lines)
             prefs.lyricTrans = transCache
         }
-        NmLog.note("译文已随下载保存：$id（${lines.count { it.isNotBlank() }} 句）")
+        NmLog.note("译文已写进音频文件：$id（${lines.count { it.isNotBlank() }} 句）")
     }
 
     val lyricIndex: Int by derivedStateOf {
@@ -4811,9 +4832,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         return t.lrc to null
     }
 
-    /** 本地歌词：在线取不到时用 */
+    /** 本地歌词：26.11.98 起优先从单个音频文件内嵌标签读，旧 sidecar 兼容兜底 */
     fun localLyrics(ssid: String): String {
         val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
+        val inline = tagLyrics(ssid).first
+        if (inline.isNotBlank()) return inline
         return LocalLib.readText(app, rec.lyric)
     }
 

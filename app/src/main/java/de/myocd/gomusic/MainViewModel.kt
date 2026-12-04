@@ -1663,22 +1663,25 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // 26.12.2：歌曲 / 头像 / 专辑列表三个请求并行，不再等歌曲回来才发后两个
-            val bundle = withContext(Dispatchers.IO) {
-                coroutineScope {
-                    val songs = async {
-                        runCatching { Netease.songsOf(kind, id, NM_PAGE_SIZE, 0) }
-                            .getOrDefault(emptyList())
+            val bundle: Triple<List<Song>, Group?, List<Group>?> =
+                withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val songs: kotlinx.coroutines.Deferred<List<Song>> = async {
+                            runCatching { Netease.songsOf(kind, id, NM_PAGE_SIZE, 0) }
+                                .getOrDefault(emptyList())
+                        }
+                        val detail: kotlinx.coroutines.Deferred<Group?>? =
+                            if (kind == "artist") async {
+                                runCatching { Netease.artistDetail(id) }.getOrNull()
+                            } else null
+                        val albums: kotlinx.coroutines.Deferred<List<Group>>? =
+                            if (kind == "artist") async {
+                                runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, 0) }
+                                    .getOrDefault(emptyList())
+                            } else null
+                        Triple(songs.await(), detail?.await(), albums?.await())
                     }
-                    val detail = if (kind == "artist") async {
-                        runCatching { Netease.artistDetail(id) }.getOrNull()
-                    } else null
-                    val albums = if (kind == "artist") async {
-                        runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, 0) }
-                            .getOrDefault(emptyList())
-                    } else null
-                    Triple(songs.await(), detail?.await(), albums?.await())
                 }
-            }
             val l = bundle.first
             keepNetease(l)
             nmPageSongs = l

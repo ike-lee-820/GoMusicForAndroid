@@ -1263,8 +1263,6 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
             // 抑制窗口现在只由下面 pointerInput 里的真实手指事件设置。
             val held = System.currentTimeMillis() <= userScrollUntil.longValue
             val a = w.activeIndex(framePos.longValue)
-            // 行级歌词滚动更快一些：检测 60ms + 360ms 动画，约 420ms 到位
-            val scrollNs = if (wordTiming) 520_000_000L else 360_000_000L
             // 26.12.2：滚动时长两种歌词统一，切句后统一延迟启动滚动动画
             val scrollNs = LYRIC_SCROLL_NS
             if (a != lastActive) {

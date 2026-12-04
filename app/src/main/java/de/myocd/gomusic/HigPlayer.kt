@@ -1138,6 +1138,22 @@ private fun LyricsPane(
 }
 
 /**
+ * 26.12.11：**每一句都要按 50ms 依次接力**。
+ *
+ * 26.12.7 为了「当前句最后滚到位」，把段数砍成 rank+1、行波纹只覆盖
+ * j=0..rank+2，还把制作信息行与间奏三点行直接排除 —— 于是当前句之后的
+ * 可见句、以及 meta / 间奏行**完全不动**，看起来就不是「每一句依次 +50ms」。
+ *
+ * 现在：
+ *  · 行波纹只要 j>=0 就按 `j*50ms` 错峰启动，不再有 rank+2 上界，
+ *    也不再跳过 `line.meta` / `breakKind==1`；制作信息与间奏行同样接力，
+ *    只是它们自身的静态展示 / 三点动画语义不变；
+ *  · 列表整体滚动的段数 n = **本轮全部可见行数**，第 k 段在 k*50ms 启动，
+ *    与行波纹 j=k 同相位，每一句都有自己的那一段，不再只到当前句为止；
+ *  · 当前句仍是幅度焦点（depth 最大），但不再是「最后一句才启动」；
+ *  · 26.12.8 的 smootherstep 尾段滑行、最后一段 smootherstep、cascadeFade
+ *    整体渐隐、钟形包络、连续高亮淡化全部保留。
+ *
  * 26.12.8：只修「滚动的停止阶段太生硬激烈」。
  *
  * 26.12.7 的收尾是三处急动作叠在一起：
@@ -1198,7 +1214,7 @@ private fun LyricsPane(
  */
 private const val CASCADE_STEP_MS = 50L      // 用户要的逐句层次：每句多等 50ms
 private const val CASCADE_SEG_MS = 240L      // 26.12.6：420→240，波峰更分明
-private const val CASCADE_MAX_SEG = 8       // 接力最多 8 段，避免可见行过多时拖太长
+private const val CASCADE_MAX_SEG = 12      // 26.12.11：8→12，保证正常可见行「每一句都要」，不被截断
 private const val CASCADE_LIFT_DP = 20f      // 26.12.6：8→20dp，层次看得见
 /** 26.12.8：停止阶段的绵长滑行，占时 300ms、承担最后 7% 位移 */
 private const val CASCADE_TAIL_MS = 300L
@@ -1319,13 +1335,15 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
             cascadeFade.floatValue = 0f
         }
 
-        /** 26.12.7：一轮「旧句先 → 当前句最后」的同相位接力滚动 */
+        /** 26.12.11：一轮「可见区每一句依次 +50ms」的同相位接力滚动 */
         fun startCascade(a: Int) {
             scrollJob?.cancel()
             scrollJob = launch {
                 val vis = state.layoutInfo.visibleItemsInfo
                 val first = vis.firstOrNull()?.index ?: a
                 val rank = vis.indexOfFirst { it.index == a }.coerceAtLeast(0)
+                // 26.12.11：本轮**全部**可见行都参与 50ms 接力，不再只到当前句
+                val count = vis.size.coerceAtLeast(1)
                 cascadeFirst.intValue = first
                 cascadeRank.intValue = rank
                 cascadeTarget.intValue = a
@@ -1335,7 +1353,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     hlTo.intValue = a
                     hlT.floatValue = 0f
                 }
-                state.cascadeScrollToItem(a, rank) { ms, p, fade ->
+                state.cascadeScrollToItem(a, count) { ms, p, fade ->
                     cascadePhase.longValue = ms
                     cascadeFade.floatValue = fade
                     if (!wordTiming && ms >= 0L) hlT.floatValue = p
@@ -1453,9 +1471,10 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                 }
             }
-            // 26.12.7：从最上方可见旧句到当前句逐句接力，当前句最后滚。
-            // j = i - first，j=0 的旧句先动、每往下一句晚 50ms，
-            // j=rank（当前句）最后启动；未来 2 行只留小幅余韵。
+            // 26.12.11：本轮**每一句**可见歌词都按 j = i - first 依次晚 50ms
+            // 启动（j=0 最上方那句先动，逐句往下），没有 rank+2 上界，
+            // 制作信息行 / 间奏三点行也照样接力；当前句只是幅度焦点，
+            // 不再是最后一句才动。
             val cascadePx = with(LocalDensity.current) { CASCADE_LIFT_DP.dp.toPx() }
             // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
@@ -1464,8 +1483,10 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                         val ms = cascadePhase.longValue
                         val j = i - cascadeFirst.intValue
                         val rank = cascadeRank.intValue
-                        val t = if (ms < 0L || line.breakKind == 1 || line.meta ||
-                            j < 0 || j > rank + 2) 0f
+                        // 26.12.11：只排除「还没轮到 / 不在本轮可见区」，
+                        // 其余每一句（含 meta / 间奏 / 当前句之后的未来句）
+                        // 都按 j*50ms 错峰，一个都不漏。
+                        val t = if (ms < 0L || j < 0) 0f
                         else ((ms - j.toLong() * CASCADE_STEP_MS).toFloat() /
                             CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
                         val depth = when {
@@ -1588,16 +1609,19 @@ private fun InterludeDots(
  * 26.12.5：onFrame 增加整体进度用于高亮交叉淡化，收尾等波纹自然走完；
  * 26.12.6：单段时长收紧到 240ms，速度曲线的接力起伏变得可见；
  * 26.12.7：段数由 rank 决定，整体滚动与行波纹同相位，当前句最后滚动到位；
- * 26.12.8：留 7% 位移给 300ms smootherstep 滑行，最后一段同曲线，波纹整体渐隐。
+ * 26.12.8：留 7% 位移给 300ms smootherstep 滑行，最后一段同曲线，波纹整体渐隐；
+ * 26.12.11：段数改回**全部可见行数**，行波纹也不再有上界 / 跳过 meta 与间奏，
+ *           每一句都按 50ms 依次接力。
  *
- * 总位移拆成 n 段（n = 可视行数，3~6），第 k 段在 k*50ms 启动、
- * 用 easeInOutCubic 平滑推进自己那一份；每帧把 n 段进度平均成整体进度，
- * 再用 scrollBy 连续推进 —— 列表始终在连续移动，速度曲线又因为每 50ms
- * 有一句接力而带层次。onFrame 把相位同步给每一行做轻微上抬。
+ * 总位移拆成 n 段（n = 本轮可见行数），第 k 段在 k*50ms 启动、用
+ * easeInOutCubic 平滑推进自己那一份（最后一段用 smootherstep）；每帧把 n 段
+ * 进度平均成整体进度，再用 scrollBy 连续推进 —— 列表始终在连续移动，
+ * 速度曲线又因为每 50ms 有一句接力而带层次。onFrame 把相位同步给每一行
+ * 做轻微上抬，每一行的 j 与第 k=j 段同相位。
  */
 private suspend fun LazyListState.cascadeScrollToItem(
     index: Int,
-    rank: Int,
+    visibleCount: Int,
     onFrame: (Long, Float, Float) -> Unit,
 ): Long {
     if (index < 0) return 0L
@@ -1612,13 +1636,13 @@ private suspend fun LazyListState.cascadeScrollToItem(
         onFrame(-1L, 1f, 0f)
         return 0L
     }
-    // 26.12.7：段数 = 从最上方可见旧句到当前句（rank+1），与行波纹的
-    // j=0..rank 完全同一相位；最后一段正是当前句 → 当前句最后滚到位。
-    val n = (rank + 1).coerceIn(1, CASCADE_MAX_SEG)
+    // 26.12.11：段数 = 本轮**全部可见行数**，第 k 段与行波纹 j=k 同相位；
+    // 每一句都有自己的 50ms 错峰段，不再只到当前句为止。
+    val n = visibleCount.coerceIn(1, CASCADE_MAX_SEG)
     val mainMs = (n - 1).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
-    val waveMs = (rank + 2).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
-    // 26.12.8：主阶段只走 93%，最后 7% 用 300ms smootherstep 绵长滑行到位；
-    // endMs 同时覆盖未来 2 行余韵，收尾期间位移与波纹都渐近归零。
+    // 最后一行（j=n-1）波纹走完的时刻正好也是 mainMs；
+    // 26.12.8 的尾段滑行再补 300ms，fade 同步从 1 渐隐到 0。
+    val waveMs = mainMs
     val endMs = maxOf(mainMs + CASCADE_TAIL_MS, waveMs)
     val mainFrac = 1f - CASCADE_TAIL_FRAC
     onFrame(0L, 0f, 1f)
@@ -1634,7 +1658,7 @@ private suspend fun LazyListState.cascadeScrollToItem(
                 for (k in 0 until n) {
                     val t = ((ms - k.toLong() * CASCADE_STEP_MS).toFloat() /
                         CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
-                    // 26.12.8：最后一段（当前句）换 smootherstep，
+                    // 26.12.8：最后一段换 smootherstep，
                     // 一阶/二阶导两端都为 0，急刹不再「激烈」；其余段不变。
                     val e = if (k == n - 1) smootherstep(t) else easeInOutCubic(t)
                     p += e / n

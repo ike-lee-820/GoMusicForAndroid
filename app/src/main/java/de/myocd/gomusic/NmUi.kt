@@ -257,6 +257,11 @@ private fun PageLoadingMore(text: String) {
 /** 网易云专辑 / 歌手页。歌手有「歌曲」「专辑」两栏，各自滑到底加载下一页 */
 @Composable
 fun NmSongsPage(vm: MainViewModel, s: Screen.NmSongs) {
+    // 26.11.101：专辑 / 歌手按参考图重做；歌单仍用原列表
+    if (s.kind == "album" || s.kind == "artist") {
+        AppleNmDetailPage(vm, s)
+        return
+    }
     val go = LocalGo.current
     val isArtist = s.kind == "artist"
     val cover = vm.nmPageCover ?: s.cover

@@ -47,7 +47,7 @@ object HigType {
 @Composable
 fun HigPageTitle(title: String, go: GoColors, modifier: Modifier = Modifier) {
     Text(
-        title,
+        S(title),
         fontSize = HigType.PageTitle,
         fontWeight = FontWeight.Bold,
         color = go.on,
@@ -58,7 +58,7 @@ fun HigPageTitle(title: String, go: GoColors, modifier: Modifier = Modifier) {
 @Composable
 fun HigSectionTitle(title: String, go: GoColors, modifier: Modifier = Modifier) {
     Text(
-        title,
+        S(title),
         fontSize = HigType.SectionTitle,
         fontWeight = FontWeight.SemiBold,
         color = go.on,

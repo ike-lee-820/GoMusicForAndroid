@@ -166,8 +166,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
             Modifier.fillMaxSize().padding(horizontal = 20.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
-            Text(
-                "选择播放设备", fontSize = 15.sp,
+            Text(S("选择播放设备"), fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold, color = go.on,
             )
             Spacer(Modifier.height(8.dp))
@@ -184,8 +183,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
                 )
                 Spacer(Modifier.weight(1f))
                 active?.let { d ->
-                    Text(
-                        "停止投屏", fontSize = 14.sp, color = go.primary,
+                    Text(S("停止投屏"), fontSize = 14.sp, color = go.primary,
                         modifier = Modifier.clickable {
                             scope.launch {
                                 runCatching {
@@ -245,26 +243,25 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(r.name, fontSize = 16.sp, color = go.on, maxLines = 1)
-                        Text("系统投射", fontSize = 12.sp, color = go.muted)
+                        Text(S("系统投射"), fontSize = 12.sp, color = go.muted)
                     }
                 }
                 Box(Modifier.fillMaxWidth().height((0.5f).dp).background(go.separator))
             }
 
             Spacer(Modifier.height(20.dp))
-            Text("手动添加设备", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = go.on)
+            Text(S("手动添加设备"), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = go.on)
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = manual,
                 onValueChange = { manual = it },
-                label = { Text("设备描述地址", fontSize = 13.sp) },
+                label = { Text(S("设备描述地址"), fontSize = 13.sp) },
                 placeholder = { Text("http://192.168.1.10:8200/rootDesc.xml", fontSize = 12.sp) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
-            Text(
-                "添加并投屏", fontSize = 14.sp, color = go.primary,
+            Text(S("添加并投屏"), fontSize = 14.sp, color = go.primary,
                 modifier = Modifier.clickable {
                     val loc = manual.trim()
                     if (loc.isBlank()) { hint = "请先填写设备描述地址"; return@clickable }

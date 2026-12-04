@@ -71,8 +71,7 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
         }
     }
     Spacer(Modifier.height(10.dp))
-    Text(
-        "全部板块一次性获取 · 无返回的自动隐藏 · 48 小时内直接使用缓存",
+    Text(S("全部板块一次性获取 · 无返回的自动隐藏 · 48 小时内直接使用缓存"),
         fontSize = 11.sp, color = go.muted,
     )
     Spacer(Modifier.height(6.dp))
@@ -114,8 +113,7 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
         }
         if (vm.radioHiddenShown && hidden.isNotEmpty()) {
             item {
-                Text(
-                    "以下板块没有返回内容，已隐藏。改好参数后可单独重取：",
+                Text(S("以下板块没有返回内容，已隐藏。改好参数后可单独重取："),
                     fontSize = 11.sp, color = go.muted,
                 )
                 Spacer(Modifier.height(6.dp))
@@ -158,7 +156,7 @@ private fun RadioFeedSection(vm: MainViewModel, go: GoColors, feed: RadioFeed) {
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             HigSectionTitle(feed.title, go, Modifier.weight(1f))
-            Text("${list.size} 条", fontSize = 11.sp, color = go.muted)
+            Text(S("${list.size} 条"), fontSize = 11.sp, color = go.muted)
         }
         if (feed.note.isNotBlank()) {
             Spacer(Modifier.height(4.dp))
@@ -229,8 +227,8 @@ private fun RadioItemRow(vm: MainViewModel, go: GoColors, item: RadioItem) {
                 Spacer(Modifier.width(4.dp))
                 GoButton("取消") { vm.radioDifmSub(item, false) }
             }
-            "program", "voice", "track" -> Text("播放", fontSize = 12.sp, color = go.primary)
-            else -> Text("查看", fontSize = 12.sp, color = go.primary)
+            "program", "voice", "track" -> Text(S("播放"), fontSize = 12.sp, color = go.primary)
+            else -> Text(S("查看"), fontSize = 12.sp, color = go.primary)
         }
     }
 }

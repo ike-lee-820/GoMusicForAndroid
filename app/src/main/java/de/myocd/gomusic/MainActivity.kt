@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
                 delay(1200L)
                 vm.autoCheckUpdate()
             }
-            // 后台预热简繁转换词典，避免第一次显示文字时卡一下
+            // 后台预热简繁对照表（繁体中文语言下用），避免首次显示卡一下
             LaunchedEffect(Unit) {
                 withContext(kotlinx.coroutines.Dispatchers.IO) { ZhConvert.warmUp() }
             }
@@ -100,9 +100,12 @@ class MainActivity : ComponentActivity() {
             val dark = resolveDark(vm.themeMode, isSystemInDarkTheme())
             GoTheme(vm.primary, rememberAppFont(vm.fontKind, vm.fontWght), vm.themeMode) {
                 StatusBarMode(dark)
-                // 简繁转换：设置一改，界面与文字全部跟着变
+                // 26.11.101：语言 + 阿拉伯语 RTL。切换后整棵树实时重组，无需重启
+                val lang = L10n.lang
                 androidx.compose.runtime.CompositionLocalProvider(
-                    LocalZhMode provides vm.zhConvert,
+                    androidx.compose.ui.platform.LocalLayoutDirection provides
+                        if (lang.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl
+                        else androidx.compose.ui.unit.LayoutDirection.Ltr,
                 ) {
                 MainScreen(vm)
                 // 全屏更新弹窗：启动检测到新版本 / 设置里点更新都会弹

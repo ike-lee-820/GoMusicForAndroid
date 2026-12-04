@@ -121,38 +121,20 @@ fun fmt(ms: Long): String {
 /** 等宽数字的样式常量：复用同一实例，避免每次组合都新建 TextStyle 影响文本测量缓存 */
 private val Tnum = TextStyle(fontFeatureSettings = "tnum")
 
-/** 按设置转换显示文本。模式由 [ZhMode] 提供，全局可改 */
+/**
+ * 26.11.101：简繁转换已移除，所有界面文案统一走 [S] 语言表。
+ * 读 L10n 的全局 Compose state 会自动订阅，切换语言时整棵树实时重组。
+ */
 @Composable
-fun zhText(s: String): String {
-    val m = LocalZhMode.current
-    return if (m == ZhConvert.OFF || m == ZhConvert.SEARCH_ONLY) s else ZhConvert.display(s, m)
-}
-
-/** 简繁转换模式，默认转成简体 */
-val LocalZhMode = androidx.compose.runtime.compositionLocalOf { ZhConvert.TO_SIMPLE }
+fun zhText(s: String): String = S(s)
 
 /**
- * 本地曲库（设备文件 / 已下载 / 导入歌单）搜索的匹配判断。
- *
- * 「仅搜索统一」模式下，把待匹配文本与关键词都归一成简体和繁体各比一次，
- * 这样用简体搜能出繁体结果、用繁体搜也能出简体结果，两种写法一起叠加回来。
- * 网易云的请求不走这里，保持原样。
+ * 26.11.101：简繁转换功能已删除，本地曲库匹配只做不区分大小写的包含判断。
+ * 繁体中文作为「界面语言」由 L10n 独立处理，不再影响搜索逻辑。
  */
-fun localMatch(text: String, q: String, mode: Int): Boolean {
+fun localMatch(text: String, q: String): Boolean {
     if (q.isEmpty()) return true
-    if (text.contains(q, ignoreCase = true)) return true
-    if (mode != ZhConvert.SEARCH_ONLY) return false
-    val tq = ZhConvert.toSimple(q)
-    if (tq != q) {
-        if (ZhConvert.toSimple(text).contains(tq, ignoreCase = true)) return true
-        if (ZhConvert.toTrad(text).contains(tq, ignoreCase = true)) return true
-    }
-    val hq = ZhConvert.toTrad(q)
-    if (hq != q) {
-        if (ZhConvert.toSimple(text).contains(hq, ignoreCase = true)) return true
-        if (ZhConvert.toTrad(text).contains(hq, ignoreCase = true)) return true
-    }
-    return false
+    return text.contains(q, ignoreCase = true)
 }
 
 @Composable

@@ -101,7 +101,7 @@ fun SearchPage(vm: MainViewModel) {
                 // 26.11.64：输入只更新本机即时匹配，掐断上一轮在途请求；
                 // 不写搜索记录、不发任何网络请求。回车才一次性搜三路。
                 onChange = { vm.onQueryChange(it) },
-                placeholder = "艺人、歌曲、歌词以及更多",
+                placeholder = S("艺人、歌曲、歌词以及更多"),
                 go = go,
                 onSearch = { if (vm.query.isNotBlank()) vm.searchAll(vm.query) },
             )
@@ -277,8 +277,7 @@ private fun PendingResults(
                 Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "按回车搜索「$query」",
+                Text(S("按回车搜索「$query」"),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = go.muted,
@@ -291,8 +290,7 @@ private fun PendingResults(
             items(local, key = { it.ssid }) { s -> SongRow(vm, go, s) }
         } else {
             item {
-                Text(
-                    "暂无匹配，回车可搜索歌手、专辑、歌曲",
+                Text(S("暂无匹配，回车可搜索歌手、专辑、歌曲"),
                     fontSize = 13.sp,
                     color = go.muted,
                     modifier = Modifier.padding(top = 12.dp),
@@ -470,7 +468,7 @@ private fun ArtistRow(vm: MainViewModel, go: GoColors, list: List<Group>) {
                     color = go.on, maxLines = 2, textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text("艺人", fontSize = 11.sp, color = go.muted)
+                Text(S("艺人"), fontSize = 11.sp, color = go.muted)
             }
         }
     }
@@ -543,7 +541,7 @@ private fun ArtistTile(vm: MainViewModel, go: GoColors, g: Group, modifier: Modi
             g.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
             color = go.on, maxLines = 1, textAlign = TextAlign.Center,
         )
-        Text("艺人", fontSize = 11.sp, color = go.muted)
+        Text(S("艺人"), fontSize = 11.sp, color = go.muted)
     }
 }
 
@@ -681,7 +679,7 @@ private fun SongRow(vm: MainViewModel, go: GoColors, s: Song) {
             Column(Modifier.weight(1f)) {
                 Text(s.title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = go.on, maxLines = 1)
                 Spacer(Modifier.height(3.dp))
-                Text("歌曲 · ${s.artist}", fontSize = 12.sp, color = go.muted, maxLines = 1)
+                Text(S("歌曲 · ${s.artist}"), fontSize = 12.sp, color = go.muted, maxLines = 1)
             }
             Box {
                 Icon(
@@ -690,25 +688,25 @@ private fun SongRow(vm: MainViewModel, go: GoColors, s: Song) {
                 )
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
-                        text = { Text("播放") },
+                        text = { Text(S("播放")) },
                         onClick = {
                             menu = false
                             playSong(vm, s)
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("加入歌单") },
+                        text = { Text(S("加入歌单")) },
                         onClick = {
                             menu = false
                             vm.pick(listOf(s.ssid), s.title, s.coverUrl)
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("下载") },
+                        text = { Text(S("下载")) },
                         onClick = { menu = false; vm.download(listOf(s)) },
                     )
                     DropdownMenuItem(
-                        text = { Text("私聊分享") },
+                        text = { Text(S("私聊分享")) },
                         onClick = {
                             menu = false
                             val nid = s.nmId.takeIf { it > 0 } ?: neteaseIdOf(s.ssid) ?: 0L
@@ -771,8 +769,7 @@ private fun RecentSearchList(vm: MainViewModel, go: GoColors) {
             ) {
                 HigSectionTitle("最近搜索", go)
                 Spacer(Modifier.weight(1f))
-                Text(
-                    "清除", fontSize = 15.sp, color = accent,
+                Text(S("清除"), fontSize = 15.sp, color = accent,
                     modifier = Modifier.clickable { vm.clearSearchHistory() }.padding(4.dp),
                 )
             }
@@ -833,8 +830,7 @@ private fun RecentRow(vm: MainViewModel, go: GoColors, it: RecentItem) {
                 Text(it.subtitle, fontSize = 14.sp, color = go.muted, maxLines = 1)
                 if (isSong && it.lyricLine.isNotBlank()) {
                     Spacer(Modifier.height(3.dp))
-                    Text(
-                        "歌词：\"${it.lyricLine}…\"",
+                    Text(S("歌词：\"${it.lyricLine}…\""),
                         fontSize = 14.sp, color = go.muted, maxLines = 1,
                     )
                 }
@@ -848,7 +844,7 @@ private fun RecentRow(vm: MainViewModel, go: GoColors, it: RecentItem) {
                     )
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
-                            text = { Text("播放") },
+                            text = { Text(S("播放")) },
                             onClick = {
                                 menu = false
                                 val s = recentSong(vm, it)
@@ -857,14 +853,14 @@ private fun RecentRow(vm: MainViewModel, go: GoColors, it: RecentItem) {
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("加入歌单") },
+                            text = { Text(S("加入歌单")) },
                             onClick = {
                                 menu = false
                                 vm.pick(listOf(it.ssid), it.title, it.cover)
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("私聊分享") },
+                            text = { Text(S("私聊分享")) },
                             onClick = {
                                 menu = false
                                 val nid = neteaseIdOf(it.ssid) ?: 0L
@@ -874,7 +870,7 @@ private fun RecentRow(vm: MainViewModel, go: GoColors, it: RecentItem) {
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("从最近搜索移除") },
+                            text = { Text(S("从最近搜索移除")) },
                             onClick = { menu = false; vm.removeRecent(it.key) },
                         )
                     }
@@ -887,11 +883,11 @@ private fun RecentRow(vm: MainViewModel, go: GoColors, it: RecentItem) {
                     )
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
-                            text = { Text("打开") },
+                            text = { Text(S("打开")) },
                             onClick = { menu = false; openRecent(vm, it) },
                         )
                         DropdownMenuItem(
-                            text = { Text("从最近搜索移除") },
+                            text = { Text(S("从最近搜索移除")) },
                             onClick = { menu = false; vm.removeRecent(it.key) },
                         )
                     }

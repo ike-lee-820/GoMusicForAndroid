@@ -180,8 +180,7 @@ internal fun HigConfirm(
             )
         },
         dismissButton = {
-            Text(
-                "取消", fontSize = 15.sp, color = go.muted,
+            Text(S("取消"), fontSize = 15.sp, color = go.muted,
                 modifier = Modifier.clickable { onDismiss() }.padding(horizontal = 14.dp, vertical = 10.dp),
             )
         },
@@ -539,18 +538,18 @@ private fun CoverPane(
                 DropdownMenu(expanded = infoMenu, onDismissRequest = { infoMenu = false }) {
                     if (s != null) {
                         DropdownMenuItem(
-                            text = { Text("专辑详情", fontSize = 15.sp) },
+                            text = { Text(S("专辑详情"), fontSize = 15.sp) },
                             onClick = {
                                 infoMenu = false
                                 vm.openAlbumAndClose(s)
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("查看歌手", fontSize = 15.sp) },
+                            text = { Text(S("查看歌手"), fontSize = 15.sp) },
                             onClick = { infoMenu = false; vm.openArtistAndClose(s) },
                         )
                         DropdownMenuItem(
-                            text = { Text("加入歌单", fontSize = 15.sp) },
+                            text = { Text(S("加入歌单"), fontSize = 15.sp) },
                             onClick = {
                                 infoMenu = false
                                 vm.pick(listOf(s.ssid), s.title, s.coverUrl)
@@ -814,8 +813,7 @@ private fun PlayerMoreSheet(vm: MainViewModel, s: Song?, onClose: () -> Unit) {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (subPage == 1) {
                         if (!vm.nmQualityMode) {
-                            Text(
-                                "当前歌曲没有在线音质档位：仅网易云歌曲支持多档位，本地文件按原文件播放",
+                            Text(S("当前歌曲没有在线音质档位：仅网易云歌曲支持多档位，本地文件按原文件播放"),
                                 fontSize = 15.sp, color = go.muted,
                                 modifier = Modifier.padding(20.dp),
                             )
@@ -851,7 +849,7 @@ private fun PlayerMoreSheet(vm: MainViewModel, s: Song?, onClose: () -> Unit) {
                                     Spacer(Modifier.weight(1f))
                                     when {
                                         sel -> Text("✓", fontSize = 16.sp, color = go.primary)
-                                        !ok -> Text("无音源", fontSize = 12.sp, color = go.muted)
+                                        !ok -> Text(S("无音源"), fontSize = 12.sp, color = go.muted)
                                     }
                                 }
                                 Box(
@@ -1167,7 +1165,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 )
                 if (!vm.lyricLoading) {
                     Spacer(Modifier.height(8.dp))
-                    Text("点击重试", fontSize = 13.sp, color = go.primary)
+                    Text(S("点击重试"), fontSize = 13.sp, color = go.primary)
                 }
             }
         }
@@ -1222,6 +1220,12 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     // 26.11.79：切句翻动的即时进度 0..1，只驱动当前行的轻微扭动，
     // 不碰逐字时间轴，字亮起的时刻仍与演唱时间一一对应。
     val wobble = remember { mutableFloatStateOf(0f) }
+    /**
+     * 26.11.101：老版行级歌词的「流动感」。
+     * 高亮每转移一次就自增，下面每行按与当前句的距离递增 100ms 依次亮一下，
+     * 形成从当前句往下流的波浪。逐字歌词（新版）完全不读它，动画一行不改。
+     */
+    val flowGen = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
     LaunchedEffect(w, vm.wordLyricSsid) {
         var lastActive = -1
         // 26.11.93：新歌词的第一次迭代直接落位第一句，不用任何可能仍是
@@ -1282,18 +1286,38 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                         positioned = true
                         scrollJob?.cancel()
                         state.scrollToItem(a)
-                        if (!wordTiming) displayActive.intValue = a
+                        if (!wordTiming) {
+                            displayActive.intValue = a
+                            flowGen.intValue++
+                        }
                     }
                     held -> {
                         suppressed = true
                         // 用户手动滑动期间不滚动，高亮直接跟上，别停在旧句
-                        if (!wordTiming) displayActive.intValue = a
+                        if (!wordTiming) {
+                            displayActive.intValue = a
+                            flowGen.intValue++
+                        }
                     }
                     else -> {
                         scrollJob?.cancel()
                         scrollJob = launch {
-                            state.easeScrollToItem(a, scrollNs) { wobble.floatValue = it }
-                            if (!wordTiming) displayActive.intValue = a
+                            var switched = false
+                            state.easeScrollToItem(a, scrollNs) { t ->
+                                wobble.floatValue = t
+                                // 26.11.101：动画进行到 50% 时高亮由上一句转移到下一句
+                                if (!wordTiming && !switched && t >= 0.5f) {
+                                    switched = true
+                                    displayActive.intValue = a
+                                    flowGen.intValue++
+                                }
+                            }
+                            // 目标不可见 / 位移极小时 easeScrollToItem 会提前返回，
+                            // 兜底一次，别把高亮卡在旧句上
+                            if (!wordTiming && !switched) {
+                                displayActive.intValue = a
+                                flowGen.intValue++
+                            }
                         }
                     }
                 }
@@ -1301,8 +1325,19 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 suppressed = false
                 scrollJob?.cancel()
                 scrollJob = launch {
-                    state.easeScrollToItem(lastActive, scrollNs) { wobble.floatValue = it }
-                    if (!wordTiming) displayActive.intValue = lastActive
+                    var switched = false
+                    state.easeScrollToItem(lastActive, scrollNs) { t ->
+                        wobble.floatValue = t
+                        if (!wordTiming && !switched && t >= 0.5f) {
+                            switched = true
+                            displayActive.intValue = lastActive
+                            flowGen.intValue++
+                        }
+                    }
+                    if (!wordTiming && !switched) {
+                        displayActive.intValue = lastActive
+                        flowGen.intValue++
+                    }
                 }
             }
         }
@@ -1338,7 +1373,25 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     a == i
                 }
             }
-            val alpha = if (isActive) 1f else 0.32f
+            // 26.11.101：从当前句开始，后一句延迟 100ms、后后一句 200ms …
+            // 依次泛起一次亮度脉冲，形成向下流动的感觉。新版逐字歌词不参与。
+            var flow by remember(vm.wordLyricSsid, i) { mutableFloatStateOf(0f) }
+            LaunchedEffect(flowGen.intValue) {
+                if (wordTiming || flowGen.intValue == 0) return@LaunchedEffect
+                val dist = i - displayActive.intValue
+                if (dist <= 0 || dist > 8) return@LaunchedEffect
+                kotlinx.coroutines.delay(dist * 100L)
+                androidx.compose.animation.core.animate(
+                    0f, 1f,
+                    animationSpec = androidx.compose.animation.core.tween(150),
+                ) { v, _ -> flow = v }
+                androidx.compose.animation.core.animate(
+                    1f, 0f,
+                    animationSpec = androidx.compose.animation.core.tween(220),
+                ) { v, _ -> flow = v }
+            }
+            val alpha = (if (isActive) 1f else 0.32f) +
+                (if (wordTiming) 0f else flow * 0.34f)
             // 26.11.79：翻动时当前行微微扭一下。wobble 只在激活行读取，
             // 非激活行不订阅这个逐帧 state，也不会变形；间奏三点不参与。
             val wob = if (isActive && line.breakKind == 0) wobble.floatValue else 0f
@@ -1790,8 +1843,7 @@ private fun QueueContent(vm: MainViewModel, go: GoColors, modifier: Modifier = M
             HigSectionTitle("继续播放", go)
             Spacer(Modifier.weight(1f))
             var confirmClear by remember { mutableStateOf(false) }
-            Text(
-                "清空", fontSize = 14.sp, color = go.primary,
+            Text(S("清空"), fontSize = 14.sp, color = go.primary,
                 modifier = Modifier.clickable { confirmClear = true }.padding(8.dp),
             )
             if (confirmClear) {

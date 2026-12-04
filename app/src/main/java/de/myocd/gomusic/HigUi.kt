@@ -82,7 +82,7 @@ private data class Tab3Item(val id: Int, val label: String, val icon: androidx.c
 
 /** 用户指定的顺序：电台 / 搜索 / 主页 / 社交 / 我的（主页仍在正中） */
 private val TAB3_ITEMS = listOf(
-    Tab3Item(TAB3_PODCAST, "电台", Icons.Outlined.LibraryMusic, Icons.Filled.LibraryMusic),
+    Tab3Item(TAB3_PODCAST, "资料库", Icons.Outlined.LibraryMusic, Icons.Filled.LibraryMusic),
     Tab3Item(TAB3_SEARCH, "搜索", Icons.Outlined.Search, Icons.Filled.Search),
     Tab3Item(TAB3_HOME, "主页", Icons.Outlined.Home, Icons.Filled.Home),
     Tab3Item(TAB3_SOCIAL, "社交", Icons.Outlined.ChatBubbleOutline, Icons.Filled.ChatBubble),
@@ -232,7 +232,7 @@ private fun MineSection(
 @Composable
 private fun MineCardRow(items: List<Pair<String, String?>>, go: GoColors, onClick: (Int) -> Unit) {
     if (items.isEmpty()) {
-        Text("还没有内容", fontSize = 14.sp, color = go.muted)
+        Text(S("还没有内容"), fontSize = 14.sp, color = go.muted)
         return
     }
     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -281,7 +281,7 @@ private fun ColumnScope.MineSongList(
         HigSearchBar(
             value = query,
             onChange = { query = it },
-            placeholder = "搜索歌曲 / 歌手 / 专辑",
+            placeholder = S("搜索歌曲 / 歌手 / 专辑"),
             go = go,
         )
         Spacer(Modifier.height(10.dp))
@@ -296,25 +296,21 @@ private fun ColumnScope.MineSongList(
                     }.padding(6.dp),
                 )
                 Spacer(Modifier.weight(1f))
-                Text(
-                    "删除（${checked.size}）", fontSize = 14.sp,
+                Text(S("删除（${checked.size}）"), fontSize = 14.sp,
                     color = if (checked.isEmpty()) go.muted else Color(0xFFFF453A),
                     modifier = Modifier.clickable(enabled = checked.isNotEmpty()) { confirmDelete = true }
                         .padding(6.dp),
                 )
                 Spacer(Modifier.width(4.dp))
-                Text(
-                    "完成", fontSize = 14.sp, color = go.primary,
+                Text(S("完成"), fontSize = 14.sp, color = go.primary,
                     modifier = Modifier.clickable { selecting = false; checked.clear() }.padding(6.dp),
                 )
             } else {
-                Text(
-                    "选择", fontSize = 14.sp, color = go.primary,
+                Text(S("选择"), fontSize = 14.sp, color = go.primary,
                     modifier = Modifier.clickable { selecting = true }.padding(6.dp),
                 )
                 Spacer(Modifier.weight(1f))
-                Text(
-                    "清空", fontSize = 14.sp, color = Color(0xFFFF453A),
+                Text(S("清空"), fontSize = 14.sp, color = Color(0xFFFF453A),
                     modifier = Modifier.clickable { confirmClear = true }.padding(6.dp),
                 )
             }

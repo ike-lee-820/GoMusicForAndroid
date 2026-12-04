@@ -164,6 +164,7 @@ object NmSocial {
             Regex("""/(song|#/song)""", RegexOption.IGNORE_CASE).containsMatchIn(raw) -> "song"
             Regex("""/(album|#/album)""", RegexOption.IGNORE_CASE).containsMatchIn(raw) -> "album"
             Regex("""/(playlist|discover/toplist|#/playlist)""", RegexOption.IGNORE_CASE).containsMatchIn(raw) -> "playlist"
+            Regex("""/(artist|#/artist)""", RegexOption.IGNORE_CASE).containsMatchIn(raw) -> "artist"
             else -> ""
         }
         val id = Regex("""[?&]id=(\d+)""").find(raw)?.groupValues?.get(1)?.toLongOrNull()
@@ -180,17 +181,19 @@ object NmSocial {
                 str(o, "type").contains("song", true) || o.containsKey("song") -> "song"
                 str(o, "type").contains("album", true) || o.containsKey("album") -> "album"
                 str(o, "type").contains("playlist", true) || o.containsKey("playlist") -> "playlist"
+                str(o, "type").contains("artist", true) || o.containsKey("artist") -> "artist"
                 else -> "text"
             }
             val res = when (kind) {
                 "song" -> o["song"] ?: o
                 "album" -> o["album"] ?: o
                 "playlist" -> o["playlist"] ?: o
+                "artist" -> o["artist"] ?: o
                 else -> o
             }
-            val name = str(res, "name", "title", "songName", "albumName", "playlistName")
+            val name = str(res, "name", "title", "songName", "albumName", "playlistName", "artistName")
                 .ifBlank { str(o, "msg", "text", "content") }
-            val id = lng(res, "id", "songId", "albumId", "playlistId", "voiceId")
+            val id = lng(res, "id", "songId", "albumId", "playlistId", "artistId", "voiceId")
             // 26.11.91：资源私信的 msg 是一段 JSON，里面塞满了 picUrl / coverUrl
             // 等封面图地址。解析不出名字时绝不能把整段 JSON 回退成显示文本，
             // 否则气泡里会印出一大串图片链接（用户看到的就是「分享专辑显示图片链接」）。
@@ -303,7 +306,7 @@ object NmSocial {
             val raw = str(m, "msg", "content", "text", "lastMsg")
             val (parsedText, resId, parsedKind) = parseResource(raw)
             val text = cleanDisplayText(parsedText)
-            val resObj = listOf(m["song"], m["album"], m["playlist"], m["resource"])
+            val resObj = listOf(m["song"], m["album"], m["playlist"], m["artist"], m["resource"])
                 .firstOrNull { it != null }
             // 26.11.86：资源 id 可能散落在 JSON 内、附件对象、消息顶层，
             // 或干脆只写在 music.163.com 链接里 —— 全都找一遍，气泡才能点开。
@@ -313,11 +316,12 @@ object NmSocial {
                 m.containsKey("song") -> "song"
                 m.containsKey("album") -> "album"
                 m.containsKey("playlist") -> "playlist"
+                m.containsKey("artist") -> "artist"
                 else -> linkKind
             }
             val id = resId.takeIf { it > 0 }
-                ?: lng(resObj, "id", "songId", "albumId", "playlistId").takeIf { it > 0 }
-                ?: lng(m, "songId", "albumId", "playlistId", "resourceId").takeIf { it > 0 }
+                ?: lng(resObj, "id", "songId", "albumId", "playlistId", "artistId").takeIf { it > 0 }
+                ?: lng(m, "songId", "albumId", "playlistId", "artistId", "resourceId").takeIf { it > 0 }
                 ?: linkId
             val kind = if (inferredKind != "text" && id > 0L) inferredKind else "text"
             ChatMessage(

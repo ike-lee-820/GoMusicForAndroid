@@ -132,7 +132,7 @@ data class Group(
 data class PickRequest(val ssids: List<String>, val name: String, val cover: String?)
 data class QueueEntry(val ssid: String, val title: String, val artist: String, val cover: String?)
 
-val DefaultPrimary = Color(0xFFD0BCFF)
+val DefaultPrimary = Color(0xFFFA233B)
 
 /** 下载进度：已下载字节 / 总字节(-1 未知) / 速度(B/s) */
 data class DlStatus(
@@ -326,7 +326,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // ---------- 设置 ----------
     /** 设置里指定的主题色，null = 跟随封面 */
-    var fixedTheme by mutableStateOf(prefs.themeColor?.let { Color(it) }); private set
+    /** 26.11.101：#FA233B 设为默认主体色（不再被封面取色覆盖），用户仍可在设置里改 */
+    var fixedTheme by mutableStateOf(
+        prefs.themeColor?.let { Color(it) } ?: DefaultPrimary
+    ); private set
+    /** 26.11.101：界面语言 tag，空 = 跟随设备 */
+    var appLang by mutableStateOf(prefs.appLang); private set
+    fun chooseAppLang(tag: String) {
+        appLang = tag
+        prefs.appLang = tag
+        L10n.choose(tag)
+        L10n.clearCache()
+    }
     /** 跟随封面取到的色 */
     var coverColor by mutableStateOf<Color?>(null); private set
     var quality by mutableStateOf(prefs.quality); private set
@@ -1205,7 +1216,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
 
     // ================= 网易云曲库 =================
-    init { Netease.cookie = prefs.nmCookie }
+    init {
+        Netease.cookie = prefs.nmCookie
+        L10n.choose(prefs.appLang)
+    }
 
     fun setNmEnabled(on: Boolean) {
         nmOn = on
@@ -1549,7 +1563,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 不传 s.coverUrl：那是歌曲/专辑封面，用了会把歌手头像显示成专辑图。
             // 歌手真实头像进页面后用 /artist/detail 取。
             openNmGroup(
-                Group(s.artist, "网易云歌手", null, emptyList(),
+                Group(s.artist, "", null, emptyList(),
                     artist = s.artist, source = SRC_NETEASE,
                     nmId = s.nmArtistId, nmKind = "artist")
             )
@@ -1925,6 +1939,150 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         updateProgress = null
     }
 
+    // ================= 26.11.101：关注歌手 / 相似歌手 =================
+    /** 首页「关注歌手新歌」板块 */
+    var homeFollowSongs by mutableStateOf<List<Song>>(emptyList()); private set
+    /** 已关注的歌手 id（星标状态） */
+    var artistFollowed by mutableStateOf<Set<Long>>(emptySet()); private set
+    /** 当前歌手的相似歌手 */
+    var artistSimilar by mutableStateOf<List<ArtistSocial.ArtistBrief>>(emptyList()); private set
+    private var artistSocialFor = 0L
+
+    fun loadFollowNewSongs() {
+        if (offline || prefs.nmCookie.isBlank()) { homeFollowSongs = emptyList(); return }
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { ArtistSocial.newSongs(20, 0L) }.getOrNull()
+            }
+            if (r != null) homeFollowSongs = r.first
+        }
+    }
+
+    /** 进歌手详情时拉关注动态 + 相似歌手 */
+    fun loadArtistSocial(id: Long) {
+        if (id <= 0L || artistSocialFor == id) return
+        artistSocialFor = id
+        artistSimilar = emptyList()
+        viewModelScope.launch {
+            val (sim, dyn) = withContext(Dispatchers.IO) {
+                runCatching { ArtistSocial.similar(id) }.getOrDefault(emptyList()) to
+                    runCatching { ArtistSocial.dynamic(id) }.getOrNull()
+            }
+            artistSimilar = sim
+            if (dyn != null && dyn.followed) artistFollowed = artistFollowed + id
+        }
+    }
+
+    fun toggleFollowArtist(id: Long) {
+        if (id <= 0L) { toast("无法关注：没有歌手 id"); return }
+        if (prefs.nmCookie.isBlank()) { toast("请先登录网易云"); return }
+        val on = id !in artistFollowed
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { ArtistSocial.follow(id, on) }
+            if (ok) {
+                artistFollowed = if (on) artistFollowed + id else artistFollowed - id
+                toast(if (on) "已关注" else "取消关注")
+            } else toast(if (on) "关注失败，请检查登录态" else "取消关注失败")
+        }
+    }
+
+    // ================= 26.11.101：资料库（取代电台页） =================
+
+    /** 扫描到的全部本地音频（含已下载歌曲），元信息来自文件自身标签 */
+    var librarySongs by mutableStateOf<List<Song>>(emptyList()); private set
+    var libraryBusy by mutableStateOf(false); private set
+    var libraryQuery by mutableStateOf("")
+    /** 0 全部 / 1 按歌手 / 2 按专辑 */
+    var libraryGroup by mutableIntStateOf(0); private set
+    var librarySelected by mutableStateOf<Set<String>>(emptySet()); private set
+    private var libraryObserver: android.database.ContentObserver? = null
+
+    /** 启动时、媒体库变化时、进入资料库页时都会重扫 */
+    fun scanLibrary() {
+        viewModelScope.launch {
+            libraryBusy = true
+            val list = withContext(Dispatchers.IO) {
+                runCatching { LocalLibrary.scan(app) }.getOrDefault(emptyList())
+            }
+            librarySongs = list
+            // 清掉已经不在曲库里的选中项
+            val ids = list.mapTo(HashSet()) { it.ssid }
+            librarySelected = librarySelected.intersect(ids)
+            libraryBusy = false
+        }
+    }
+
+    /** 注册系统媒体库监听：新增 / 删除 / 下载完成后实时刷新资料库 */
+    fun startLibraryWatch() {
+        if (libraryObserver != null) return
+        val o = object : android.database.ContentObserver(
+            android.os.Handler(android.os.Looper.getMainLooper())
+        ) {
+            override fun onChange(selfChange: Boolean) { scanLibrary() }
+        }
+        libraryObserver = o
+        runCatching {
+            app.contentResolver.registerContentObserver(
+                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, o
+            )
+        }
+        scanLibrary()
+    }
+
+    fun setLibraryQuery(q: String) { libraryQuery = q }
+    fun setLibraryGroup(g: Int) { libraryGroup = g }
+    fun toggleLibrarySelect(ssid: String) {
+        librarySelected = if (ssid in librarySelected) librarySelected - ssid
+        else librarySelected + ssid
+    }
+    fun librarySelectAll(list: List<Song>) {
+        librarySelected = list.mapTo(HashSet()) { it.ssid }
+    }
+    fun libraryClearSelection() { librarySelected = emptySet() }
+
+    /** 批量播放：直接播选中（没选中就播当前列表） */
+    fun libraryPlay(list: List<Song>) {
+        val sel = librarySongs.filter { it.ssid in librarySelected }
+        val l = sel.ifEmpty { list }
+        if (l.isEmpty()) { toast("没有可播放的歌曲"); return }
+        playSongs(l, 0)
+        openPlayer()
+    }
+
+    /** 批量加入播放列表 */
+    fun libraryAddSelectedToQueue(list: List<Song>) {
+        val sel = librarySongs.filter { it.ssid in librarySelected }
+        val l = sel.ifEmpty { list }
+        if (l.isEmpty()) { toast("没有可加入的歌曲"); return }
+        l.forEach { addToQueue(it) }
+        toast("已加入播放列表 ${l.size} 首")
+        libraryClearSelection()
+    }
+
+    /** 批量加入已有歌单：复用选择歌单弹层 */
+    fun libraryAddSelectedToPlaylist(list: List<Song>) {
+        val sel = librarySongs.filter { it.ssid in librarySelected }
+        val l = sel.ifEmpty { list }
+        if (l.isEmpty()) { toast("没有可加入的歌曲"); return }
+        pick(l.map { it.ssid }, "资料库", l.firstOrNull()?.coverUrl)
+    }
+
+    /** 新建本地歌单并加入（dev: 前缀不参与云端同步，这部分歌曲不上传） */
+    fun libraryCreatePlaylist(name: String, list: List<Song>): Boolean {
+        val sel = librarySongs.filter { it.ssid in librarySelected }
+        val l = sel.ifEmpty { list }
+        if (l.isEmpty()) { toast("没有可加入的歌曲"); return false }
+        val p = Playlist(
+            UUID.randomUUID().toString(),
+            name.ifBlank { "资料库歌单" },
+            l.map { it.ssid }.distinct(),
+        )
+        savePl(playlists + p)
+        libraryClearSelection()
+        toast("已新建歌单「${p.name}」，共 ${p.songs.size} 首")
+        return true
+    }
+
     /**
      * 清除缓存：封面、歌词翻译、播放整首缓存、更新安装包。
      * 这些都在 ctx.cacheDir 下，删掉不影响歌单、下载记录与登录态。
@@ -2117,6 +2275,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             homeHqPlaylists = emptyList()
             homeRecommendMv = emptyList()
             homeFirstMv = emptyList()
+            homeFollowSongs = emptyList()
             return
         }
         // 换回首页直接用缓存，不再重复请求
@@ -2125,6 +2284,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         homeJob?.cancel()
+        // 26.11.101：首页「关注」板块（关注歌手新歌）
+        loadFollowNewSongs()
         if (!nmReady) {
             homeRecommend = emptyList()
             homeNewSongs = emptyList()
@@ -2263,7 +2424,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         l.groupBy { it.artist to it.album }.map { (k, v) ->
             Group(
                 title = k.second.ifBlank { "未知专辑" },
-                subtitle = "${k.first} · ${v.size} 首",
+                subtitle = S("${k.first} · ${v.size} 首"),
                 cover = v.firstNotNullOfOrNull { it.coverUrl },
                 songs = v, artist = k.first, album = k.second,
             )
@@ -2273,7 +2434,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         l.groupBy { it.artist }.map { (a, v) ->
             Group(
                 title = a.ifBlank { "未知歌手" },
-                subtitle = "${v.map { it.album }.distinct().size} 张专辑 · ${v.size} 首",
+                subtitle = S("${v.map { it.album }.distinct().size} 张专辑 · ${v.size} 首"),
                 cover = artistInfo[a]?.image?.takeIf { it.isNotBlank() }
                     ?: v.firstNotNullOfOrNull { it.coverUrl },
                 songs = v, artist = a,
@@ -2711,7 +2872,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     key = "kw|$it",
                     kind = "keyword",
                     title = it,
-                    subtitle = "搜索词",
+                    subtitle = S("搜索词"),
                 )
             }
         }
@@ -2733,7 +2894,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 key = key,
                 kind = "song",
                 title = s.title,
-                subtitle = "歌曲 · ${s.artist}",
+                subtitle = S("歌曲 · ${s.artist}"),
                 cover = s.coverUrl,
                 ssid = s.ssid,
                 artist = s.artist,
@@ -2809,7 +2970,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         searchHistory = next
         // 关键词也进实体列表，旧版升级后仍看得到搜过的词
         putRecent(
-            RecentItem(key = "kw|$v", kind = "keyword", title = v, subtitle = "搜索词")
+            RecentItem(key = "kw|$v", kind = "keyword", title = v, subtitle = S("搜索词"))
         )
         // 26.11.64：JSON 编码 + SharedPreferences 写盘挪到 IO。
         // 回车那一刻主线程只做状态更新，界面立刻响应。
@@ -2974,7 +3135,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             if (s.artist.isNotBlank() && !ar.containsKey(s.artist)) {
                 ar[s.artist] = Group(
-                    title = s.artist, subtitle = "歌手", cover = s.coverUrl,
+                    title = s.artist, subtitle = S("歌手"), cover = s.coverUrl,
                     songs = emptyList(), artist = s.artist, source = s.source,
                     nmId = s.nmArtistId, nmKind = "artist",
                 )
@@ -3300,7 +3461,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** 简繁转换模式：0 简体 / 1 繁体 / 2 仅搜索统一 / 3 不转换 */
-    var zhConvert by mutableIntStateOf(prefs.zhConvert)
     /** 全局字体：0 系统 / 1 思源宋体 / 2 思源黑体 */
     var fontKind by mutableIntStateOf(prefs.fontKind); private set
     /** 可变字体的字重（wght），250~900，默认 450 */
@@ -3309,10 +3469,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 改简繁设置：立即生效（界面与文字都会跟着变）
      *  名字不能叫 setZhConvert —— 会和 var 自动生成的 setter 撞 JVM 签名 */
-    fun chooseZhConvert(m: Int) {
-        zhConvert = m
-        prefs.zhConvert = m
-    }
 
     /** 切换全局字体（0 系统 / 1 思源宋体 / 2 思源黑体）。字体内置在 APK 里，切换即生效 */
     fun chooseFontKind(k: Int) {
@@ -3883,6 +4039,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 把一个本地 ssid 尽量解析成网易云歌曲 id：本地歌按歌名+歌手搜索映射 */
     private fun resolveUploadId(ssid: String, index: Map<String, Song>): Long {
+        // 26.11.101：资料库扫描出的设备音频（dev:）一律不上传云端歌单
+        if (LocalAudio.isDevice(ssid)) return 0L
         neteaseIdOf(ssid)?.let { if (it > 0L) return it }
         uploadIdCache[ssid]?.let { return it }
         val s = index[ssid] ?: return 0L
@@ -4975,7 +5133,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun toast(m: String) {
-        toastMsg = m
+        // 26.11.101：提示同样跟随当前语言
+        toastMsg = S(m)
         toastJob?.cancel()
         toastJob = viewModelScope.launch { delay(2500); toastMsg = null }
     }
@@ -5028,6 +5187,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // 放在最后：初始化顺序依赖上面的属性
     init {
         runCatching { connectivity?.registerDefaultNetworkCallback(netCallback) }
+        // 26.11.101：资料库启动即扫描，并监听媒体库变化实时更新
+        startLibraryWatch()
         load()
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val f = MediaController.Builder(app, token).buildAsync()
@@ -5268,7 +5429,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val fixed = intro?.artistId ?: 0L
         if (fixed > 0) {
             openNmGroup(
-                Group(name, "网易云歌手", null, emptyList(), artist = name,
+                Group(name, "", null, emptyList(), artist = name,
                     source = SRC_NETEASE, nmId = fixed, nmKind = "artist")
             )
             return
@@ -5774,9 +5935,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 playSongs(listOf(so), 0)
                 openPlayer()
             }
-            "album", "playlist" -> openNmGroup(
+            "album", "playlist", "artist" -> openNmGroup(
                 Group(
-                    title = name.ifBlank { if (m.kind == "album") "专辑 $id" else "歌单 $id" },
+                    title = name.ifBlank {
+                        when (m.kind) {
+                            "album" -> "专辑 $id"
+                            "playlist" -> "歌单 $id"
+                            else -> "歌手 $id"
+                        }
+                    },
                     subtitle = "", cover = m.resCover, songs = emptyList(),
                     source = SRC_NETEASE, nmId = id, nmKind = m.kind,
                 ),
@@ -6428,7 +6595,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val t = withContext(Dispatchers.IO) {
                 RadioApi.detailText(path, listOf("id" to id.toString()))
             }
-            radioDetail = RadioItem(id = id, title = "电台信息")
+            radioDetail = RadioItem(id = id, title = S("电台信息"))
             radioDetailText = t
             radioDetailPrograms = emptyList()
             radioDetailBusy = false
@@ -6555,7 +6722,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             stack.add(Screen.Artist(c.name))
         } else {
             openNmGroup(
-                Group(c.name, "网易云歌手", c.cover, emptyList(),
+                Group(c.name, "", c.cover, emptyList(),
                     artist = c.name, source = SRC_NETEASE,
                     nmId = c.nmId, nmKind = "artist"),
             )

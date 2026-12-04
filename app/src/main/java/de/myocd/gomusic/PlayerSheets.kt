@@ -128,13 +128,10 @@ private fun PlayerCardSheet(
 fun ArtistChooserSheet(vm: MainViewModel) {
     val go = LocalGo.current
     val list = vm.artistChoices.orEmpty()
-    val s = vm.currentSong
-    val sub = listOfNotNull(s?.title?.takeIf { it.isNotBlank() }, s?.artist?.takeIf { it.isNotBlank() })
-        .joinToString(" · ").ifBlank { "这首歌有多位参与者" }
     PlayerCardSheet(
         onDismiss = { vm.closeArtistChooser() },
-        title = "选择歌手",
-        subtitle = "$sub · 选一位进入",
+        title = S("选择歌手"),
+        subtitle = "",
     ) {
         if (vm.artistChoiceBusy) {
             LinearProgressIndicator(
@@ -162,25 +159,10 @@ fun ArtistChooserSheet(vm: MainViewModel) {
                             c.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                             color = go.on, maxLines = 1,
                         )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            when {
-                                c.local -> "本地曲库歌手"
-                                c.nmId > 0 -> "网易云歌手 · 已匹配"
-                                else -> "按名字查找"
-                            },
-                            fontSize = 11.sp, color = go.muted,
-                        )
                     }
-                    Text("进入 ›", fontSize = 12.sp, color = go.primary)
                 }
             }
         }
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "头像还在加载也可以直接点名字；选谁就进谁的歌手页。",
-            fontSize = 11.sp, color = go.muted,
-        )
         Spacer(Modifier.height(6.dp))
     }
 }
@@ -193,8 +175,8 @@ fun CreditsSheet(vm: MainViewModel, text: String) {
     val body = text.ifBlank { "暂无制作人员信息" }
     PlayerCardSheet(
         onDismiss = { vm.closeCredits() },
-        title = "制作人员",
-        subtitle = "长按右侧内容可单独复制 · 也可一键复制全部",
+        title = S("制作人员"),
+        subtitle = "",
     ) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 380.dp),
@@ -253,8 +235,8 @@ fun LyricsSheet(vm: MainViewModel) {
 
     PlayerCardSheet(
         onDismiss = { vm.closeLyricsSheet() },
-        title = "歌词",
-        subtitle = "长按某行选中，可继续点选多行；未选时默认全部",
+        title = S("歌词"),
+        subtitle = "",
     ) {
         // 歌曲信息小卡
         Row(
@@ -273,8 +255,7 @@ fun LyricsSheet(vm: MainViewModel) {
                     color = go.on, maxLines = 1,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    "${all.size} 行" + if (picked.isEmpty()) " · 默认全部" else " · 已选 ${picked.size} 行",
+                Text(S("${all.size} 行") + if (picked.isEmpty()) " · 默认全部" else " · 已选 ${picked.size} 行",
                     fontSize = 11.sp, color = go.muted,
                 )
                 if (!s?.artist.isNullOrBlank()) {
@@ -295,7 +276,7 @@ fun LyricsSheet(vm: MainViewModel) {
                 Modifier.fillMaxWidth().heightIn(min = 120.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("暂无歌词", fontSize = 14.sp, color = go.muted)
+                Text(S("暂无歌词"), fontSize = 14.sp, color = go.muted)
             }
         } else {
             LazyColumn(
@@ -337,7 +318,7 @@ fun LyricsSheet(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(12.dp))
-        Text("对 ${chosen.size} 行歌词操作", fontSize = 11.sp, color = go.muted)
+        Text(S("对 ${chosen.size} 行歌词操作"), fontSize = 11.sp, color = go.muted)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             GoButton("复制") {

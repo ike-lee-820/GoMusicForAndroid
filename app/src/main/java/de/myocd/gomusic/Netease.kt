@@ -718,7 +718,7 @@ object Netease {
             if (id <= 0L || name.isBlank()) return@forEach
             out[id] = Group(
                 title = name,
-                subtitle = "网易云歌手",
+                subtitle = "",
                 cover = pic(o.str("picUrl", "img1v1Url")),
                 songs = emptyList(),
                 artist = name,
@@ -739,7 +739,7 @@ object Netease {
                 if (out.containsKey(id)) return@forEach
                 out[id] = Group(
                     title = name,
-                    subtitle = "网易云歌手",
+                    subtitle = "",
                     cover = pic(ar.str("picUrl", "img1v1Url")),
                     songs = emptyList(),
                     artist = name,
@@ -1786,7 +1786,7 @@ object Netease {
             if (id <= 0L || name.isBlank()) return@mapNotNull null
             Group(
                 title = name,
-                subtitle = "网易云歌手",
+                subtitle = "",
                 cover = pic(o.str("picUrl", "img1v1Url", "pic")),
                 songs = emptyList(),
                 artist = name,
@@ -1840,7 +1840,7 @@ object Netease {
         if (aid <= 0L || name.isBlank()) return null
         return Group(
             title = name,
-            subtitle = "网易云歌手",
+            subtitle = "",
             cover = pic(artist.str("picUrl", "img1v1Url", "cover")),
             songs = emptyList(),
             artist = name,

@@ -86,10 +86,7 @@ object NmIcon {
     }
 }
 
-/**
- * 带来源角标的封面：网易云来源在右下角叠一个 10% 大小的图标，
- * 其余来源按普通封面显示。
- */
+/** 26.11.101：去除所有网易云脚标，来源不再叠在封面上 */
 @Composable
 fun CoverWithSource(
     cover: String?,
@@ -98,20 +95,5 @@ fun CoverWithSource(
     circle: Boolean = false,
     source: String = SRC_LOCAL,
 ) {
-    if (source != SRC_NETEASE) {
-        Cover(cover, modifier, radius, circle)
-        return
-    }
-    val bmp = NmIcon.rememberBitmap()
-    Box(modifier) {
-        Cover(cover, Modifier.fillMaxSize(), radius, circle)
-        if (bmp != null) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "网易云曲库",
-                // 占封面 20%（原 10% 的两倍）
-                modifier = Modifier.align(Alignment.BottomEnd).fillMaxSize(0.20f),
-            )
-        }
-    }
+    Cover(cover, modifier, radius, circle)
 }

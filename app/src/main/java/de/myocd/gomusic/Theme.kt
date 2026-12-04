@@ -38,7 +38,7 @@ private val DarkColors = GoColors(
     surfaceHi = Color(0xFF2C2C2E),
     on = Color(0xFFFFFFFF),
     muted = Color(0xFF98989F),
-    primary = Color(0xFFD0BCFF),
+    primary = Color(0xFFFA233B),
     separator = Color(0xFF545458).copy(alpha = 0.65f),
     scrim = Color.Black.copy(alpha = 0.55f),
 )
@@ -51,7 +51,7 @@ private val LightColors = GoColors(
     surfaceHi = Color(0xFFE5E5EA),
     on = Color(0xFF000000),
     muted = Color(0xFF6E6E73),
-    primary = Color(0xFFD0BCFF),
+    primary = Color(0xFFFA233B),
     separator = Color(0xFF3C3C43).copy(alpha = 0.29f),
     scrim = Color.White.copy(alpha = 0.72f),
 )

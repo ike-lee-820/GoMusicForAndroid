@@ -34,6 +34,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import coil.compose.AsyncImage
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,7 +53,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -91,7 +93,7 @@ fun SocialPage(vm: MainViewModel) {
                         .background(go.primary)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
-                    Text("私信 $msg · 通知 $notice", fontSize = 11.sp, color = go.surface)
+                    Text(S("私信 $msg · 通知 $notice"), fontSize = 11.sp, color = go.surface)
                 }
             }
         }
@@ -271,8 +273,7 @@ private fun FindFriendPane(vm: MainViewModel) {
     var q by remember { mutableStateOf("") }
     HigSectionTitle("添加新朋友", go)
     Spacer(Modifier.height(6.dp))
-    Text(
-        "输入对方的数字 uid 直接查资料，或按昵称搜索用户；点结果即可发起私信",
+    Text(S(""),
         fontSize = 12.sp, color = go.muted,
     )
     Spacer(Modifier.height(10.dp))
@@ -320,8 +321,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
     ) {
         HigSectionTitle("一起听 · 官方房间", go)
         Spacer(Modifier.height(6.dp))
-        Text(
-            "按网易云官方房间协议：创建 / 加入房间、同步歌单、下发播放指令与心跳。" +
+        Text(S("") +
                 "需要先在设置里登录网易云，房间链接可直接在私信里发给对方。",
             fontSize = 12.sp, color = go.muted,
         )
@@ -331,7 +331,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                 .background(go.surfaceHi).padding(12.dp),
         ) {
-            Text("消息：${vm.ltMessage}", fontSize = 13.sp, color = go.on)
+            Text(S("消息：${vm.ltMessage}"), fontSize = 13.sp, color = go.on)
         }
         Spacer(Modifier.height(12.dp))
         if (!vm.ltAccount.login) {
@@ -345,8 +345,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             Column {
                 HigSectionTitle("账号信息", go)
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    "当前登录账号：${vm.ltAccount.nickname}" +
+                Text(S("当前登录账号：${vm.ltAccount.nickname}") +
                         (if (vm.ltAccount.userId > 0) "（${vm.ltAccount.userId}）" else ""),
                     fontSize = 13.sp, color = go.on,
                 )
@@ -380,9 +379,9 @@ private fun ListenTogetherPane(vm: MainViewModel) {
                 Column {
                     HigSectionTitle("房间 ${vm.ltRoomId}", go)
                     Spacer(Modifier.height(6.dp))
-                    Text("邀请者：${vm.ltInviterId}", fontSize = 12.sp, color = go.muted)
+                    Text(S("邀请者：${vm.ltInviterId}"), fontSize = 12.sp, color = go.muted)
                     Spacer(Modifier.height(8.dp))
-                    Text("分享链接", fontSize = 12.sp, color = go.muted)
+                    Text(S("分享链接"), fontSize = 12.sp, color = go.muted)
                     Spacer(Modifier.height(4.dp))
                     Text(vm.ltShareLink, fontSize = 12.sp, color = go.primary)
                 }
@@ -396,7 +395,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             HigSectionTitle("在线用户（${vm.ltUsers.size}）", go)
             Spacer(Modifier.height(6.dp))
             if (vm.ltUsers.isEmpty()) {
-                Text("还没有其他在线用户", fontSize = 13.sp, color = go.muted)
+                Text(S("还没有其他在线用户"), fontSize = 13.sp, color = go.muted)
             } else {
                 vm.ltUsers.forEach { u ->
                     Row(
@@ -417,8 +416,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
         Spacer(Modifier.height(16.dp))
         HigSectionTitle("播放控制", go)
         Spacer(Modifier.height(8.dp))
-        Text(
-            "当前歌曲 ID：${vm.ltSongId.takeIf { it > 0 } ?: "未选择"} · ${vm.ltPlayStatus}",
+        Text(S("当前歌曲 ID：${vm.ltSongId.takeIf { it > 0 } ?: "未选择"} · ${vm.ltPlayStatus}"),
             fontSize = 12.sp, color = go.muted,
         )
         Spacer(Modifier.height(8.dp))
@@ -436,8 +434,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
                 .background(go.surfaceHi).padding(12.dp),
         ) {
             Column {
-                Text(
-                    "当前：${vm.currentSong?.title?.takeIf { it.isNotBlank() } ?: "未播放"}" +
+                Text(S("当前：${vm.currentSong?.title?.takeIf { it.isNotBlank() } ?: "未播放"}") +
                         " · ${vm.positionMs / 1000L}s · ${vm.queue.size} 首",
                     fontSize = 13.sp, color = go.on, maxLines = 1,
                 )
@@ -449,8 +446,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(12.dp))
-        Text(
-            "也可以搜索歌单或直接选自己的歌单，选中后自动把曲目 REPLACE 同步到房间",
+        Text(S(""),
             fontSize = 12.sp, color = go.muted,
         )
         Spacer(Modifier.height(8.dp))
@@ -492,7 +488,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
                             fontSize = 11.sp, color = go.muted, maxLines = 1,
                         )
                     }
-                    Text("选它", fontSize = 12.sp, color = go.primary)
+                    Text(S("选它"), fontSize = 12.sp, color = go.primary)
                 }
                 Box(Modifier.fillMaxWidth().height((0.5f).dp).background(go.separator))
             }
@@ -507,10 +503,10 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             vm.ltLoadPlaylist(playlistInput)
         }
         Spacer(Modifier.height(8.dp))
-        Text("歌单名称：${vm.ltPlaylistName}", fontSize = 13.sp, color = go.muted)
+        Text(S("歌单名称：${vm.ltPlaylistName}"), fontSize = 13.sp, color = go.muted)
         Spacer(Modifier.height(8.dp))
         if (vm.ltTracks.isEmpty()) {
-            Text("还没有曲目，加载歌单或加入带歌单的房间", fontSize = 13.sp, color = go.muted)
+            Text(S(""), fontSize = 13.sp, color = go.muted)
         } else {
             vm.ltTracks.take(100).forEach { t ->
                 Row(
@@ -526,7 +522,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
                             Text(t.artist, fontSize = 11.sp, color = go.muted, maxLines = 1)
                         }
                     }
-                    Text("播放", fontSize = 12.sp, color = go.primary)
+                    Text(S("播放"), fontSize = 12.sp, color = go.primary)
                 }
                 Box(Modifier.fillMaxWidth().height((0.5f).dp).background(go.separator))
             }
@@ -585,13 +581,12 @@ private fun ChatPage(vm: MainViewModel) {
             ) { CircularProgressIndicator(color = go.primary) }
             vm.chatMessages.isEmpty() -> Box(
                 Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center,
-            ) { Text("还没有消息，发一句打个招呼吧", fontSize = 14.sp, color = go.muted) }
+            ) { Text(S("还没有消息，发一句打个招呼吧"), fontSize = 14.sp, color = go.muted) }
             else -> LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
                 // 升序排列后「加载更早」属于顶部，不再挂在新消息后面
                 if (vm.chatBefore > 0) {
                     item(key = "load_older") {
-                        Text(
-                            "加载更早的消息", fontSize = 13.sp, color = go.primary,
+                        Text(S("加载更早的消息"), fontSize = 13.sp, color = go.primary,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth().padding(10.dp)
                                 .clickable { vm.loadChat(more = true) },
@@ -606,9 +601,10 @@ private fun ChatPage(vm: MainViewModel) {
                     },
                 ) { m ->
                     val label = when (m.kind) {
-                        "song" -> "🎵 歌曲："
-                        "album" -> "💿 专辑："
-                        "playlist" -> "📃 歌单："
+                        "song" -> S("歌曲：")
+                        "album" -> S("专辑：")
+                        "playlist" -> S("歌单：")
+                        "artist" -> S("歌手：")
                         else -> ""
                     }
                     val body = label + if (m.kind == "text") m.text
@@ -625,6 +621,13 @@ private fun ChatPage(vm: MainViewModel) {
                         ) {
                             Column {
                                 val canOpen = m.kind != "text" && m.resId > 0L
+                                if (m.kind != "text") {
+                                    // 26.11.101：资源私信统一卡片：图片 + 类型 + 名字。
+                                    // 歌手 / 专辑 / 歌单 / 歌曲都能点开，歌手走 nmKind=artist。
+                                    ChatResourceCard(m, label) {
+                                        if (canOpen) vm.openChatResource(m)
+                                    }
+                                } else {
                                 ChatText(
                                     text = body,
                                     color = if (m.fromSelf) go.surface else go.on,
@@ -632,6 +635,7 @@ private fun ChatPage(vm: MainViewModel) {
                                     onLink = { vm.openChatLink(it) },
                                     onPlain = { if (canOpen) vm.openChatResource(m) },
                                 )
+                                }
                                 // 26.11.91：资源私信的原文是一段 JSON，里面全是
                                 // picUrl / coverUrl 等封面地址。以前把「没出现在
                                 // 正文里的链接」逐条列出来，等于把专辑图片链接印在
@@ -658,8 +662,7 @@ private fun ChatPage(vm: MainViewModel) {
                                     }
                                     if (canOpen) {
                                         Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            "· 点击打开", fontSize = 10.sp,
+                                        Text(S(""), fontSize = 10.sp,
                                             color = if (m.fromSelf) go.surface.copy(alpha = 0.75f) else go.primary,
                                         )
                                     }
@@ -729,7 +732,7 @@ fun ShareTargetSheet(vm: MainViewModel) {
                         "playlist" -> "歌单"; else -> "文本"
                     }
                     HigSectionTitle("$kindName · ${item.name}", go)
-                    Text("选一个会话或好友发送", fontSize = 12.sp, color = go.muted)
+                    Text(S(""), fontSize = 12.sp, color = go.muted)
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -745,7 +748,7 @@ fun ShareTargetSheet(vm: MainViewModel) {
                 HigSectionTitle("最近会话", go)
                 Spacer(Modifier.height(6.dp))
                 if (vm.conversations.isEmpty()) {
-                    Text("还没有会话，可以直接输入对方 uid 或切到「所有好友」", fontSize = 13.sp, color = go.muted)
+                    Text(S(""), fontSize = 13.sp, color = go.muted)
                 } else {
                     LazyColumn(Modifier.heightIn(max = 300.dp).fillMaxWidth()) {
                         items(vm.conversations, key = { it.uid }) { c ->
@@ -810,8 +813,7 @@ fun ShareTargetSheet(vm: MainViewModel) {
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "已加载 ${vm.shareFriends.size} 位" +
+                    Text(S("已加载 ${vm.shareFriends.size} 位") +
                             if (vm.shareFriendsMore) "，还可继续加载" else "，已全部加载",
                         fontSize = 11.sp, color = go.muted, modifier = Modifier.weight(1f),
                     )
@@ -840,6 +842,43 @@ fun ShareTargetSheet(vm: MainViewModel) {
                 else vm.shareTo(uid, uidText.trim(), null, msg.ifBlank { "分享：${item.name}" })
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+
+
+}
+
+/**
+ * 26.11.101：私信里的歌曲 / 专辑 / 歌单 / 歌手都以「图片 + 文字」卡片展示。
+ * 不再把资源 JSON、封面 CDN 链接印在气泡里；卡片整体可点，直接进对应详情页。
+ */
+@Composable
+private fun ChatResourceCard(m: NmSocial.ChatMessage, label: String, onOpen: () -> Unit) {
+    val go = LocalGo.current
+    val fg = if (m.fromSelf) go.surface else go.on
+    Row(
+        Modifier.widthIn(max = 240.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onOpen)
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AsyncImage(
+            model = m.resCover,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(56.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(go.surfaceHi.copy(alpha = 0.55f)),
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Txt(label, 11, color = fg.copy(alpha = 0.75f), maxLines = 1)
+            Spacer(Modifier.height(2.dp))
+            Txt(
+                m.resName.ifBlank { m.text }, 14,
+                color = fg, weight = FontWeight.SemiBold, maxLines = 2,
+            )
         }
     }
 }

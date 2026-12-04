@@ -323,7 +323,7 @@ fun MainScreen(vm: MainViewModel) {
                     if (top == null) when (vm.tab3) {
                         TAB3_MINE -> MinePage(vm)
                         TAB3_SEARCH -> SearchPage(vm)
-                        TAB3_PODCAST -> RadioPage(vm)
+                        TAB3_PODCAST -> LibraryPage(vm)
                         TAB3_SOCIAL -> SocialPage(vm)
                         else -> HomeContent(vm, listStates)
                     }
@@ -792,6 +792,15 @@ fun HomeTab(vm: MainViewModel) {
         return
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+        // 26.11.101：首页「关注」板块 —— 关注歌手新歌
+        if (vm.homeFollowSongs.isNotEmpty()) {
+            item {
+                Column(Modifier.fillMaxWidth()) {
+                    HomeHeader("关注歌手新歌", "播放全部") { vm.playSongs(vm.homeFollowSongs, 0) }
+                    HomeSongRow(vm.homeFollowSongs.take(20), vm)
+                }
+            }
+        }
         // 历史记录始终置顶
         if (his.isNotEmpty()) {
             item {
@@ -894,7 +903,7 @@ private fun HomeArtistRow(vm: MainViewModel, list: List<Group>) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(list, key = { "nm${it.nmId}" }) { g ->
-            Column(Modifier.width(84.dp).clickable { vm.openNmGroup(g) }) {
+            Column(Modifier.width(126.dp).clickable { vm.openNmGroup(g) }) {
                 Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 8.dp, circle = true, hd = true)
                 VS(6)
                 Txt(titleWithSource(g.title, g.source), 12, maxLines = 1)
@@ -917,7 +926,7 @@ private fun HomeFeedSection(vm: MainViewModel, title: String, list: List<Group>)
         ) {
             items(list.take(20), key = { "feed${title}${it.nmId}" }) { g ->
                 Column(
-                    Modifier.width(108.dp).clickable {
+                    Modifier.width(126.dp).clickable {
                         if (g.nmKind == "mv") vm.openHomeMv(g) else vm.openNmGroup(g)
                     },
                 ) {
@@ -941,7 +950,7 @@ private fun HomeAlbumRow(vm: MainViewModel, list: List<Group>) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(list, key = { "nm${it.nmId}" }) { g ->
-            Column(Modifier.width(84.dp).clickable { vm.openNmGroup(g) }) {
+            Column(Modifier.width(126.dp).clickable { vm.openNmGroup(g) }) {
                 Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 12.dp, hd = true)
                 VS(6)
                 Txt(titleWithSource(g.title, g.source), 12, maxLines = 1)
@@ -961,7 +970,7 @@ private fun HomeTopRow(vm: MainViewModel, list: List<Group>) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(list, key = { "top${it.nmId}" }) { g ->
-            Column(Modifier.width(84.dp).clickable { vm.openNmGroup(g) }) {
+            Column(Modifier.width(126.dp).clickable { vm.openNmGroup(g) }) {
                 Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 12.dp, hd = true)
                 VS(6)
                 Txt(titleWithSource(g.title, g.source), 12, maxLines = 1)
@@ -997,7 +1006,7 @@ private fun HomeSongRow(list: List<Song>, vm: MainViewModel) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(list, key = { it.ssid }) { s ->
-            Column(Modifier.width(84.dp).clickable { vm.playSongs(list, list.indexOf(s)) }) {
+            Column(Modifier.width(126.dp).clickable { vm.playSongs(list, list.indexOf(s)) }) {
                 CoverWithSource(s.coverUrl, Modifier.fillMaxWidth().aspectRatio(1f), 12.dp, source = s.source)
                 VS(6)
                 Txt(titleWithSource(s.title, s.source), 12, maxLines = 1)
@@ -1103,12 +1112,11 @@ private fun LoadingMoreRow(text: String = "正在加载更多") {
 fun SongsTab(vm: MainViewModel, state: LazyListState) {
     val q = vm.query.trim()
     val ranked = vm.rankedSongs
-    val zhMode = LocalZhMode.current
-    val local = remember(ranked, q, zhMode) {
+    val local = remember(ranked, q) {
         if (q.isEmpty()) ranked
         else ranked.filter {
-            localMatch(it.title, q, zhMode) || localMatch(it.artist, q, zhMode) ||
-                localMatch(it.album, q, zhMode)
+            localMatch(it.title, q) || localMatch(it.artist, q) ||
+                localMatch(it.album, q)
         }
     }
     // 两套曲库不合并（不去重），按规则交错展示
@@ -1184,7 +1192,7 @@ fun HistoryRow(vm: MainViewModel) {
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(list.take(20), key = { it.ssid }) { s ->
                 Column(
-                    Modifier.width(84.dp).clickable { vm.playSongs(list, list.indexOf(s)) },
+                    Modifier.width(126.dp).clickable { vm.playSongs(list, list.indexOf(s)) },
                 ) {
                     CoverWithSource(s.coverUrl, Modifier.fillMaxWidth().aspectRatio(1f), 12.dp, source = s.source)
                     VS(6)
@@ -1200,10 +1208,9 @@ fun HistoryRow(vm: MainViewModel) {
 @Composable
 fun AlbumsTab(vm: MainViewModel, state: LazyListState) {
     val q = vm.query.trim()
-    val zhMode = LocalZhMode.current
-    val local = remember(vm.albumGroupList, q, zhMode) {
+    val local = remember(vm.albumGroupList, q) {
         vm.albumGroupList.filter {
-            q.isEmpty() || localMatch(it.title, q, zhMode) || localMatch(it.artist, q, zhMode)
+            q.isEmpty() || localMatch(it.title, q) || localMatch(it.artist, q)
         }
     }
     // 去重：同名专辑可能属于不同歌手，key 必须唯一，否则 Lazy 会因重复 key 崩溃
@@ -1253,9 +1260,8 @@ fun AlbumsTab(vm: MainViewModel, state: LazyListState) {
 @Composable
 fun ArtistsTab(vm: MainViewModel) {
     val q = vm.query.trim()
-    val zhMode = LocalZhMode.current
-    val local = remember(vm.artistGroupList, q, zhMode) {
-        vm.artistGroupList.filter { q.isEmpty() || localMatch(it.title, q, zhMode) }
+    val local = remember(vm.artistGroupList, q) {
+        vm.artistGroupList.filter { q.isEmpty() || localMatch(it.title, q) }
     }
     // 去重：key 必须唯一，否则 Lazy 会因重复 key 崩溃
     val groups = remember(local, vm.nmArtists) {
@@ -1391,26 +1397,26 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
                     Box {
                         IconBtn(Icons.Outlined.MoreVert, "更多操作") { menu = true }
                         DropdownMenu(menu, { menu = false }, Modifier.background(go.surface)) {
-                            DropdownMenuItem(text = { Text("重命名", color = go.on) }, onClick = { menu = false; renaming = p })
+                            DropdownMenuItem(text = { Text(S("重命名"), color = go.on) }, onClick = { menu = false; renaming = p })
                             if (realIdx > 0) {
-                                DropdownMenuItem(text = { Text("上移", color = go.on) }, onClick = {
+                                DropdownMenuItem(text = { Text(S("上移"), color = go.on) }, onClick = {
                                     menu = false; vm.movePlaylist(p.id, realIdx, realIdx - 1)
                                 })
                             }
                             if (realIdx >= 0 && realIdx < vm.playlists.size - 1) {
-                                DropdownMenuItem(text = { Text("下移", color = go.on) }, onClick = {
+                                DropdownMenuItem(text = { Text(S("下移"), color = go.on) }, onClick = {
                                     menu = false; vm.movePlaylist(p.id, realIdx, realIdx + 1)
                                 })
                             }
-                            DropdownMenuItem(text = { Text("更换封面", color = go.on) }, onClick = {
+                            DropdownMenuItem(text = { Text(S("更换封面"), color = go.on) }, onClick = {
                                 menu = false; coverPicker.launch("image/*")
                             })
                             if (vm.hasPlaylistCoverBackup(p.id)) {
-                                DropdownMenuItem(text = { Text("复原封面", color = go.on) }, onClick = {
+                                DropdownMenuItem(text = { Text(S("复原封面"), color = go.on) }, onClick = {
                                     menu = false; vm.restorePlaylistCover(p.id)
                                 })
                             }
-                            DropdownMenuItem(text = { Text("删除", color = go.on) }, onClick = { menu = false; deleting = p })
+                            DropdownMenuItem(text = { Text(S("删除"), color = go.on) }, onClick = { menu = false; deleting = p })
                         }
                     }
                 },
@@ -1705,131 +1711,10 @@ fun ActionRow(vm: MainViewModel, songs: List<Song>, name: String, cover: String?
 }
 
 @Composable
-fun AlbumPage(vm: MainViewModel, s: Screen.Album) {
-    val go = LocalGo.current
-    // 主曲库之外还要看队列 / 快照：还原字符导入的歌可能不在当前曲库，
-    // 只按 vm.songs 过滤会跳出一个空页，看着像跳到了别的专辑
-    val list = remember(vm.songs, vm.snapshots, vm.queueSongs, s) {
-        vm.songsForGroup(s.artist, s.album)
-    }
-    val cover = list.firstNotNullOfOrNull { it.coverUrl }
-    Column(Modifier.fillMaxSize()) {
-        TopBar(vm)
-        LazyColumn(Modifier.fillMaxSize()) {
-            item {
-                Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    val w = minOf(LocalConfiguration.current.screenWidthDp * 0.72f, 320f).dp
-                    // 点封面 / 标题进专辑简介页（大图、标题、歌手、简介）
-                    val openIntro = { vm.openLocalAlbumIntro(s.artist, s.album, cover, list) }
-                    Cover(cover, Modifier.size(w).clickable { openIntro() }, 24.dp, hd = true)
-                    VS(16)
-                    Txt(
-                        s.album.ifBlank { "未知专辑" }, 20,
-                        modifier = Modifier.clickable { openIntro() },
-                        weight = FontWeight.Bold, align = TextAlign.Center,
-                    )
-                    VS(4)
-                    Txt(
-                        s.artist, 14, color = go.muted,
-                        modifier = Modifier.clickable { vm.stack.add(Screen.Artist(s.artist)) }.padding(vertical = 8.dp, horizontal = 12.dp),
-                    )
-                    VS(4)
-                    ActionRow(vm, list, s.album, cover, vm.albumLink(s.artist, s.album))
-                }
-            }
-            itemsIndexed(list, key = { _, s -> s.ssid }, contentType = { _, _ -> "song" }) { i, song ->
-                SongRow(
-                    song, song.ssid == vm.curSsid, vm.isPlaying,
-                    downloaded = vm.isDownloaded(song.ssid),
-                    downloading = song.ssid in vm.downloading,
-                    onClick = { vm.playSongs(list, i) },
-                    onAdd = { vm.pick(listOf(song.ssid), song.title, song.coverUrl) },
-                    onDownload = { vm.download(listOf(song)) },
-                        onQueue = { vm.addToQueue(song) },
-                )
-            }
-        }
-    }
-}
+fun AlbumPage(vm: MainViewModel, s: Screen.Album) = AppleAlbumPage(vm, s)
 
 @Composable
-fun ArtistPage(vm: MainViewModel, s: Screen.Artist) {
-    val go = LocalGo.current
-    val list = remember(vm.songs, vm.snapshots, vm.queueSongs, s) {
-        vm.songsForGroup(s.name)
-    }
-    val albums = remember(list) { vm.albums(list) }
-    val info = vm.artistInfo[s.name]
-    val img = info?.image?.takeIf { it.isNotBlank() } ?: list.firstNotNullOfOrNull { it.coverUrl }
-    var expanded by remember { mutableStateOf(false) }
-    var sub by remember { mutableStateOf(0) }
-    Column(Modifier.fillMaxSize()) {
-        TopBar(vm)
-        LazyColumn(Modifier.fillMaxSize()) {
-            item {
-                Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    // 点大图 / 名字进歌手简介页（大图、名字、简介、详细信息）
-                    val openIntro = { vm.openLocalArtistIntro(s.name, img, list) }
-                    Cover(img, Modifier.size(160.dp).clickable { openIntro() }, circle = true, hd = true)
-                    VS(12)
-                    Txt(
-                        s.name, 20,
-                        modifier = Modifier.clickable { openIntro() },
-                        weight = FontWeight.Bold, align = TextAlign.Center,
-                    )
-                    val bio = info?.bio
-                    if (!bio.isNullOrBlank()) {
-                        VS(8)
-                        Text(
-                            bio,
-                            Modifier.fillMaxWidth().clickable { expanded = !expanded },
-                            color = go.muted, fontSize = 13.sp,
-                            maxLines = if (expanded) Int.MAX_VALUE else 3,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                        )
-                    }
-                    VS(12)
-                    ActionRow(vm, list, s.name, img, vm.artistLink(s.name))
-                    VS(8)
-                    Row(Modifier.fillMaxWidth()) {
-                        listOf("专辑", "歌曲").forEachIndexed { i, t ->
-                            Box(
-                                Modifier.weight(1f).height(44.dp).clickable { sub = i },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Txt(
-                                    t, 16, weight = FontWeight.SemiBold,
-                                    color = if (sub == i) go.primary else go.muted,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if (sub == 0) {
-                itemsIndexed(albums, key = { _, g -> g.artist to g.album }, contentType = { _, _ -> "album" }) { _, g ->
-                    GroupRow(
-                        g.title, g.subtitle, g.cover,
-                        onClick = { vm.stack.add(Screen.Album(g.artist, g.album)) },
-                        onAdd = { vm.pick(g.songs.map { it.ssid }, g.title, g.cover) },
-                    )
-                }
-            } else {
-                itemsIndexed(list, key = { _, s -> s.ssid }, contentType = { _, _ -> "song" }) { i, song ->
-                    SongRow(
-                        song, song.ssid == vm.curSsid, vm.isPlaying,
-                        downloaded = vm.isDownloaded(song.ssid),
-                        downloading = song.ssid in vm.downloading,
-                        onClick = { vm.playSongs(list, i) },
-                        onAdd = { vm.pick(listOf(song.ssid), song.title, song.coverUrl) },
-                        onDownload = { vm.download(listOf(song)) },
-                        onQueue = { vm.addToQueue(song) },
-                    )
-                }
-            }
-        }
-    }
-}
+fun ArtistPage(vm: MainViewModel, s: Screen.Artist) = AppleArtistPage(vm, s)
 
 @Composable
 fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
@@ -3530,19 +3415,23 @@ fun SettingsSheet(vm: MainViewModel) {
     var hex by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
     val presets = listOf(
-        0xFFD0BCFF, 0xFFFF8A80, 0xFFFFB74D, 0xFFFFF176,
+        0xFFFA233B, 0xFFD0BCFF, 0xFFFF8A80, 0xFFFFB74D, 0xFFFFF176,
         0xFF81C784, 0xFF4DD0E1, 0xFF64B5F6, 0xFFF48FB1,
     ).map { Color(it) }
     // 打开设置页时读一次当前状态（从系统电池设置返回由 Activity 的 onResume 负责刷新）
     LaunchedEffect(Unit) { vm.refreshBatteryExempt() }
     GoSheet({ vm.showSettings = false }, "设置") {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState())
+                .background(go.playerBg)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
             // ---------- 外观（26.11.42） ----------
-            HigSectionTitle("外观", LocalGo.current)
+            IosSectionTitle("外观")
             VS(8)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .background(go.surfaceHi).padding(4.dp),
+                    .background(go.surface).padding(4.dp),
             ) {
                 listOf("亮色", "暗色", "自动").forEachIndexed { i, label ->
                     Txt(
@@ -3559,10 +3448,10 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 视频录制 ----------
-            HigSectionTitle("视频录制", LocalGo.current)
+            IosSectionTitle("视频录制")
             VS(8)
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surfaceHi)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .clickable { vm.showRecHistory = true }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3576,7 +3465,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 后台播放 ----------
-            HigSectionTitle("后台播放", LocalGo.current)
+            IosSectionTitle("后台播放")
             VS(8)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -3598,7 +3487,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(8)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .background(go.surfaceHi)
+                    .background(go.surface)
                     .clickable { vm.openAppDetails() }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3615,7 +3504,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 连接 ----------
-            HigSectionTitle("连接", LocalGo.current)
+            IosSectionTitle("连接")
             VS(8)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -3632,10 +3521,10 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 网易云曲库 ----------
-            HigSectionTitle("网易云曲库", LocalGo.current)
+            IosSectionTitle("网易云曲库")
             VS(8)
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surfaceHi)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .clickable { vm.setNmEnabled(!vm.nmOn) }.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -3673,16 +3562,11 @@ fun SettingsSheet(vm: MainViewModel) {
                         GoButton("退出") { vm.nmLogout() }
                     }
                 }
-                VS(6)
-                Txt(
-                    "开启并登录后，搜索会同时展示两套曲库的结果（不合并），网易云结果在名字前带「(网)」",
-                    12, color = go.muted,
-                )
             }
             VS(16)
 
             // ---------- 后台播放 ----------
-            HigSectionTitle("后台播放", LocalGo.current)
+            IosSectionTitle("后台播放")
             VS(8)
             Txt("其他应用播放声音或来电时，本应用是否暂停", 12, color = go.muted)
             VS(8)
@@ -3707,7 +3591,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 主题色 ----------
-            HigSectionTitle("主题色", LocalGo.current)
+            IosSectionTitle("主题色")
             VS(12)
             GoButton("跟随封面", primary = vm.fixedTheme == null) { vm.setTheme(null) }
             VS(12)
@@ -3738,7 +3622,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 下载 ----------
-            HigSectionTitle("下载", LocalGo.current)
+            IosSectionTitle("下载")
             VS(8)
             Txt("保存位置：${LocalLib.dirText()}（音乐 / 封面 / 歌词 / 歌曲信息）", 12, color = go.muted)
             VS(8)
@@ -3749,7 +3633,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 检查更新 ----------
-            HigSectionTitle("检查更新", LocalGo.current)
+            IosSectionTitle("检查更新")
             VS(8)
             val up = vm.updateInfo
             Txt(
@@ -3779,7 +3663,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 字体 ----------
-            HigSectionTitle("字体", LocalGo.current)
+            IosSectionTitle("字体")
             VS(8)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3801,7 +3685,7 @@ fun SettingsSheet(vm: MainViewModel) {
                 Txt("字重", 13, color = go.muted)
                 Spacer(Modifier.width(8.dp))
                 Box(
-                    Modifier.clip(RoundedCornerShape(50)).background(go.surfaceHi)
+                    Modifier.clip(RoundedCornerShape(50)).background(go.surface)
                         .padding(horizontal = 10.dp, vertical = 3.dp),
                 ) { Txt(vm.fontWght.toString(), 13, color = go.primary) }
             }
@@ -3821,7 +3705,7 @@ fun SettingsSheet(vm: MainViewModel) {
             VS(16)
 
             // ---------- 歌词排版（26.11.49：与全局字体完全独立） ----------
-            HigSectionTitle("歌词排版", LocalGo.current)
+            IosSectionTitle("歌词排版")
             VS(8)
             Txt("仅作用于歌词页。同一句折行行距略微加大，不同歌词行之间的间距不变", 11, color = go.muted)
             VS(10)
@@ -3831,7 +3715,7 @@ fun SettingsSheet(vm: MainViewModel) {
                 Txt("字号", 13, color = go.muted)
                 Spacer(Modifier.width(8.dp))
                 Box(
-                    Modifier.clip(RoundedCornerShape(50)).background(go.surfaceHi)
+                    Modifier.clip(RoundedCornerShape(50)).background(go.surface)
                         .padding(horizontal = 10.dp, vertical = 3.dp),
                 ) { Txt("${vm.lyricSize} sp", 13, color = go.primary) }
                 Spacer(Modifier.weight(1f))
@@ -3871,7 +3755,7 @@ fun SettingsSheet(vm: MainViewModel) {
                 Txt("字重", 13, color = go.muted)
                 Spacer(Modifier.width(8.dp))
                 Box(
-                    Modifier.clip(RoundedCornerShape(50)).background(go.surfaceHi)
+                    Modifier.clip(RoundedCornerShape(50)).background(go.surface)
                         .padding(horizontal = 10.dp, vertical = 3.dp),
                 ) { Txt(vm.lyricWght.toString(), 13, color = go.primary) }
             }
@@ -3888,46 +3772,42 @@ fun SettingsSheet(vm: MainViewModel) {
             )
             VS(16)
 
-            // ---------- 简繁转换 ----------
-            HigSectionTitle("简繁转换", LocalGo.current)
+            // ---------- 语言（26.11.101 取代简繁转换） ----------
+            IosSectionTitle("语言")
             VS(8)
-            val zhOpts = listOf(
-                ZhConvert.TO_SIMPLE to "转换成简体",
-                ZhConvert.TO_TRAD to "转换成繁体",
-                ZhConvert.SEARCH_ONLY to "仅搜索统一",
-                ZhConvert.OFF to "不转换",
-            )
+            Txt("界面语言，切换后所有文案实时更新；不翻译歌手、歌曲等资料信息", 12, color = go.muted)
+            VS(8)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                zhOpts.forEach { (m, n) ->
-                    val sel = vm.zhConvert == m
+                val opts = listOf("" to S("跟随设备")) +
+                    Lang.values().map { it.tag to it.native }
+                opts.forEach { (tag, native) ->
+                    val sel = vm.appLang == tag
                     Box(
                         Modifier.clip(RoundedCornerShape(50))
-                            .background(if (sel) go.primary else go.surfaceHi)
-                            .clickable { vm.chooseZhConvert(m) }
+                            .background(if (sel) go.primary else go.surface)
+                            .clickable { vm.chooseAppLang(tag) }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) { Txt(n, 13, color = if (sel) Color(0xFF1A1A1A) else go.muted) }
+                    ) {
+                        Txt(native, 13, color = if (sel) OnPrimary else go.on)
+                    }
                 }
             }
             VS(8)
             Txt(
-                when (vm.zhConvert) {
-                    ZhConvert.TO_TRAD -> "歌名、歌词、歌手与界面文字统一显示繁体"
-                    ZhConvert.SEARCH_ONLY -> "界面不转换；搜索本地时简体与繁体的结果一起返回"
-                    ZhConvert.OFF -> "保持原样，不做任何转换"
-                    else -> "歌名、歌词、歌手与界面文字统一显示简体"
-                },
+                "当前：" + (Lang.values().firstOrNull { it.tag == vm.appLang }?.native
+                    ?: S("跟随设备") + "（" + Lang.fromDevice().native + "）"),
                 11, color = go.muted,
             )
-            VS(8)
+            VS(16)
 
             // ---------- 存储 ----------
-            HigSectionTitle("存储", LocalGo.current)
+            IosSectionTitle("存储")
             VS(8)
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surfaceHi)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -3940,7 +3820,7 @@ fun SettingsSheet(vm: MainViewModel) {
             }
             VS(8)
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surfaceHi)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

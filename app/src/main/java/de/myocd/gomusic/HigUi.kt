@@ -281,7 +281,7 @@ private fun ColumnScope.MineSongList(
         HigSearchBar(
             value = query,
             onChange = { query = it },
-            placeholder = S("搜索歌曲 / 歌手 / 专辑"),
+            placeholder = "",
             go = go,
         )
         Spacer(Modifier.height(10.dp))

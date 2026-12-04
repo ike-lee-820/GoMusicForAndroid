@@ -196,7 +196,7 @@ fun RecorderScreen(vm: MainViewModel) {
             val i = android.content.Intent(ctx, RecorderService::class.java)
             androidx.core.content.ContextCompat.startForegroundService(ctx, i)
         }.onFailure { status = "无法启动后台生成：${it.message}" }
-        Toast.makeText(ctx, "开始生成，可退到后台", Toast.LENGTH_SHORT).show()
+        Toast.makeText(ctx, "开始生成", Toast.LENGTH_SHORT).show()
         busy = false
     }
 
@@ -214,7 +214,6 @@ fun RecorderScreen(vm: MainViewModel) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Txt("录制歌曲视频", 21, weight = FontWeight.SemiBold, color = go.on)
-                Txt("下载素材 → 音频处理 → 录制视频；音画从 0 对齐", 12, color = go.muted)
             }
             GoButton("录制列表") { vm.showRecHistory = true }
             Spacer(Modifier.width(8.dp))
@@ -254,7 +253,7 @@ fun RecorderScreen(vm: MainViewModel) {
 
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Txt("预览：仅显示时长一半 ${fmtShort(previewPos)} / ${fmtShort(duration)}", 12,
+            Txt("预览 ${fmtShort(previewPos)} / ${fmtShort(duration)}", 12,
                 Modifier.weight(1f), color = go.muted)
             Txt(qualityProbe, 11, color = go.muted)
         }
@@ -307,7 +306,6 @@ fun RecorderScreen(vm: MainViewModel) {
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio - 0.05f).coerceIn(0.18f, 0.60f))) },
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio + 0.05f).coerceIn(0.18f, 0.60f))) })
                 RecChips("背景", cfg.bgMode, REC_BG_MODES) { persist(cfg.copy(bgMode = it)) }
-                Txt("背景只用一张专辑封面：等比放大铺满（只裁切边缘、不拉伸不变形），整层轻微模糊；雨季、雪天只叠加在背景之上", 11, color = go.muted)
                 RecStep("信息字号", "${cfg.infoSizeSp} sp（$REC_INFO_MIN_SP–$REC_INFO_MAX_SP）",
                     { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp - 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) },
                     { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp + 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) })
@@ -345,13 +343,12 @@ fun RecorderScreen(vm: MainViewModel) {
                         { persist(cfg.copy(fontWeight = (cfg.fontWeight + 25).coerceIn(WGHT_MIN, WGHT_MAX))) })
                 }
                 Spacer(Modifier.height(8.dp))
-                Txt("更改歌词（留空用原歌词）", 12, color = go.muted)
                 Spacer(Modifier.height(5.dp))
                 OutlinedTextField(
                     value = cfg.customLrc,
                     onValueChange = { persist(cfg.copy(customLrc = it)) },
                     modifier = Modifier.fillMaxWidth().height(140.dp),
-                    placeholder = { Txt("粘贴 LRC 全文…", 12, color = go.muted) },
+                    placeholder = { },
                     minLines = 4,
                     maxLines = 8,
                 )
@@ -363,7 +360,6 @@ fun RecorderScreen(vm: MainViewModel) {
                 if (availableQualities.isNotEmpty()) {
                     RecChips("音质（仅可用）", cfg.quality, availableQualities) { persist(cfg.copy(quality = it)) }
                 } else {
-                    Txt("未识别到可用音质，不能开始生成", 12, color = go.muted)
                 }
                 RecChips("人声", cfg.vocalMode, listOf("原声", "减弱人声")) { persist(cfg.copy(vocalMode = it)) }
                 if (cfg.vocalMode == "减弱人声") {
@@ -371,8 +367,6 @@ fun RecorderScreen(vm: MainViewModel) {
                         { persist(cfg.copy(vocalStrength = (cfg.vocalStrength - 0.1f).coerceIn(0f, 1f))) },
                         { persist(cfg.copy(vocalStrength = (cfg.vocalStrength + 0.1f).coerceIn(0f, 1f))) })
                 }
-                Txt("「原声」把所选音质的音频文件直接封装进视频，不重编码；只有减弱人声才重编码。",
-                    11, color = go.muted)
             }
             Spacer(Modifier.height(4.dp))
         }

@@ -61,7 +61,6 @@ fun EqSheet(vm: MainViewModel) {
                     ),
                 )
             }
-            Txt("按场景挑一条曲线，再调强度；参数是起点值，按你的耳机微调", 12, color = go.muted)
             VS(12)
 
             // ---------- 强度 ----------
@@ -73,7 +72,6 @@ fun EqSheet(vm: MainViewModel) {
                 steps = 20,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Txt("每次手动调整按 0.5~1dB 步进；强度按比例缩放全部增益", 11, color = go.muted)
             VS(10)
 
             // ---------- 危险提示 ----------
@@ -115,8 +113,6 @@ fun EqSheet(vm: MainViewModel) {
                         ) {
                             Txt(p.name, 13, color = if (sel) go.primary else go.on, weight = FontWeight.Medium)
                             Txt(p.desc, 11, color = go.muted)
-                            if (p.creative) Txt("创意音效 · 默认关闭", 10, color = Color(0xFFFFB74D))
-                            if (p.dynamicLoudness) Txt("动态等响度 · 随音量变化", 10, color = Color(0xFF81D4FA))
                         }
                     }
                 }
@@ -131,26 +127,23 @@ fun EqSheet(vm: MainViewModel) {
                     HS(6)
                     GoButton("老式收音机", primary = cfg.retroRadio) { set(cfg.copy(retroRadio = true)) }
                 }
-                Txt("HPF 300Hz / LPF 3.4kHz（收音机 250Hz / 3kHz），切换有淡入，不会爆音", 11, color = go.muted)
                 VS(10)
             }
 
             // 深夜聆听：动态等响度，音量越小两端补偿越多
             if (cfg.presetId == "night") {
-                Txt("音量 ${(cfg.nightVolume * 100).toInt()}%（等响度补偿的输入）", 12, color = go.muted)
+                Txt("音量 ${(cfg.nightVolume * 100).toInt()}%", 12, color = go.muted)
                 Slider(
                     value = cfg.nightVolume,
                     onValueChange = { set(cfg.copy(nightVolume = it)) },
                     valueRange = 0.05f..1f,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Txt("这是动态功能，不是固定 EQ；不会与「沉重低音」叠加", 11, color = go.muted)
                 VS(10)
             }
 
             // ---------- 自定义 10 段 ----------
             Txt("自定义", 13, color = go.primary, weight = FontWeight.SemiBold)
-            Txt("步进 0.5dB，范围 ±12dB；Q=1 峰值滤波，HPF/LPF 由所选预设决定", 11, color = go.muted)
             VS(4)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 GoButton("使用自定义曲线", primary = cfg.presetId == "custom") {
@@ -213,12 +206,10 @@ fun EqSheet(vm: MainViewModel) {
                 HS(6)
                 GoButton("试听 B") { vm.eqCompareB() }
             }
-            Txt("对比时保持响度一致，避免「更响 = 更好」的误判", 11, color = go.muted)
             VS(10)
 
             // ---------- 设备适配 ----------
             Txt("设备校准", 13, color = go.primary, weight = FontWeight.SemiBold)
-            Txt("同一条曲线在不同耳机/音箱/车上要微调，不硬编码成唯一值", 11, color = go.muted)
             VS(4)
             Row {
                 listOf("耳机", "音箱", "车载").forEachIndexed { i, n ->
@@ -227,10 +218,6 @@ fun EqSheet(vm: MainViewModel) {
                 }
             }
             VS(12)
-            Txt(
-                "均衡器只能补偿频响，修不了硬件缺陷；低频过量会失真、高频过量会放大底噪。",
-                11, color = go.muted,
-            )
             VS(8)
         }
     }

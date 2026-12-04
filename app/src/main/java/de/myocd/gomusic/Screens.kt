@@ -639,7 +639,6 @@ fun HomeContent(vm: MainViewModel, listStates: List<LazyListState>) {
                     Txt("${vm.error}", 14, color = go.muted, align = TextAlign.Center)
                     VS(8)
                     if (vm.downloads.isEmpty()) {
-                        Txt("还没有下载歌曲，联网后可在歌曲右侧点下载", 13, color = go.muted, align = TextAlign.Center)
                         VS(12)
                     }
                     GoButton("刷新重试", primary = true) { vm.refreshOffline() }
@@ -730,12 +729,8 @@ fun OfflineRefreshHint(vm: MainViewModel) {
     ) {
         Icon(Icons.Outlined.CloudOff, null, tint = go.muted, modifier = Modifier.size(44.dp))
         VS(14)
-        Txt("当前处于离线模式", 16, weight = FontWeight.SemiBold)
         VS(8)
-        Txt("首页可查看全部已下载歌曲", 13, color = go.muted, align = TextAlign.Center)
-        Txt("歌单页可查看全部歌单", 13, color = go.muted, align = TextAlign.Center)
         VS(8)
-        Txt("网络恢复后点刷新即可退出离线模式", 12, color = go.muted, align = TextAlign.Center)
         VS(18)
         GoButton("刷新并重新检测网络", primary = true) { vm.refreshOffline() }
     }
@@ -813,12 +808,7 @@ fun HomeTab(vm: MainViewModel) {
         if (!vm.nmReady) {
             item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Txt("接入网易云可显示每日推荐等栏目", 14, weight = FontWeight.SemiBold)
                     VS(4)
-                    Txt(
-                        "在「设置」里开启「接入网易云曲库」并登录后，这里会显示每日推荐、新歌速递、榜单、热门歌手、最新专辑与热搜",
-                        12, color = go.muted,
-                    )
                     VS(10)
                     GoButton("去设置", primary = true) { vm.showSettings = true }
                 }
@@ -1451,11 +1441,9 @@ fun ImportPlaylistDialog(vm: MainViewModel, onDismiss: () -> Unit) {
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
         ) {
-            Txt("粘贴还原字符；多个歌单可以一次粘贴多行", 12, color = go.muted)
             VS(8)
             SearchField(t, { t = it }, "还原字符", showIcon = false)
             VS(6)
-            Txt("重名会自动改名，不会覆盖已有歌单", 11, color = go.muted)
             VS(20)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 GoButton("导入", primary = true) {
@@ -1494,7 +1482,6 @@ fun ExportPlaylistSheet(
         ) {
             HigSectionTitle("导出歌单", go)
             VS(4)
-            Txt("可以勾选多个，一次导出；复制后发给别人，对方用「导入」粘贴", 12, color = go.muted)
             VS(12)
             if (vm.playlists.isEmpty()) {
                 Txt("还没有歌单", 13, color = go.muted)
@@ -1534,7 +1521,6 @@ fun ExportPlaylistSheet(
             }
             VS(12)
             if (picked.isEmpty()) {
-                Txt("先勾选要导出的歌单", 12, color = go.muted)
             } else if (text == null) {
                 GoButton("生成还原字符（已选 ${picked.size} 个）", primary = true) { confirmed = true }
             } else {
@@ -1599,7 +1585,6 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                     Txt("正在查询实际可用音质…", 14, color = go.on)
                 }
                 VS(8)
-                Txt("逐档探测网易云音源，通常几秒完成", 12, color = go.muted)
             } else {
                 vm.downloadLevelsNote.takeIf { it.isNotBlank() }?.let {
                     Txt(it, 12, color = go.muted)
@@ -1755,11 +1740,6 @@ fun PlaylistPage(vm: MainViewModel, s: Screen.PlaylistPage) {
                             MainViewModel.ShareItem("playlist", p.nmId, p.name, p.cover),
                         ) else vm.toast("本地歌单没有云端 id，无法发送歌单私信")
                     }
-                    Txt(
-                        "点击下载后先查询实际可用音质，再选档位；没有该档位会自动降档，" +
-                            "记录里写的是实际拿到的档位。本地歌曲没有在线音质，会跳过",
-                        11, color = go.muted,
-                    )
 
                 }
             }
@@ -2911,16 +2891,6 @@ BoxWithConstraints(
                 // 译文：永远不跟着高亮（高亮只属于原句），字号更小、更暗。
                 // 点它和点原句一样跳到这一行的时间，也就是「跳到对应原句处」。
                 if (showTrans && !rows[i].trans.isNullOrBlank()) {
-                    Text(
-                        zhText(rows[i].trans ?: ""),
-                        color = Color.White.copy(alpha = if (isCur) 0.62f else 0.34f),
-                        fontSize = (otherSp * 0.92f).sp,
-                        lineHeight = (otherSp * 1.45f).sp,
-                        fontWeight = FontWeight.Normal,
-                        textAlign = TextAlign.Start,
-                        maxLines = Int.MAX_VALUE,
-                        overflow = TextOverflow.Clip,
-                    )
                 }
             }
         }
@@ -3250,14 +3220,6 @@ fun LyricsList(vm: MainViewModel) {
                     )
                     // 译文：不跟着高亮，字号更小、更暗
                     if (vm.showTrans && !l.trans.isNullOrBlank()) {
-                        Text(
-                            zhText(l.trans ?: ""),
-                            color = go.muted.copy(alpha = if (cur) 0.95f else 0.6f),
-                            fontSize = (size - 3).sp,
-                            lineHeight = (size * 1.5f).sp,
-                            fontWeight = FontWeight.Normal,
-                            textAlign = TextAlign.Center,
-                        )
                     }
                 }
             }
@@ -3291,8 +3253,6 @@ fun LyricsPage(vm: MainViewModel) {
             Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(Icons.Outlined.KeyboardArrowDown, "关闭歌词", size = 44.dp) { vm.showLyrics = false }
                 Column(Modifier.weight(1f)) {
-                    Txt(s?.title ?: "", 16, weight = FontWeight.SemiBold, maxLines = 1)
-                    Txt(s?.artist ?: "", 12, color = go.muted, maxLines = 1)
                 }
             }
             Box(Modifier.weight(1f)) { LyricsList(vm) }
@@ -3458,7 +3418,6 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("录制列表", 14, weight = FontWeight.Medium)
-                    Txt("查看全部录制历史与进行中进度，可取消 / 打开 / 删除", 12, color = go.muted)
                 }
                 Txt("查看", 13, color = go.primary)
             }
@@ -3493,11 +3452,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Txt("自启动 / 后台运行", 14, weight = FontWeight.Medium)
-                    Txt(
-                        "小米、华为、OPPO、vivo 等还需在这里放行自启动并锁定后台，否则仍可能被清掉",
-                        12, color = go.muted,
-                    )
                 }
                 Txt("去设置", 13, color = go.primary)
             }
@@ -3568,7 +3522,6 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 后台播放 ----------
             IosSectionTitle("后台播放")
             VS(8)
-            Txt("其他应用播放声音或来电时，本应用是否暂停", 12, color = go.muted)
             VS(8)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
@@ -3579,15 +3532,6 @@ fun SettingsSheet(vm: MainViewModel) {
                     GoButton(label, primary = vm.playFocus == m) { vm.updateFocus(m) }
                 }
             }
-            VS(8)
-            Txt(
-                when (vm.playFocus) {
-                    FOCUS_CALL_ONLY -> "其他应用播放声音不会打断，仅来电/通话时暂停，挂断后自动继续"
-                    FOCUS_ALWAYS -> "不被任何应用打断，来电仍会继续播放"
-                    else -> "其他应用播放声音或来电时自动暂停（系统默认行为）"
-                },
-                12, color = go.muted,
-            )
             VS(16)
 
             // ---------- 主题色 ----------
@@ -3624,7 +3568,7 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 下载 ----------
             IosSectionTitle("下载")
             VS(8)
-            Txt("保存位置：${LocalLib.dirText()}（音乐 / 封面 / 歌词 / 歌曲信息）", 12, color = go.muted)
+            Txt("${LocalLib.dirText()}", 12, color = go.muted)
             VS(8)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 GoButton("已下载 ${vm.downloads.size} 首", icon = Icons.Outlined.Download) { vm.showDownloads = true }
@@ -3659,7 +3603,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 }
             }
             VS(8)
-            Txt("更新检查与完整文档均经 v6.gh-proxy.com 加速", 11, color = go.muted)
             VS(16)
 
             // ---------- 字体 ----------
@@ -3707,7 +3650,6 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 歌词排版（26.11.49：与全局字体完全独立） ----------
             IosSectionTitle("歌词排版")
             VS(8)
-            Txt("仅作用于歌词页。同一句折行行距略微加大，不同歌词行之间的间距不变", 11, color = go.muted)
             VS(10)
 
             // 字号
@@ -3775,7 +3717,6 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 语言（26.11.101 取代简繁转换） ----------
             IosSectionTitle("语言")
             VS(8)
-            Txt("界面语言，切换后所有文案实时更新；不翻译歌手、歌曲等资料信息", 12, color = go.muted)
             VS(8)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3795,12 +3736,6 @@ fun SettingsSheet(vm: MainViewModel) {
                     }
                 }
             }
-            VS(8)
-            Txt(
-                "当前：" + (Lang.values().firstOrNull { it.tag == vm.appLang }?.native
-                    ?: S("跟随设备") + "（" + Lang.fromDevice().native + "）"),
-                11, color = go.muted,
-            )
             VS(16)
 
             // ---------- 存储 ----------
@@ -3813,7 +3748,6 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("清除缓存", 14, weight = FontWeight.Medium)
-                    Txt("封面、歌词翻译、播放缓存、更新安装包与搜索结果，不影响歌单与已下载歌曲", 12, color = go.muted)
                 }
                 HS(8)
                 GoButton("清除") { vm.clearCache() }
@@ -3825,8 +3759,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Txt("清除搜索缓存", 14, weight = FontWeight.Medium)
-                    Txt("下载新歌或曲库更新后搜不到时点这里，重新搜索即打真实请求", 12, color = go.muted)
                 }
                 HS(8)
                 GoButton("清除") { vm.clearSearchCache() }
@@ -3917,17 +3849,13 @@ fun SurroundSheet(vm: MainViewModel) {
         ) {
             HigSectionTitle("3D 环绕", go)
             Spacer(Modifier.height(10.dp))
-            Txt(
-                "独立挂在解码后的 PCM 上，不使用均衡器频段增益；均衡器全关也生效。",
-                12, color = go.muted,
-            )
             Spacer(Modifier.height(16.dp))
             GoButton(
                 if (vm.surroundOn) "关闭环绕" else "开启环绕",
                 modifier = Modifier.fillMaxWidth().height(44.dp),
             ) { vm.setSurround(!vm.surroundOn) }
             Spacer(Modifier.height(14.dp))
-            Txt("强度（当前 ${(vm.surroundStrength * 100).toInt()}%）", 13, color = go.on)
+            Txt("强度 ${(vm.surroundStrength * 100).toInt()}%", 13, color = go.on)
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 listOf(0.3f to "弱", 0.55f to "中", 0.85f to "强").forEach { (v, label) ->
@@ -3938,10 +3866,6 @@ fun SurroundSheet(vm: MainViewModel) {
                 }
             }
             Spacer(Modifier.height(14.dp))
-            Txt(
-                "150Hz 以下不空间化（低音不虚）；输出软限幅，交叉馈送叠加不削波。场景差异由强度统一校准。",
-                11, color = go.muted,
-            )
             Spacer(Modifier.height(10.dp))
         }
     }

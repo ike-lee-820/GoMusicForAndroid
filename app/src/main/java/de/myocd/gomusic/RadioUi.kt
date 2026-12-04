@@ -71,9 +71,6 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
         }
     }
     Spacer(Modifier.height(10.dp))
-    Text(S("全部板块一次性获取 · 无返回的自动隐藏 · 48 小时内直接使用缓存"),
-        fontSize = 11.sp, color = go.muted,
-    )
     Spacer(Modifier.height(6.dp))
     // 缓存状态条
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -113,9 +110,6 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
         }
         if (vm.radioHiddenShown && hidden.isNotEmpty()) {
             item {
-                Text(S("以下板块没有返回内容，已隐藏。改好参数后可单独重取："),
-                    fontSize = 11.sp, color = go.muted,
-                )
                 Spacer(Modifier.height(6.dp))
             }
             items(hidden, key = { "hidden_${it.key}" }) { feed ->

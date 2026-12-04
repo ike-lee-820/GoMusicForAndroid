@@ -104,12 +104,7 @@ fun LibraryPage(vm: MainViewModel) {
                 singleLine = true,
                 textStyle = LocalTextStyle.current.copy(color = go.on, fontSize = 14.sp),
                 modifier = Modifier.fillMaxWidth(),
-                decorationBox = { inner ->
-                    if (vm.libraryQuery.isEmpty()) {
-                        Text(S("搜索歌名或歌手"), fontSize = 14.sp, color = go.muted)
-                    }
-                    inner()
-                },
+                decorationBox = { inner -> inner() },
             )
         }
         Spacer(Modifier.height(10.dp))

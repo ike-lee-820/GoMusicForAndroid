@@ -262,7 +262,6 @@ private fun AppleAlbumBody(
             item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
                     Txt("${songs.size} 首歌曲", 13, color = go.muted)
-                    Txt("来自本地资料库与已下载歌曲", 12, color = go.muted)
                 }
             }
         }

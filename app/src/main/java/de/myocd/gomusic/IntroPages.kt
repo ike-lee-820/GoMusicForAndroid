@@ -83,7 +83,6 @@ fun IntroPage(vm: MainViewModel, s: Screen) {
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    Txt("长按文字可复制，长按图片可下载", 11, color = go.muted)
                     Spacer(Modifier.height(16.dp))
                 }
             }
@@ -104,7 +103,7 @@ fun IntroPage(vm: MainViewModel, s: Screen) {
                         // 26.11.80：区分「这张专辑本身没有简介」和「接口没取到」，
                         // 未登录也走 /album，不再一律显示「登录后才能查看简介」
                         st.descFailed -> Txt(
-                            "简介获取失败，点击重试", 13,
+                            "重试", 13,
                             Modifier.clickable { vm.retryIntro(s) }.padding(vertical = 6.dp),
                             color = go.primary,
                         )
@@ -222,7 +221,7 @@ private fun IntroImage(vm: MainViewModel, cover: String?, name: String) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 20.dp),
             ) {
-                Txt("把这张图片保存到 Download/GoMusic/图片？", 13)
+                Txt("保存图片？", 13)
                 VS(24)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     GoButton("下载", primary = true) {

@@ -50,7 +50,6 @@ fun RecorderHistoryScreen(vm: MainViewModel) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Txt("录制列表", 21, weight = FontWeight.SemiBold, color = go.on)
-                Txt("历史与进行中进度", 12, color = go.muted)
             }
             if (RecorderHistory.items.isNotEmpty()) {
                 GoButton("清空") { RecorderHistory.clear(ctx) }
@@ -65,7 +64,6 @@ fun RecorderHistoryScreen(vm: MainViewModel) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Txt("还没有录制记录", 15, color = go.muted)
                     Spacer(Modifier.height(6.dp))
-                    Txt("在播放器控制栏点「录制视频」开始", 12, color = go.muted)
                 }
             }
         } else {

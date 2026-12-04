@@ -2870,7 +2870,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     key = "kw|$it",
                     kind = "keyword",
                     title = it,
-                    subtitle = S("搜索词"),
+                    subtitle = "",
                 )
             }
         }
@@ -2892,7 +2892,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 key = key,
                 kind = "song",
                 title = s.title,
-                subtitle = S("歌曲 · ${s.artist}"),
+                subtitle = s.artist,
                 cover = s.coverUrl,
                 ssid = s.ssid,
                 artist = s.artist,
@@ -2939,7 +2939,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 key = "${g.nmKind}|${g.nmId}|${g.title}",
                 kind = if (isArtist) "artist" else "album",
                 title = g.title,
-                subtitle = if (isArtist) "艺人" else "专辑 · ${g.artist.ifBlank { g.subtitle }}",
+                subtitle = if (isArtist) "" else g.artist.ifBlank { g.subtitle },
                 cover = g.cover,
                 artist = g.artist,
                 nmId = g.nmId,
@@ -3133,7 +3133,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             if (s.artist.isNotBlank() && !ar.containsKey(s.artist)) {
                 ar[s.artist] = Group(
-                    title = s.artist, subtitle = S("歌手"), cover = s.coverUrl,
+                    title = s.artist, subtitle = "", cover = s.coverUrl,
                     songs = emptyList(), artist = s.artist, source = s.source,
                     nmId = s.nmArtistId, nmKind = "artist",
                 )

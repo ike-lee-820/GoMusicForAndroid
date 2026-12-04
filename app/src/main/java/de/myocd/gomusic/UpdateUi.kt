@@ -150,7 +150,6 @@ fun UpdateScreen(vm: MainViewModel) {
             }
             Spacer(Modifier.height(12.dp))
             if (!info.hasUpdate) {
-                Txt("当前已是最新版本，此处仅查看更新说明", 11, color = go.muted)
                 Spacer(Modifier.height(18.dp))
             } else if (prog != null) {
                 // 应用内下载中：显示进度，此时不重复触发下载
@@ -187,7 +186,6 @@ fun UpdateScreen(vm: MainViewModel) {
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) { vm.updateInApp() }
                 Spacer(Modifier.height(10.dp))
-                Txt("下载后自动拉起安装，覆盖升级会保留数据；需允许安装未知应用", 11, color = go.muted)
                 Spacer(Modifier.height(18.dp))
                 // 应用外更新
                 GoButton(
@@ -198,7 +196,6 @@ fun UpdateScreen(vm: MainViewModel) {
                     if (u != null) vm.openInternalLink(u)
                 }
                 Spacer(Modifier.height(8.dp))
-                Txt("在应用内打开下载页，经 v6.gh-proxy 加速", 11, color = go.muted)
             }
             Spacer(Modifier.height(18.dp))
             // 取消

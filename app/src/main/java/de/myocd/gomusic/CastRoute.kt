@@ -256,7 +256,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
                 value = manual,
                 onValueChange = { manual = it },
                 label = { Text(S("设备描述地址"), fontSize = 13.sp) },
-                placeholder = { Text("http://192.168.1.10:8200/rootDesc.xml", fontSize = 12.sp) },
+                placeholder = { },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

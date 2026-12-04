@@ -255,7 +255,7 @@ fun LyricsSheet(vm: MainViewModel) {
                     color = go.on, maxLines = 1,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(S("${all.size} 行") + if (picked.isEmpty()) " · 默认全部" else " · 已选 ${picked.size} 行",
+                Text(S("${all.size} 行") + if (picked.isEmpty()) "" else " · 已选 ${picked.size} 行",
                     fontSize = 11.sp, color = go.muted,
                 )
                 if (!s?.artist.isNullOrBlank()) {

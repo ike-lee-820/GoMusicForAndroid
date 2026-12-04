@@ -101,7 +101,7 @@ fun SearchPage(vm: MainViewModel) {
                 // 26.11.64：输入只更新本机即时匹配，掐断上一轮在途请求；
                 // 不写搜索记录、不发任何网络请求。回车才一次性搜三路。
                 onChange = { vm.onQueryChange(it) },
-                placeholder = S("艺人、歌曲、歌词以及更多"),
+                placeholder = "",
                 go = go,
                 onSearch = { if (vm.query.isNotBlank()) vm.searchAll(vm.query) },
             )
@@ -290,11 +290,6 @@ private fun PendingResults(
             items(local, key = { it.ssid }) { s -> SongRow(vm, go, s) }
         } else {
             item {
-                Text(S("暂无匹配，回车可搜索歌手、专辑、歌曲"),
-                    fontSize = 13.sp,
-                    color = go.muted,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
             }
         }
     }
@@ -353,7 +348,7 @@ private fun MixedResults(
                 // 往后找一张有图的，别让最佳匹配左边永远是个灰方块
                 (songs.firstOrNull { !it.coverUrl.isNullOrBlank() } ?: songs.firstOrNull())?.let { s ->
                     TopCard(
-                        go, s.title, "歌曲 · ${s.artist}", s.coverUrl,
+                        go, s.title, s.artist, s.coverUrl,
                         circle = false, play = true,
                     ) { playSong(vm, s) }
                 }
@@ -363,7 +358,7 @@ private fun MixedResults(
                 if (second != null) {
                     TopCard(
                         go, second.title,
-                        if (second === topArtist) "艺人" else "专辑 · ${second.artist.ifBlank { second.subtitle }}",
+                        if (second === topArtist) "" else second.artist.ifBlank { second.subtitle },
                         second.cover,
                         circle = second === topArtist,
                         play = false,
@@ -679,7 +674,7 @@ private fun SongRow(vm: MainViewModel, go: GoColors, s: Song) {
             Column(Modifier.weight(1f)) {
                 Text(s.title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = go.on, maxLines = 1)
                 Spacer(Modifier.height(3.dp))
-                Text(S("歌曲 · ${s.artist}"), fontSize = 12.sp, color = go.muted, maxLines = 1)
+                Text(s.artist, fontSize = 12.sp, color = go.muted, maxLines = 1)
             }
             Box {
                 Icon(

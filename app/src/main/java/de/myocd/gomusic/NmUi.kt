@@ -61,7 +61,6 @@ fun NmLoginSheet(vm: MainViewModel) {
                     vm.stopQrLogin()
                 }
             }
-            Txt("登录后才会同步我的网易云歌单；曲库只有网易云与本地文件", 12, color = go.muted)
             Spacer(Modifier.height(12.dp))
             Row {
                 GoButton("扫码登录", primary = tab == 0) { tab = 0 }
@@ -81,14 +80,9 @@ fun NmLoginSheet(vm: MainViewModel) {
                         .background(go.surfaceHi)
                         .padding(12.dp),
                 ) {
-                    Txt("需要安全验证", 14, weight = FontWeight.SemiBold, color = go.primary)
                     Spacer(Modifier.height(6.dp))
                     Txt(vm.nmRiskTip, 12, color = go.on)
                     Spacer(Modifier.height(6.dp))
-                    Txt(
-                        "在应用内完成验证后回到这里重新点登录即可；验证码通常仍然有效，先别重新获取",
-                        11, color = go.muted,
-                    )
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (vm.nmRiskUrl != null) {
@@ -186,7 +180,6 @@ private fun PhoneLogin(vm: MainViewModel) {
             enabled = !vm.nmBusy,
         ) { vm.nmLoginPhone(phone, code, pwd, nick.trim()) }
         Spacer(Modifier.height(8.dp))
-        Txt("验证码由网易云下发，注册即表示同意网易云的用户协议", 12, color = go.muted)
     }
 }
 

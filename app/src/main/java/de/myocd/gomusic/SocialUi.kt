@@ -273,9 +273,6 @@ private fun FindFriendPane(vm: MainViewModel) {
     var q by remember { mutableStateOf("") }
     HigSectionTitle("添加新朋友", go)
     Spacer(Modifier.height(6.dp))
-    Text(S(""),
-        fontSize = 12.sp, color = go.muted,
-    )
     Spacer(Modifier.height(10.dp))
     SocialInput(q, { q = it }, "uid 或昵称", go, keyboardType = KeyboardType.Text)
     Spacer(Modifier.height(10.dp))
@@ -319,12 +316,8 @@ private fun ListenTogetherPane(vm: MainViewModel) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
     ) {
-        HigSectionTitle("一起听 · 官方房间", go)
+        HigSectionTitle("一起听", go)
         Spacer(Modifier.height(6.dp))
-        Text(S("") +
-                "需要先在设置里登录网易云，房间链接可直接在私信里发给对方。",
-            fontSize = 12.sp, color = go.muted,
-        )
         Spacer(Modifier.height(10.dp))
         // 消息条（对应示例里的 .message）
         Box(
@@ -446,9 +439,6 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(12.dp))
-        Text(S(""),
-            fontSize = 12.sp, color = go.muted,
-        )
         Spacer(Modifier.height(8.dp))
         SocialInput(plQuery, { plQuery = it }, "搜索歌单名称 / 关键词", go)
         Spacer(Modifier.height(8.dp))
@@ -494,7 +484,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(14.dp))
-        HigSectionTitle("或按歌单 ID 直接加载", go)
+        HigSectionTitle("歌单 ID", go)
         Spacer(Modifier.height(8.dp))
         SocialInput(playlistInput, { playlistInput = it }, "歌单 ID", go,
             keyboardType = KeyboardType.Number)
@@ -506,7 +496,6 @@ private fun ListenTogetherPane(vm: MainViewModel) {
         Text(S("歌单名称：${vm.ltPlaylistName}"), fontSize = 13.sp, color = go.muted)
         Spacer(Modifier.height(8.dp))
         if (vm.ltTracks.isEmpty()) {
-            Text(S(""), fontSize = 13.sp, color = go.muted)
         } else {
             vm.ltTracks.take(100).forEach { t ->
                 Row(
@@ -581,7 +570,7 @@ private fun ChatPage(vm: MainViewModel) {
             ) { CircularProgressIndicator(color = go.primary) }
             vm.chatMessages.isEmpty() -> Box(
                 Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center,
-            ) { Text(S("还没有消息，发一句打个招呼吧"), fontSize = 14.sp, color = go.muted) }
+            ) {  }
             else -> LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
                 // 升序排列后「加载更早」属于顶部，不再挂在新消息后面
                 if (vm.chatBefore > 0) {
@@ -662,9 +651,6 @@ private fun ChatPage(vm: MainViewModel) {
                                     }
                                     if (canOpen) {
                                         Spacer(Modifier.width(6.dp))
-                                        Text(S(""), fontSize = 10.sp,
-                                            color = if (m.fromSelf) go.surface.copy(alpha = 0.75f) else go.primary,
-                                        )
                                     }
                                 }
                             }
@@ -732,7 +718,6 @@ fun ShareTargetSheet(vm: MainViewModel) {
                         "playlist" -> "歌单"; else -> "文本"
                     }
                     HigSectionTitle("$kindName · ${item.name}", go)
-                    Text(S(""), fontSize = 12.sp, color = go.muted)
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -748,7 +733,6 @@ fun ShareTargetSheet(vm: MainViewModel) {
                 HigSectionTitle("最近会话", go)
                 Spacer(Modifier.height(6.dp))
                 if (vm.conversations.isEmpty()) {
-                    Text(S(""), fontSize = 13.sp, color = go.muted)
                 } else {
                     LazyColumn(Modifier.heightIn(max = 300.dp).fillMaxWidth()) {
                         items(vm.conversations, key = { it.uid }) { c ->
@@ -771,7 +755,7 @@ fun ShareTargetSheet(vm: MainViewModel) {
                     }
                 }
             } else {
-                HigSectionTitle("所有好友（关注 + 粉丝）", go)
+                HigSectionTitle("所有好友", go)
                 Spacer(Modifier.height(6.dp))
                 SocialInput(fq, { fq = it }, "搜索好友昵称", go)
                 Spacer(Modifier.height(8.dp))

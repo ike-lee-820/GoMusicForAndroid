@@ -2128,7 +2128,7 @@ object Netease {
                 val stamp = "${o.num("updateTime") ?: 0L}-$count"
                 out[id] = Group(
                     title = name,
-                    subtitle = "${if (readOnly) "网易云收藏歌单" else "网易云歌单"} · ${count} 首",
+                    subtitle = "${count} 首",
                     cover = pic(o.str("coverImgUrl", "picUrl", "cover")),
                     songs = emptyList(),
                     source = SRC_NETEASE,

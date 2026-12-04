@@ -1993,7 +1993,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var libraryBusy by mutableStateOf(false); private set
     var libraryQuery by mutableStateOf("")
     /** 0 全部 / 1 按歌手 / 2 按专辑 */
-    var libraryGroup by mutableIntStateOf(0); private set
+    var libraryGroup by mutableIntStateOf(0)
     var librarySelected by mutableStateOf<Set<String>>(emptySet()); private set
     private var libraryObserver: android.database.ContentObserver? = null
 
@@ -2029,8 +2029,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         scanLibrary()
     }
 
-    fun setLibraryQuery(q: String) { libraryQuery = q }
-    fun setLibraryGroup(g: Int) { libraryGroup = g }
     fun toggleLibrarySelect(ssid: String) {
         librarySelected = if (ssid in librarySelected) librarySelected - ssid
         else librarySelected + ssid

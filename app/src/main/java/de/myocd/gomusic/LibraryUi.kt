@@ -100,7 +100,7 @@ fun LibraryPage(vm: MainViewModel) {
         ) {
             BasicTextField(
                 value = vm.libraryQuery,
-                onValueChange = { vm.setLibraryQuery(it) },
+                onValueChange = { vm.libraryQuery = it },
                 singleLine = true,
                 textStyle = LocalTextStyle.current.copy(color = go.on, fontSize = 14.sp),
                 modifier = Modifier.fillMaxWidth(),
@@ -120,7 +120,7 @@ fun LibraryPage(vm: MainViewModel) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             listOf(S("全部歌曲"), S("按歌手"), S("按专辑")).forEachIndexed { i, t ->
-                GoButton(t, primary = vm.libraryGroup == i) { vm.setLibraryGroup(i) }
+                GoButton(t, primary = vm.libraryGroup == i) { vm.libraryGroup = i }
             }
         }
         Spacer(Modifier.height(8.dp))

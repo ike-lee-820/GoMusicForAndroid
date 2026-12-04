@@ -401,10 +401,10 @@ object Updater {
                             val ct = r.header("Content-Type").orEmpty()
                             if (ct.contains("text/html", true)) throw IllegalStateException("html")
                             val body = r.body ?: throw IllegalStateException("empty body")
+                            var got = 0L
                             java.io.RandomAccessFile(part, "rw").use { raf ->
                                 raf.seek(start)
                                 val buf = ByteArray(256 * 1024)
-                                var got = 0L
                                 body.byteStream().use { input ->
                                     while (got < len) {
                                         val n = input.read(buf)

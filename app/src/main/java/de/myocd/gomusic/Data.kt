@@ -342,6 +342,8 @@ fun parseLrc(t: String): List<LrcLine> {
     val re = Regex("\\[(\\d+):(\\d+)(?:[.:](\\d+))?\\]")
     val out = mutableListOf<LrcLine>()
     for (line in t.lines()) {
+        // 26.12.10：容器标签里混进来的 YRC / JSON 行不是 LRC，直接跳过
+        if (LyricNormalize.isStructuredLine(line)) continue
         val ms = re.findAll(line).toList()
         if (ms.isEmpty()) continue
         val text = line.replace(re, "").trim()
@@ -358,11 +360,15 @@ fun parseLrc(t: String): List<LrcLine> {
 
 /** 有时间戳按 LRC 解析，否则当作纯文本逐行显示（timeMs = -1） */
 fun lyricLines(t: String): List<LrcLine> {
+    // 26.12.10：最后一律归一化 —— yrc/JSON 文本转成标准 LRC，识别不出的
+    // 结构化数据丢弃。以前这段 JSON 会被 ensureTimed 补个时间轴，然后以
+    // 大字铺满歌词页（本地音乐歌词解析错误）。
+    val safe = runCatching { LyricNormalize.normalize(t) }.getOrDefault(t)
     // 26.11.92：单句 "Music"（M 大写）是前奏/间奏/尾奏标记，不进歌词列表
-    val p = parseLrc(t).filterNot { it.text.trim() == "Music" }
+    val p = parseLrc(safe).filterNot { it.text.trim() == "Music" }
     if (p.isNotEmpty()) return p
-    return t.lines().map { it.trim() }
-        .filter { it.isNotEmpty() && it != "Music" }
+    return safe.lines().map { it.trim() }
+        .filter { it.isNotEmpty() && it != "Music" && !LyricNormalize.isStructuredLine(it) }
         .map { LrcLine(-1, it) }
 }
 

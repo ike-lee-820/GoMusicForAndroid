@@ -1336,11 +1336,12 @@ object Netease {
             ""
         }
         val main = once("$NM_BASE/lyric?id=$id")
-        if (main.isNotBlank()) return main
+        // 26.12.10：接口偶尔把 yrc / JSON 结构塞进 lrc.lyric，归一化后再交出去
+        if (main.isNotBlank()) return LyricNormalize.normalize(main)
         NmLog.note("歌词主请求为空，补一次 randomCNIP 请求 id=$id")
         val fallback = once("$NM_BASE/lyric?id=$id&randomCNIP=true")
         if (fallback.isBlank()) NmLog.note("歌词为空 id=$id")
-        return fallback
+        return LyricNormalize.normalize(fallback)
     }
 
     // ================= 逐字歌词 /lyric/new =================
@@ -1392,7 +1393,8 @@ object Netease {
             val w = WordLyricParser.fromNewLyric(o)
             // 新接口有时只给 yrc 不给 lrc：用逐字行拼一份行级 LRC，
             // 否则第 1 期还在用的老歌词列表会显示「暂无歌词」。
-            val text = lrc.ifBlank { w.toLrc() }
+            // 26.12.10：lrc 字段也可能是结构化文本，先归一化；为空再用逐字模型拼
+            val text = LyricNormalize.normalize(lrc).ifBlank { w.toLrc() }
             NmLog.note(
                 "逐字歌词生效 id=$id 行=${w.lines.size} 逐字=${w.hasWordTiming} " +
                     "译文=${w.hasTranslation} 罗马音=${w.hasRoman} lrc=${text.length}字"
@@ -1452,7 +1454,7 @@ object Netease {
         val nw = lyricNew(id)
         if (nw != null) return nw
         NmLog.note("退回老歌词接口 /lyric?id=$id")
-        val old = runCatching { lyric(id) }.getOrDefault("")
+        val old = LyricNormalize.normalize(runCatching { lyric(id) }.getOrDefault(""))
         return LyricResult(WordLyricParser.parse(lrc = old), old)
     }
 

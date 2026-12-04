@@ -112,9 +112,15 @@ object LocalAudio {
     /** 26.11.35：缓存为空时按 Uri 重新解一次标签，点「暂无歌词」重试才有效 */
     fun loadLyric(ctx: Context, id: String, audioUri: String?): String {
         val cached = lyricOf(ctx, id)
-        if (cached.isNotBlank()) return cached
+        if (cached.isNotBlank()) {
+            // 26.12.10：旧版可能把 YRC / JSON 原文整段缓存成「纯文本歌词」，
+            // 归一化后为空说明这份缓存是坏的，删掉重读，别让用户永远看到 JSON。
+            val n = LyricNormalize.normalize(cached)
+            if (n.isNotBlank()) return n
+            clearLyric(ctx, id)
+        }
         val u = audioUri?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return ""
-        val t = TagLyrics.best(ctx, u, 0L)?.text.orEmpty()
+        val t = LyricNormalize.normalize(TagLyrics.best(ctx, u, 0L)?.text.orEmpty())
         if (t.isNotBlank()) {
             cacheLyric(ctx, id, t)
             NmLog.note("本地歌词重试：重新解析标签得到 ${t.length} 字")
@@ -174,8 +180,12 @@ object LocalAudio {
                 ?.toLongOrNull() ?: 0L
             val tagged = TagLyrics.best(ctx, uri, durationMs)
             val sidecar = sidecarLrc(uri)
-            val lrc = sidecar ?: tagged?.text
-            if (!lrc.isNullOrBlank()) {
+            // 26.12.10：同名 .lrc / 内嵌标签都可能是 yrc JSON，统一归一化，
+            // 识别不出的结构化数据不进缓存，保证 lyricOf 永远是干净 LRC。
+            val lrc = (sidecar ?: tagged?.text)
+                ?.let { LyricNormalize.normalize(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (lrc != null) {
                 cacheLyric(ctx, id, lrc)
                 NmLog.note(
                     "本地歌词：来源=${if (sidecar != null) "同名 .lrc" else (tagged?.source ?: "内嵌")}" +

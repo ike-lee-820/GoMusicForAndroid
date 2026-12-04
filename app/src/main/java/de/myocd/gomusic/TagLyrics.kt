@@ -25,6 +25,10 @@ object TagLyrics {
     private val LYRIC_KEYS = setOf(
         "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "LYRICS", "LRC",
         "SYNCEDLYRICS", "SYNCED LYRICS", "USLT", "©LYR",
+        // 26.12.10：本 App 单文件 FLAC 写的标准 LRC 与逐字原文。
+        // 以前不认这两项，第三方工具把 yrc JSON 写进 LYRICS 时又会被当成
+        // 纯文本补时间轴，于是满屏 JSON；现在统一收进来交给 LyricNormalize。
+        "GOMUSIC_LRC", "YRC",
     )
 
     /** 候选按优先级排序；无时间戳的纯文本补上时间轴，交给现有 parseLrc 滚动 */
@@ -39,9 +43,23 @@ object TagLyrics {
         out += mp4(parts.head)
         out += mp4(parts.tail)
         out += ape(parts.tail)
-        return out.map { c ->
-            if (c.timed || LRC.containsMatchIn(c.text)) c
-            else c.copy(text = toLrc(c.text, durationMs), timed = true)
+        // 26.12.10：所有候选先归一化 —— yrc / JSON 解析成 LRC，制作信息行
+        // 与识别不出的结构化数据直接丢弃；绝不给一段 JSON 补时间轴。
+        return out.mapNotNull { c ->
+            val n = LyricNormalize.normalize(c.text)
+            if (n.isBlank()) return@mapNotNull null
+            val timed = c.timed || LRC.containsMatchIn(n)
+            val rank = when {
+                c.source.endsWith("/GOMUSIC_LRC") -> 0
+                c.source.contains("SYNC") -> 1
+                c.source.endsWith("/YRC") -> 5
+                else -> c.rank
+            }
+            c.copy(
+                text = if (timed) n else toLrc(n, durationMs),
+                timed = true,
+                rank = rank,
+            )
         }.sortedBy { it.rank }
     }
 
@@ -302,7 +320,13 @@ object TagLyrics {
                 val k = kv.substring(0, eq).uppercase()
                 val v = kv.substring(eq + 1).trim()
                 if (k in LYRIC_KEYS && v.isNotEmpty()) {
-                    out += TagLyric("$src/$k", v, LRC.containsMatchIn(v), if (k.contains("SYNC")) 1 else 3)
+                    val rank = when {
+                        k == "GOMUSIC_LRC" -> 0
+                        k.contains("SYNC") -> 1
+                        k == "YRC" -> 5
+                        else -> 3
+                    }
+                    out += TagLyric("$src/$k", v, LRC.containsMatchIn(v), rank)
                 }
             }
         }

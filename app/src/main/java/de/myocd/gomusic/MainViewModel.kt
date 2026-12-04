@@ -943,8 +943,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     private fun installWordLyric(w: WordLyric?, id: String, lrc: String) {
         wordLyricSsid = id
-        wordLyric = w ?: WordLyricParser.parse(lrc = lrc)
-        val cached = transCache[id]
+        // 26.12.10：显示层最后一道防线 —— 绝不让结构化文本进逐字模型
+        val safe = LyricNormalize.normalize(lrc)
+        wordLyric = w ?: WordLyricParser.parse(lrc = safe)
+        val cached = transCache[id]?.map {
+            // 26.12.10：旧版可能把一整段 JSON「歌词」翻好存进译文缓存，
+            // 贴回去又是一屏 JSON；结构化文本一律清成空行。
+            if (LyricNormalize.isStructuredLine(it)) "" else it
+        }
         if (!cached.isNullOrEmpty() && cached.any { it.isNotBlank() }) {
             mergeTransIntoWordLyric(cached)
         }
@@ -997,12 +1003,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             ?: return
         viewModelScope.launch {
             val lines = withContext(Dispatchers.IO) { LocalLib.readTrans(app, ref) }
-            if (lines.any { it.isNotBlank() } &&
+            val clean = lines.map {
+                if (LyricNormalize.isStructuredLine(it)) "" else it
+            }
+            if (clean.any { it.isNotBlank() } &&
                 transCache[id]?.any { it.isNotBlank() } != true
             ) {
-                transCache = transCache + (id to lines)
+                transCache = transCache + (id to clean)
                 prefs.lyricTrans = transCache
-                if (curSsid == id) mergeTransIntoWordLyric(lines)
+                if (curSsid == id) mergeTransIntoWordLyric(clean)
                 NmLog.note("已从下载文件调取译文：$id")
             }
         }
@@ -1059,7 +1068,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (cached != null) { saveTrans(id, s, cached); return }
         // 3. 取歌词：26.11.98 单文件后从 FLAC/MP3 内嵌标签读，保证离线行序一致
         var lrc = withContext(Dispatchers.IO) {
-            LocalLib.readMeta(app, rec)?.lrc.orEmpty().ifBlank { localLyrics(id) }
+            LyricNormalize.normalize(
+                LocalLib.readMeta(app, rec)?.lrc.orEmpty().ifBlank { localLyrics(id) }
+            )
         }
         if (lrc.isBlank()) {
             lrc = withContext(Dispatchers.IO) {
@@ -3992,9 +4003,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             lyricJob = viewModelScope.launch {
                 val result: Pair<String, WordLyric?> = try {
                     withContext(Dispatchers.IO) {
-                        var raw = LocalAudio.loadLyric(
-                            app, id, snapshots[id]?.audioUri ?: songMap[id]?.audioUri
-                        ).ifBlank { localLyrics(id) }
+                        // 26.12.10：容器标签里的 yrc/JSON 先归一化；只有制作信息
+                        // 或识别不出的结构化数据会变成空，下面的在线补词才会生效。
+                        var raw = LyricNormalize.normalize(
+                            LocalAudio.loadLyric(
+                                app, id, snapshots[id]?.audioUri ?: songMap[id]?.audioUri
+                            ).ifBlank { localLyrics(id) }
+                        )
                         val snap = snapshots[id]
                         val title = snap?.title?.takeIf { it.isNotBlank() }
                             ?: item?.mediaMetadata?.title?.toString().orEmpty()
@@ -4023,8 +4038,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         // 本地没有内嵌歌词时，用刚查到的网易云 id 在线取一份
                         if (!offline && raw.isBlank() && nid > 0L) {
                             val lr = runCatching { Prefetcher.warmLyric(nid) }.getOrNull()
-                            if (lr != null && lr.lrc.isNotBlank()) {
-                                raw = lr.lrc
+                            if (lr != null) {
+                                // 在线结果也可能带回结构化文本，同样归一化；
+                                // 逐字模型还在时，用它拼一份行级 LRC 兜底。
+                                raw = LyricNormalize.normalize(lr.lrc).ifBlank {
+                                    runCatching { lr.word.toLrc() }.getOrDefault("")
+                                }
                                 word = lr.word
                             }
                         }
@@ -4060,10 +4079,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             qualities = downloadedQualities(id)
             lyricJob = viewModelScope.launch {
                 val (lrc, word) = withContext(Dispatchers.IO) { tagLyrics(id) }
+                val clean = LyricNormalize.normalize(lrc)
                 if (curSsid == id) {
-                    lyric = lyricLines(lrc)
+                    lyric = lyricLines(clean)
                     // 有 yrc 就用逐字模型；没有则按整行一组渲染，绝不留空
-                    installWordLyric(word, id, lrc)
+                    installWordLyric(word, id, clean)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -4142,11 +4162,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     if (x.isBlank()) x = withContext(Dispatchers.IO) { localLyrics(id) }
                     x
                 } ?: ""
+                // 26.12.10：在线歌词若返回 yrc/JSON 结构，归一化后可能为空，
+                // 再退一次本地标签；绝不把 JSON 铺到歌词页。
+                var clean = LyricNormalize.normalize(t)
+                if (clean.isBlank()) clean = withContext(Dispatchers.IO) {
+                    LyricNormalize.normalize(localLyrics(id))
+                }
                 if (curSsid == id) {
-                    lyric = lyricLines(t)
+                    lyric = lyricLines(clean)
                     // 老 /lyric、本地、本地、离线歌词也统一进逐字模型；
                     // 同时把持久化的接口译文重新贴回，切歌回来不会丢。
-                    installWordLyric(w, id, t)
+                    installWordLyric(w, id, clean)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -4159,11 +4185,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         qualities = downloadedQualities(id)
         lyricJob = viewModelScope.launch {
             val (tagLrc, tagWord) = withContext(Dispatchers.IO) { tagLyrics(id) }
-            val t = tagLrc.ifBlank {
+            val t = LyricNormalize.normalize(tagLrc.ifBlank {
                 withTimeoutOrNull(lyricTimeoutMs) {
                     withContext(Dispatchers.IO) { localLyrics(id) }
                 } ?: ""
-            }
+            })
             if (curSsid == id) {
                 lyric = lyricLines(t)
                 installWordLyric(tagWord, id, t)
@@ -5466,6 +5492,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }.getOrDefault("")
         }
 
+        // 26.12.10：任何一层都可能拿到「yrc 原文 / /lyric/new 响应 /
+        // GOMUSIC_META」这类结构化文本。先归一化成标准 LRC，JSON 一律不当歌词。
+        lrc = LyricNormalize.normalize(lrc)
+        // lrc 里若混着 yrc 原文，归一化会把它转成 LRC 正文；
+        // yrc 仍保留原文给逐字模型，两者不冲突。
+
         // 5. 只有 yrc 没有 lrc 时，用逐字模型反推出可解析的 LRC
         val word = if (yrc.isNotBlank())
             runCatching { WordLyricParser.parse(yrc = yrc, lrc = lrc) }.getOrNull()
@@ -5473,15 +5505,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (lrc.isBlank() && word != null)
             lrc = runCatching { word.toLrc() }.getOrDefault("")
 
-        // 6. 纯文本歌词补时间轴，否则「有词但不会滚动 / 看起来没解析」
-        return ensureTimed(lrc) to word
+        // 6. 纯文本歌词补时间轴，否则「有词但不会滚动 / 看起来没解析」；
+        //    归一化后再补，保证不会给一段 JSON 补时间轴
+        return ensureTimed(LyricNormalize.normalize(lrc)) to word
     }
 
     /** 给没有时间轴的纯文本歌词补递增时间戳（每句 5 秒） */
     private fun ensureTimed(lrc: String): String {
         if (lrc.isBlank() || lrc.contains(Regex("""\[\d{1,3}:\d{2}"""))) return lrc
+        // 26.12.10：绝不把 JSON / yrc 原文补时间轴当成歌词
+        if (LyricNormalize.isStructured(lrc)) return ""
         val lines = lrc.lines().map { it.trim() }
-            .filter { it.isNotEmpty() && it != "Music" }
+            .filter { it.isNotEmpty() && it != "Music" && !LyricNormalize.isStructuredLine(it) }
         if (lines.isEmpty()) return lrc
         return lines.mapIndexed { i, line ->
             val sec = i * 5
@@ -5494,7 +5529,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val inline = tagLyrics(ssid).first
         if (inline.isNotBlank()) return inline
         val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
-        return LocalLib.readText(app, rec.lyric)
+        // 26.12.10：旧 sidecar 也可能是 yrc JSON
+        return LyricNormalize.normalize(LocalLib.readText(app, rec.lyric))
     }
 
     fun toast(m: String) {

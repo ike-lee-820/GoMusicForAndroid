@@ -2,7 +2,9 @@ package de.myocd.gomusic
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -104,6 +106,20 @@ data class WordLyric(
 enum class CharPhase { PENDING, ACTIVE, SUNG }
 
 data class CharFrame(val char: WordChar, val phase: CharPhase, val progress: Float)
+
+/**
+ * 26.12.10：制作信息行（yrc 开头的 JSON 元数据）。
+ * 这些是「作词 / 作曲 / 编曲」，不是唱出来的歌词；识别出来标 meta，
+ * 静态展示在歌词顶部，绝不参与滚动 / 高亮 / 翻译。
+ */
+private val CREDIT_PREFIX = listOf(
+    "作词", "作曲", "编曲", "制作人", "监制", "出品", "演唱", "词:", "曲:",
+    "Lyricist", "Composer", "Arranger", "Producer",
+)
+private fun isCredit(s: String): Boolean {
+    val t = s.trimStart()
+    return CREDIT_PREFIX.any { t.startsWith(it, ignoreCase = true) }
+}
 
 object WordLyricParser {
     private val json = Json { ignoreUnknownKeys = true }
@@ -217,9 +233,36 @@ object WordLyricParser {
         return out
     }
 
-    /** YRC：元数据 JSON 行 + [起,时长](字起,字时长,flag)字… */
+    /** YRC：元数据 JSON 行 + [起,时长](字起,字时长,flag)字…
+     *
+     * 26.12.10：有些工具把整段 yrc 写成**一个 JSON 数组**（而不是逐行对象），
+     * 或把 `c` 里的元素写成纯字符串；以前这两种都会解析出 0 行，原文随后被
+     * 当成「纯文本歌词」显示成满屏 JSON。现在两种都认，且只有真正的制作信息
+     * 行才标 meta，普通 JSON 歌词行照样进正文。
+     */
     fun parseYrc(text: String): List<WordLine> {
         val out = ArrayList<WordLine>()
+        val whole = text.trim()
+        if (whole.startsWith("[")) {
+            val arr = runCatching {
+                json.parseToJsonElement(whole) as? JsonArray
+            }.getOrNull()
+            if (arr != null) {
+                for (e in arr) {
+                    val o = e as? JsonObject ?: continue
+                    val t = o["t"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                    val body = lyricsFromC(o["c"])
+                    if (body.isNotEmpty()) {
+                        out += WordLine(
+                            startMs = t, durMs = 0,
+                            chars = listOf(WordChar(t, 0, body)),
+                            text = body, meta = isCredit(body),
+                        )
+                    }
+                }
+                if (out.isNotEmpty()) return out
+            }
+        }
         for (raw in text.lines()) {
             val s = raw.trim()
             if (s.isEmpty()) continue
@@ -227,15 +270,12 @@ object WordLyricParser {
                 runCatching {
                     val o = json.parseToJsonElement(s).jsonObject
                     val t = o["t"]?.jsonPrimitive?.long ?: 0L
-                    val arr = o["c"] as? JsonArray ?: JsonArray(emptyList())
-                    val body = arr.joinToString("") { e ->
-                        e.jsonObject["tx"]?.jsonPrimitive?.content.orEmpty()
-                    }
+                    val body = lyricsFromC(o["c"])
                     if (body.isNotEmpty()) {
                         out += WordLine(
                             startMs = t, durMs = 0,
                             chars = listOf(WordChar(t, 0, body)),
-                            text = body, meta = true,
+                            text = body, meta = isCredit(body),
                         )
                     }
                 }
@@ -327,6 +367,18 @@ object WordLyricParser {
         return out
     }
 
+    /** c 数组 → 文本：元素可以是 {"tx":"…","li":"…"} 或纯字符串 */
+    fun lyricsFromC(c: JsonElement?): String {
+        val arr = c as? JsonArray ?: return ""
+        return arr.joinToString("") { e ->
+            when (e) {
+                is JsonObject -> e["tx"]?.jsonPrimitive?.content.orEmpty()
+                is JsonPrimitive -> e.content
+                else -> ""
+            }
+        }
+    }
+
     /**
      * 一行的逐字帧。dur=0 的字（"、" / ", " / "？"）没有自己的时长，
      * 用下一个字的起点或 120ms 兜底，否则那一帧会永远停在 ACTIVE。
@@ -345,5 +397,149 @@ object WordLyricParser {
                 )
             }
         }
+    }
+}
+
+/**
+ * 26.12.10：歌词文本归一化 —— 修「本地音乐歌词解析错误」。
+ *
+ * 本地 / 设备音频的容器标签里可能塞进来各种**不是歌词**的结构化文本：
+ *  · yrc 逐字原文（首行 `{"t":0,"c":[{"tx":"作词: "}…]}` 制作信息 JSON，
+ *    后续 `[起,时长](字起,字时长,flag)字`）；
+ *  · `/lyric/new` 完整响应 JSON（yrc / lrc 对象里套 lyric 字符串）；
+ *  · `GOMUSIC_META`（DownloadMeta 序列化，含 lrc / yrc 字段）；
+ *  · 整段 yrc 被写成一个 JSON 数组。
+ *
+ * 以前这些文本只要不带 `[mm:ss]` 就被 `lyricLines` 当「纯文本歌词」逐行显示，
+ * `ensureTimed` 再补一个时间轴 —— 于是整段 JSON 以大字铺满歌词页（截图那样）。
+ *
+ * 现在所有来源先过 [normalize]：yrc / JSON 解析成标准 LRC，制作信息行不进
+ * 滚动歌词，识别不出的 JSON 一律丢弃；[isStructuredLine] 再给显示层做兜底，
+ * 保证任何入口都**不会把 JSON 原样当歌词**。
+ */
+object LyricNormalize {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val LRC_TAG = Regex("""\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]""")
+    private val YRC_LINE = Regex("""^\[\d+,\d+\]\(.*\)""")
+
+    /** 是否结构化数据（JSON / yrc 原文），不是人读的歌词 */
+    fun isStructured(s: String): Boolean {
+        val t = s.trim()
+        if (t.isEmpty()) return false
+        if (t.startsWith("{")) return t.contains("\"t\"") || t.contains("\"c\"") ||
+            t.contains("\"tx\"") || t.contains("\"lyric\"") ||
+            t.contains("\"yrc\"") || t.contains("\"lrc\"")
+        if (!t.startsWith("[")) return false
+        if (LRC_TAG.containsMatchIn(t)) return false   // 普通 LRC 也以 [ 开头
+        return t.contains("\"t\"") || t.contains("\"c\"") ||
+            t.contains("\"tx\"") || t.contains("\"lyric\"") ||
+            t.contains("\"yrc\"") || t.lines().any { YRC_LINE.containsMatchIn(it.trimStart()) }
+    }
+
+    /** 单行防御：JSON 行 / yrc 逐字行都要挡掉 */
+    fun isStructuredLine(line: String): Boolean {
+        val t = line.trim()
+        if (t.isEmpty()) return false
+        if (YRC_LINE.containsMatchIn(t)) return true
+        if (t.startsWith("{") && (t.contains("\"tx\"") || t.contains("\"c\""))) return true
+        return isStructured(t)
+    }
+
+    /** 归一成标准 LRC；返回空 = 没有可用歌词（应触发在线补词或「暂无歌词」） */
+    fun normalize(raw: String): String = normalize(raw, 0)
+
+    /** 整体是不是一个 JSON 值：不能靠「全文有没有 [mm:ss]」判，
+     *  因为 /lyric/new 响应里的 lrc 字段本身就带时间戳。 */
+    private fun isWholeJson(s: String): Boolean {
+        val t = s.trim()
+        if (!(t.startsWith("{") || t.startsWith("["))) return false
+        val el = runCatching { json.parseToJsonElement(t) }.getOrNull() ?: return false
+        return el is JsonObject || el is JsonArray
+    }
+
+    private fun normalize(raw: String, depth: Int): String {
+        val s = raw.trim()
+        if (s.isEmpty() || depth > 4) return ""
+        // 1) 整体 JSON（接口响应 / GOMUSIC_META / yrc 数组 / 制作信息行）：
+        //    抽不出歌词文本就丢弃，绝不原样显示。
+        if (isWholeJson(s)) return fromJson(s, depth) ?: ""
+        // 2) yrc 原文：「首行制作信息 JSON + 后面若干 [起,时长](...) 逐字行」
+        //    是混合文本、整体不是合法 JSON，交给 parseYrc 逐行解析成 LRC。
+        val yrc = runCatching { WordLyricParser.parseYrc(s) }.getOrDefault(emptyList())
+        val body = yrc.filter { !it.meta && it.breakKind == 0 && it.text.isNotBlank() }
+        if (body.isNotEmpty()) return yrcToLrc(yrc)
+        // 3) 只剩制作信息行、没有正文 → 不算歌词（触发在线补词 / 暂无歌词）
+        if (yrc.any { it.meta } && cleanPlain(s).isBlank()) return ""
+        // 4) 普通 LRC / 纯文本：把混进来的 JSON 行、yrc 逐字行过滤掉
+        return cleanPlain(s)
+    }
+
+    /** 逐字模型 → LRC（与 WordLyric.toLrc 同口径：丢制作信息 / 间奏 / 尾奏） */
+    private fun yrcToLrc(lines: List<WordLine>): String = lines
+        .filter { !it.meta && it.breakKind == 0 && it.text.isNotBlank() }
+        .joinToString("\n") { l -> "[${fmt(l.startMs)}]${l.text}" }
+
+    private fun fmt(ms: Long): String {
+        val m = ms / 60_000L
+        val sec = (ms % 60_000L) / 1000L
+        val f = ms % 1000L
+        return "${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}" +
+            ".${f.toString().padStart(3, '0')}"
+    }
+
+    /** 普通文本兜底：一行一行挡掉结构化数据 */
+    private fun cleanPlain(s: String): String = s.lines()
+        .filterNot { isStructuredLine(it) }
+        .joinToString("\n").trim()
+
+    /**
+     * 从各类 JSON 里挑出真正能用的歌词文本。
+     * 候选按 yrc → lrc → lyric 顺序逐个归一化，取第一个非空的；
+     * 只有制作信息（作词/作曲…）的 yrc 行会被丢掉，不冒充歌词。
+     */
+    private fun fromJson(s: String, depth: Int): String? {
+        val el = runCatching { json.parseToJsonElement(s) }.getOrNull() ?: return null
+        val candidates = ArrayList<String>()
+        when (el) {
+            is JsonObject -> {
+                for (k in listOf("yrc", "ytlrc", "lrc", "lyric", "lyrics", "GOMUSIC_LRC")) {
+                    val v = el[k] ?: continue
+                    val txt = when (v) {
+                        is JsonObject -> v["lyric"]?.jsonPrimitive?.content
+                            ?: v["text"]?.jsonPrimitive?.content
+                        is JsonPrimitive -> v.content
+                        else -> null
+                    }
+                    if (!txt.isNullOrBlank()) candidates += txt
+                }
+                // yrc 单个元数据行 {"t":0,"c":[{"tx":"作词: "},…]}
+                val body = WordLyricParser.lyricsFromC(el["c"])
+                if (body.isNotBlank() && !isCredit(body)) candidates += body
+            }
+            is JsonArray -> {
+                val sb = StringBuilder()
+                for (e in el) {
+                    when (e) {
+                        is JsonObject -> {
+                            val t = e["t"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                            val body = WordLyricParser.lyricsFromC(e["c"])
+                            if (body.isNotBlank() && !isCredit(body))
+                                sb.append('[').append(fmt(t)).append(']').append(body).append('\n')
+                        }
+                        is JsonPrimitive -> if (e.content.isNotBlank() &&
+                            !e.content.all { it.isDigit() }) sb.append(e.content).append('\n')
+                        else -> Unit
+                    }
+                }
+                if (sb.isNotBlank()) candidates += sb.toString()
+            }
+            is JsonPrimitive -> if (el.content.isNotBlank()) candidates += el.content
+            else -> Unit
+        }
+        for (c in candidates) {
+            val n = normalize(c, depth + 1)
+            if (n.isNotBlank()) return n
+        }
+        return null
     }
 }

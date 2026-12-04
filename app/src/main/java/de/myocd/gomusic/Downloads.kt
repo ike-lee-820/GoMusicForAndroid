@@ -341,6 +341,11 @@ object LocalLib {
                     LocalAudio.loadLyric(ctx, song.ssid, song.audioUri)
                 }.getOrDefault("")
             }
+            // 26.12.10：写进 FLAC/ID3 的 LYRICS/SYNCEDLYRICS 必须是标准 LRC。
+            // 以前若 API 把 yrc 的 JSON 制作信息行当作 lrc 返回，整段 JSON 会
+            // 被写进歌词字段，之后本地播放就显示满屏 JSON。yrcRaw 保留原文，
+            // 它本来就是给逐字模型用的 YRC 字段。
+            lrcRaw = LyricNormalize.normalize(lrcRaw)
 
             val time = System.currentTimeMillis()
             val baseMeta = DownloadMeta(

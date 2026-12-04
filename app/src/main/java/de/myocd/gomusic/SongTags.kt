@@ -48,6 +48,11 @@ object SongTags {
         val quality: String = "",
         val yrc: String = "",
         val lrc: String = "",
+        /** 26.12.12：多语言轨（YTLRC / YROMALRC / TLYRIC / ROMALRC） */
+        val ytlrc: String = "",
+        val yromalrc: String = "",
+        val tlyric: String = "",
+        val romalrc: String = "",
         /** 完整 DownloadMeta JSON（GOMUSIC_META） */
         val metaJson: String = "",
         /** 译文 JSON 数组字符串（GOMUSIC_TRANS） */
@@ -177,6 +182,11 @@ object SongTags {
             put("GOMUSIC_LRC", meta.lrc)
         }
         put("YRC", meta.yrc)
+        // 26.12.12：罗马音 / 译文轨也写进同一个文件，换设备拷走仍有逐字+罗马音
+        put("YTLRC", meta.ytlrc)
+        put("YROMALRC", meta.yromalrc)
+        put("TLYRIC", meta.tlyric)
+        put("ROMALRC", meta.romalrc)
         put("NM_ID", meta.nmId.toString())
         put("SSID", meta.ssid)
         put("QUALITY", meta.quality)
@@ -309,6 +319,10 @@ object SongTags {
             write(txxx("SSID", meta.ssid))
             write(txxx("QUALITY", meta.quality))
             write(txxx("YRC", meta.yrc))
+            write(txxx("YTLRC", meta.ytlrc))
+            write(txxx("YROMALRC", meta.yromalrc))
+            write(txxx("TLYRIC", meta.tlyric))
+            write(txxx("ROMALRC", meta.romalrc))
             write(txxx("GOMUSIC_META", Http.json.encodeToString(meta.copy(cover = ""))))
             write(txxx("GOMUSIC_TRANS", meta.trans))
             write(uslt(meta.lrc))
@@ -495,6 +509,10 @@ object SongTags {
                 ssid = v("SSID").ifBlank { inline?.ssid.orEmpty() },
                 quality = v("QUALITY").ifBlank { inline?.quality.orEmpty() },
                 yrc = v("YRC").ifBlank { inline?.yrc.orEmpty() },
+                ytlrc = v("YTLRC").ifBlank { inline?.ytlrc.orEmpty() },
+                yromalrc = v("YROMALRC").ifBlank { inline?.yromalrc.orEmpty() },
+                tlyric = v("TLYRIC").ifBlank { inline?.tlyric.orEmpty() },
+                romalrc = v("ROMALRC").ifBlank { inline?.romalrc.orEmpty() },
                 // LYRICS / UNSYNCEDLYRICS 存的是纯文本，时间轴在 GOMUSIC_LRC /
                 // SYNCEDLYRICS 里；优先读这两项，否则行级歌词会丢时间戳。
                 lrc = v("GOMUSIC_LRC").ifBlank { v("SYNCEDLYRICS") }
@@ -553,6 +571,7 @@ object SongTags {
             val body = readFully(i, size - 10) ?: return@runCatching null
             var title = ""; var artist = ""; var album = ""
             var nmId = 0L; var ssid = ""; var quality = ""; var yrc = ""; var lrc = ""
+            var ytlrc = ""; var yromalrc = ""; var tlyric = ""; var romalrc = ""
             var metaJson = ""; var transJson = ""; var cover: ByteArray? = null
             var p = 0
             while (p + 10 <= body.size) {
@@ -578,6 +597,10 @@ object SongTags {
                             "SSID" -> ssid = v
                             "QUALITY" -> quality = v
                             "YRC" -> yrc = v
+                            "YTLRC" -> ytlrc = v
+                            "YROMALRC" -> yromalrc = v
+                            "TLYRIC" -> tlyric = v
+                            "ROMALRC" -> romalrc = v
                             "GOMUSIC_META" -> metaJson = v
                             "GOMUSIC_TRANS" -> transJson = v
                         }
@@ -600,6 +623,10 @@ object SongTags {
                 ssid = ssid.ifBlank { inline?.ssid.orEmpty() },
                 quality = quality.ifBlank { inline?.quality.orEmpty() },
                 yrc = yrc.ifBlank { inline?.yrc.orEmpty() },
+                ytlrc = ytlrc.ifBlank { inline?.ytlrc.orEmpty() },
+                yromalrc = yromalrc.ifBlank { inline?.yromalrc.orEmpty() },
+                tlyric = tlyric.ifBlank { inline?.tlyric.orEmpty() },
+                romalrc = romalrc.ifBlank { inline?.romalrc.orEmpty() },
                 lrc = lrc.ifBlank { inline?.lrc.orEmpty() },
                 metaJson = metaJson,
                 transJson = transJson.ifBlank { inline?.trans.orEmpty() },

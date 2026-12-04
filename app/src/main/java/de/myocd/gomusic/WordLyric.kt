@@ -543,3 +543,39 @@ object LyricNormalize {
         return null
     }
 }
+
+/**
+ * 26.12.12：/lyric/new 的**原始六轨文本**。
+ *
+ * 以前下载只存 yrc + lrc，ytlrc / yromalrc / tlyric / romalrc 在写文件的
+ * 那一刻就丢了 —— 本地播放时 `WordLyricParser.parse` 只拿到 yrc+lrc，
+ * 于是有逐字时间轴却**没有罗马音、没有原版译文**，设备本地文件更连逐字
+ * 都拿不到。现在下载、本地 meta、容器标签统一存这六轨，在线/离线都能
+ * 还原出与网易云在线播放完全一致的 WordLyric。
+ */
+data class LyricRaw(
+    val yrc: String = "",
+    val lrc: String = "",
+    val ytlrc: String = "",
+    val yromalrc: String = "",
+    val tlyric: String = "",
+    val romalrc: String = "",
+) {
+    /** 除 yrc/lrc 之外还有没有多语言轨 */
+    val hasTracks: Boolean
+        get() = ytlrc.isNotBlank() || yromalrc.isNotBlank() ||
+            tlyric.isNotBlank() || romalrc.isNotBlank()
+
+    /** 任一轨有内容就值得构造逐字模型（无 yrc 时退行级，但仍贴罗马音/译文） */
+    val hasContent: Boolean
+        get() = yrc.isNotBlank() || lrc.isNotBlank() || hasTracks
+
+    fun toWordLyric(): WordLyric = WordLyricParser.parse(
+        yrc = yrc,
+        ytlrc = ytlrc,
+        yromalrc = yromalrc,
+        tlyric = tlyric,
+        romalrc = romalrc,
+        lrc = lrc,
+    )
+}

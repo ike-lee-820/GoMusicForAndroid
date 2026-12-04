@@ -62,6 +62,11 @@ data class DownloadMeta(
     val coverWebp: Boolean = false,
     val yrc: String = "",
     val lrc: String = "",
+    /** 26.12.12：/lyric/new 的多语言轨，下载时一并存进文件，离线也有罗马音/译文 */
+    val ytlrc: String = "",
+    val yromalrc: String = "",
+    val tlyric: String = "",
+    val romalrc: String = "",
     val yrcRef: String = "",
     val lrcRef: String = "",
     /** 26.11.97/98：是否已把以上信息写进音频文件自身 */
@@ -326,12 +331,25 @@ object LocalLib {
             val coverMime = SongTags.imageMime(coverBytes)
             val coverRef = SongTags.ensureCover(ctx, song.ssid, coverBytes, coverMime).orEmpty()
 
-            // 3. 歌词：yrc 优先，其次 lrc，再退老接口 / 本地内嵌歌词
+            // 3. 歌词：26.12.12 起取 /lyric/new 的**全部六轨原文**。
+            // 以前只存 yrc+lrc，罗马音（yromalrc/romalrc）与原版译文
+            // （ytlrc/tlyric）在下载这一刻就丢了，本地/离线播放自然没有罗马音。
             var yrcRaw = ""
             var lrcRaw = ""
+            var ytlrcRaw = ""
+            var yromalrcRaw = ""
+            var tlyricRaw = ""
+            var romalrcRaw = ""
             if (resolvedId > 0L) {
-                val raw = runCatching { Netease.lyricRawNew(resolvedId) }.getOrNull()
-                if (raw != null) { yrcRaw = raw.first; lrcRaw = raw.second }
+                val raw = runCatching { Netease.lyricRawAll(resolvedId) }.getOrNull()
+                if (raw != null) {
+                    yrcRaw = raw.yrc
+                    lrcRaw = raw.lrc
+                    ytlrcRaw = raw.ytlrc
+                    yromalrcRaw = raw.yromalrc
+                    tlyricRaw = raw.tlyric
+                    romalrcRaw = raw.romalrc
+                }
                 if (lrcRaw.isBlank()) {
                     lrcRaw = runCatching { Netease.lyric(resolvedId) }.getOrDefault("")
                 }
@@ -360,6 +378,10 @@ object LocalLib {
                 coverWebp = false,
                 yrc = yrcRaw,
                 lrc = lrcRaw,
+                ytlrc = ytlrcRaw,
+                yromalrc = yromalrcRaw,
+                tlyric = tlyricRaw,
+                romalrc = romalrcRaw,
                 time = time,
             )
             // 4. 元信息合并进这同一个音频文件；失败也不影响音频落盘

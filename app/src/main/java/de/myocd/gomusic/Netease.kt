@@ -1407,13 +1407,21 @@ object Netease {
     }
 
     /**
-     * 26.11.96：下载写 meta 用 —— 取 /lyric/new 的**原始 yrc / lrc 文本**。
+     * 26.11.96 / 26.12.12：下载写 meta 用 —— 取 /lyric/new 的原始 yrc / lrc。
      *
      * [lyricNew] 会把 yrc 解析成 WordLyric 再拼回行级 LRC，原始逐字时间轴
-     * 已经丢了；meta 元信息要存的是「yrc 优先、没有 yrc 才 lrc」的原文，
-     * 所以这里单独返回两段字符串。任何失败返回 null，由下载侧退回老 /lyric。
+     * 已经丢了。现在完整六轨由 [lyricRawAll] 提供，这里保留两段字符串的
+     * 旧签名给老调用方。任何失败返回 null，由下载侧退回老 /lyric。
      */
-    fun lyricRawNew(id: Long): Pair<String, String>? {
+    fun lyricRawNew(id: Long): Pair<String, String>? =
+        lyricRawAll(id)?.let { it.yrc to it.lrc }
+
+    /**
+     * 26.12.12：取 /lyric/new 的**全部六轨原文**（yrc / lrc / ytlrc /
+     * yromalrc / tlyric / romalrc）。下载写 meta 与设备本地音频在线补词都用它，
+     * 只有把多语言轨一起存下来，本地/离线播放才有罗马音与原版译文。
+     */
+    fun lyricRawAll(id: Long): LyricRaw? {
         val url = "$NM_BASE/lyric/new?id=$id"
         val body = try {
             val req = Request.Builder().url(url).build()
@@ -1429,9 +1437,15 @@ object Netease {
             if (code != null && code != 200) return null
             fun field(k: String): String =
                 (o[k] as? JsonObject)?.get("lyric")?.jsonPrimitive?.content.orEmpty()
-            val yrc = field("yrc")
-            val lrc = field("lrc")
-            if (yrc.isBlank() && lrc.isBlank()) null else yrc to lrc
+            val r = LyricRaw(
+                yrc = field("yrc"),
+                lrc = field("lrc"),
+                ytlrc = field("ytlrc"),
+                yromalrc = field("yromalrc"),
+                tlyric = field("tlyric"),
+                romalrc = field("romalrc"),
+            )
+            if (!r.hasContent) null else r
         } catch (e: Exception) {
             null
         }

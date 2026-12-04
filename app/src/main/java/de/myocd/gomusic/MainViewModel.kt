@@ -4004,7 +4004,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val result: Pair<String, WordLyric?> = try {
                     withContext(Dispatchers.IO) {
                         // 26.12.10：容器标签里的 yrc/JSON 先归一化；只有制作信息
-                        // 或识别不出的结构化数据会变成空，下面的在线补词才会生效。
+                        // 或识别不出的结构化数据会变成空，下面的补词才会生效。
                         var raw = LyricNormalize.normalize(
                             LocalAudio.loadLyric(
                                 app, id, snapshots[id]?.audioUri ?: songMap[id]?.audioUri
@@ -4020,9 +4020,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                             nid = runCatching { Netease.resolveSongId(title, artist) }.getOrDefault(0L)
                             if (nid > 0L) {
                                 val online = runCatching { Netease.onlineSong(nid) }.getOrNull()
+                                // 26.12.12：合并已有六轨，别把上次补齐的逐字/罗马音覆盖掉
+                                val base = LocalLib.localMeta(app, id) ?: DownloadMeta(ssid = id)
                                 LocalLib.saveLocalMeta(
                                     app, id,
-                                    DownloadMeta(
+                                    base.copy(
                                         ssid = id,
                                         title = online?.title?.takeIf { it.isNotBlank() } ?: title,
                                         artist = online?.artist?.takeIf { it.isNotBlank() } ?: artist,
@@ -4034,18 +4036,70 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                                 )
                             }
                         }
+
                         var word: WordLyric? = null
-                        // 本地没有内嵌歌词时，用刚查到的网易云 id 在线取一份
-                        if (!offline && raw.isBlank() && nid > 0L) {
-                            val lr = runCatching { Prefetcher.warmLyric(nid) }.getOrNull()
-                            if (lr != null) {
-                                // 在线结果也可能带回结构化文本，同样归一化；
-                                // 逐字模型还在时，用它拼一份行级 LRC 兜底。
-                                raw = LyricNormalize.normalize(lr.lrc).ifBlank {
-                                    runCatching { lr.word.toLrc() }.getOrDefault("")
+                        // 26.12.12 ①：上次在线补齐后存进 localMeta 的六轨 ——
+                        // 离线 / 无网时照样有逐字滚动与罗马音，不必每次联网。
+                        val saved = LocalLib.localMeta(app, id)
+                        if (saved != null) {
+                            val savedRaw = LyricRaw(
+                                yrc = saved.yrc, lrc = saved.lrc,
+                                ytlrc = saved.ytlrc, yromalrc = saved.yromalrc,
+                                tlyric = saved.tlyric, romalrc = saved.romalrc,
+                            )
+                            if (savedRaw.yrc.isNotBlank() || savedRaw.hasTracks) {
+                                val sw = runCatching { savedRaw.toWordLyric() }.getOrNull()
+                                if (sw != null && (sw.hasWordTiming || sw.hasRoman ||
+                                        sw.hasTranslation)) {
+                                    word = sw
+                                    raw = LyricNormalize.normalize(savedRaw.lrc)
+                                        .ifBlank { sw.toLrc() }
                                 }
-                                word = lr.word
                             }
+                        }
+
+                        // 26.12.12 ②：在线取 /lyric/new 的**完整六轨**。
+                        // 之前只有「本地 LRC 为空」才补在线词，而且只拿 lrc 文本，
+                        // 于是设备本地音乐永远没有逐字时间轴（hasWordTiming=false）
+                        // 与罗马音。现在有 nmId 就优先用在线逐字模型；本地内嵌 LRC
+                        // 只在在线不可用 / 离线时兜底。
+                        if (word == null && !offline && nid > 0L) {
+                            val all = runCatching { Netease.lyricRawAll(nid) }.getOrNull()
+                            val w = all?.let { runCatching { it.toWordLyric() }.getOrNull() }
+                            if (all != null && w != null &&
+                                (w.hasWordTiming || w.hasRoman || w.hasTranslation)) {
+                                word = w
+                                raw = LyricNormalize.normalize(all.lrc).ifBlank { w.toLrc() }
+                                // 存回 localMeta：下次离线/无网直接用，不再发请求
+                                val base = LocalLib.localMeta(app, id) ?: DownloadMeta(ssid = id)
+                                LocalLib.saveLocalMeta(
+                                    app, id,
+                                    base.copy(
+                                        ssid = id, nmId = nid,
+                                        yrc = all.yrc, lrc = all.lrc,
+                                        ytlrc = all.ytlrc, yromalrc = all.yromalrc,
+                                        tlyric = all.tlyric, romalrc = all.romalrc,
+                                        time = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                            // 新接口失败时退回老 /lyric（Prefetcher 内含回退链）
+                            if (word == null) {
+                                val lr = runCatching { Prefetcher.warmLyric(nid) }.getOrNull()
+                                if (lr != null) {
+                                    raw = LyricNormalize.normalize(lr.lrc).ifBlank {
+                                        runCatching { lr.word.toLrc() }.getOrDefault("")
+                                    }
+                                    word = lr.word
+                                }
+                            }
+                        }
+
+                        // 26.12.12 ③：文件自身带的六轨（下载文件被当本地音频打开时）
+                        if (word == null) {
+                            val (tl, tw) = tagLyrics(id)
+                            if (raw.isBlank()) raw = tl
+                            word = tw
                         }
                         raw to word
                     }
@@ -4165,14 +4219,56 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 // 26.12.10：在线歌词若返回 yrc/JSON 结构，归一化后可能为空，
                 // 再退一次本地标签；绝不把 JSON 铺到歌词页。
                 var clean = LyricNormalize.normalize(t)
-                if (clean.isBlank()) clean = withContext(Dispatchers.IO) {
-                    LyricNormalize.normalize(localLyrics(id))
+                // w 被 withContext 的 lambda 捕获并赋值，Kotlin 不能对它做
+                // smart cast；复制成 val 再判空，避免可空接收者编译错误。
+                val curWord = w
+                // 26.12.12：本次之前下载的旧文件只存了 yrc+lrc，没有罗马音轨。
+                // 在线播一次就把完整六轨落到 localMeta（按 ssid、不碰下载索引），
+                // 之后离线播放 tagLyrics() 也能还原逐字与罗马音；只在缺轨时发一次。
+                if (curWord != null && nid != null &&
+                    (curWord.hasWordTiming || curWord.hasRoman)) {
+                    val need = withContext(Dispatchers.IO) {
+                        val m = LocalLib.localMeta(app, id)
+                        m == null || (m.yrc.isBlank() && m.yromalrc.isBlank() &&
+                            m.romalrc.isBlank() && m.ytlrc.isBlank())
+                    }
+                    if (need) {
+                        val all = withContext(Dispatchers.IO) {
+                            runCatching { Netease.lyricRawAll(nid) }.getOrNull()
+                        }
+                        if (all != null) withContext(Dispatchers.IO) {
+                            val base = LocalLib.localMeta(app, id)
+                                ?: DownloadMeta(ssid = id, nmId = nid)
+                            LocalLib.saveLocalMeta(
+                                app, id,
+                                base.copy(
+                                    ssid = id, nmId = nid,
+                                    yrc = all.yrc, lrc = all.lrc,
+                                    ytlrc = all.ytlrc, yromalrc = all.yromalrc,
+                                    tlyric = all.tlyric, romalrc = all.romalrc,
+                                    time = System.currentTimeMillis(),
+                                ),
+                            )
+                        }
+                    }
+                }
+                var bestWord: WordLyric? = curWord
+                // 26.12.12：在线只拿到老 /lyric（没有逐字/罗马音）或失败退本地时，
+                // 用文件里存的六轨 WordLyric 顶上，别掉回「整行一个字组」。
+                if (clean.isBlank() || curWord == null ||
+                    !(curWord.hasWordTiming || curWord.hasRoman)) {
+                    val (tl, tw) = withContext(Dispatchers.IO) { tagLyrics(id) }
+                    if (clean.isBlank()) clean = LyricNormalize.normalize(tl)
+                    val bw = bestWord
+                    if (bw == null || !(bw.hasWordTiming || bw.hasRoman)) {
+                        bestWord = tw ?: bw
+                    }
                 }
                 if (curSsid == id) {
                     lyric = lyricLines(clean)
                     // 老 /lyric、本地、本地、离线歌词也统一进逐字模型；
                     // 同时把持久化的接口译文重新贴回，切歌回来不会丢。
-                    installWordLyric(w, id, clean)
+                    installWordLyric(bestWord, id, clean)
                     lyricLoading = false
                     lyricSsid = id
                 }
@@ -5460,21 +5556,45 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 现在按「文件内嵌标签 → 索引内联 meta → 旧 sidecar → 文件头通用标签
      * → 设备本地歌词」依次兜底，任何一层有词都能播。
      */
+    /**
+     * 26.12.12：离线 / 本地歌词**六轨**统一入口，绝不发网络请求。
+     *
+     * 以前只读 yrc + lrc，`WordLyricParser.parse` 拿不到 yromalrc / romalrc /
+     * ytlrc / tlyric，于是本地播放有逐字却没罗马音，设备本地文件连逐字都没有。
+     * 现在按「文件内嵌标签 → 索引内联 meta / localMeta → 旧 sidecar →
+     * 容器头尾通用标签」依次收齐六轨，构造与在线播放完全一致的 WordLyric。
+     */
     private fun tagLyrics(id: String): Pair<String, WordLyric?> {
         val rec = downloads.firstOrNull { it.ssid == id }
         var lrc = ""
         var yrc = ""
+        var ytlrc = ""
+        var yromalrc = ""
+        var tlyric = ""
+        var romalrc = ""
+
+        fun takeMeta(m: DownloadMeta?) {
+            if (m == null) return
+            if (lrc.isBlank()) lrc = m.lrc
+            if (yrc.isBlank()) yrc = m.yrc
+            if (ytlrc.isBlank()) ytlrc = m.ytlrc
+            if (yromalrc.isBlank()) yromalrc = m.yromalrc
+            if (tlyric.isBlank()) tlyric = m.tlyric
+            if (romalrc.isBlank()) romalrc = m.romalrc
+        }
 
         // 1. 单个音频文件内嵌标签（FLAC VORBIS_COMMENT / MP3 ID3）
         val t = rec?.let { runCatching { LocalLib.tagsOf(app, it) }.getOrNull() }
-        if (t != null) { lrc = t.lrc; yrc = t.yrc }
-
-        // 2. 下载索引里的完整 DownloadMeta（metaInline / 旧 meta.json / localmeta）
-        val meta = rec?.let { runCatching { LocalLib.readMeta(app, it) }.getOrNull() }
-        if (meta != null) {
-            if (lrc.isBlank()) lrc = meta.lrc
-            if (yrc.isBlank()) yrc = meta.yrc
+        if (t != null) {
+            lrc = t.lrc; yrc = t.yrc
+            ytlrc = t.ytlrc; yromalrc = t.yromalrc
+            tlyric = t.tlyric; romalrc = t.romalrc
         }
+
+        // 2. 下载索引里的完整 DownloadMeta（metaInline / 旧 meta.json），
+        //    以及设备本地音频在线补词后存进 localMeta 的六轨
+        takeMeta(rec?.let { runCatching { LocalLib.readMeta(app, it) }.getOrNull() })
+        takeMeta(runCatching { LocalLib.localMeta(app, id) }.getOrNull())
 
         // 3. 旧版独立歌词文件
         if (rec != null) {
@@ -5492,22 +5612,27 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }.getOrDefault("")
         }
 
-        // 26.12.10：任何一层都可能拿到「yrc 原文 / /lyric/new 响应 /
-        // GOMUSIC_META」这类结构化文本。先归一化成标准 LRC，JSON 一律不当歌词。
-        lrc = LyricNormalize.normalize(lrc)
-        // lrc 里若混着 yrc 原文，归一化会把它转成 LRC 正文；
-        // yrc 仍保留原文给逐字模型，两者不冲突。
-
-        // 5. 只有 yrc 没有 lrc 时，用逐字模型反推出可解析的 LRC
-        val word = if (yrc.isNotBlank())
-            runCatching { WordLyricParser.parse(yrc = yrc, lrc = lrc) }.getOrNull()
+        // 26.12.10：JSON / yrc 原文先归一化成标准 LRC，绝不当歌词显示；
+        // 纯文本补时间轴后，无 yrc 的行级模型也能贴上罗马音/译文。
+        lrc = ensureTimed(LyricNormalize.normalize(lrc))
+        val tracks = LyricRaw(
+            yrc = yrc,
+            lrc = lrc,
+            ytlrc = LyricNormalize.normalize(ytlrc),
+            yromalrc = LyricNormalize.normalize(yromalrc),
+            tlyric = LyricNormalize.normalize(tlyric),
+            romalrc = LyricNormalize.normalize(romalrc),
+        )
+        // 26.12.12：只要任一轨有内容就构造逐字模型。
+        // 无 yrc 时 WordLyricParser 退化成「整行一个字组」，但 attach() 仍会把
+        // 罗马音 / 译文贴到每一行 —— 没有逐字时间轴也照样显示罗马音。
+        val word = if (tracks.hasContent)
+            runCatching { tracks.toWordLyric() }.getOrNull()
         else null
         if (lrc.isBlank() && word != null)
             lrc = runCatching { word.toLrc() }.getOrDefault("")
 
-        // 6. 纯文本歌词补时间轴，否则「有词但不会滚动 / 看起来没解析」；
-        //    归一化后再补，保证不会给一段 JSON 补时间轴
-        return ensureTimed(LyricNormalize.normalize(lrc)) to word
+        return lrc to word
     }
 
     /** 给没有时间轴的纯文本歌词补递增时间戳（每句 5 秒） */

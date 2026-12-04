@@ -1138,87 +1138,36 @@ private fun LyricsPane(
 }
 
 /**
- * 26.12.11：**每一句都要按 50ms 依次接力**。
+ * 26.12.13：歌词滚动换成**可中断的阻尼弹簧**，彻底去掉固定时长曲线。
  *
- * 26.12.7 为了「当前句最后滚到位」，把段数砍成 rank+1、行波纹只覆盖
- * j=0..rank+2，还把制作信息行与间奏三点行直接排除 —— 于是当前句之后的
- * 可见句、以及 meta / 间奏行**完全不动**，看起来就不是「每一句依次 +50ms」。
+ * 之前 26.12.4~26.12.11 的做法是「n 段 × 固定 240ms + 50ms 错峰 +
+ * smootherstep 尾段」，本质仍是按预设时间轴推进的缓动：
+ *  · 到点就把剩余位移补齐 / 相位硬置 -1 → 整屏一起急停；
+ *  · 掉帧时 dt 变大，曲线按墙钟时间突进 → 看得见的抖动；
+ *  · 每次切句都取消旧任务、从 0 重启一段新动画 → 速度被清零、方向突变。
  *
- * 现在：
- *  · 行波纹只要 j>=0 就按 `j*50ms` 错峰启动，不再有 rank+2 上界，
- *    也不再跳过 `line.meta` / `breakKind==1`；制作信息与间奏行同样接力，
- *    只是它们自身的静态展示 / 三点动画语义不变；
- *  · 列表整体滚动的段数 n = **本轮全部可见行数**，第 k 段在 k*50ms 启动，
- *    与行波纹 j=k 同相位，每一句都有自己的那一段，不再只到当前句为止；
- *  · 当前句仍是幅度焦点（depth 最大），但不再是「最后一句才启动」；
- *  · 26.12.8 的 smootherstep 尾段滑行、最后一段 smootherstep、cascadeFade
- *    整体渐隐、钟形包络、连续高亮淡化全部保留。
+ * 现在用 [DampedSpring] 解 `x'' + 2ζωx' + ω²(x - target) = 0`：
+ *  · `duration = 0.5s → ω = 2π/duration`，`bounce = 0.16 → ζ = 1 - bounce`；
+ *  · 每帧半隐式欧拉 + `dt > 1/240s` 拆子步，长帧不发散；
+ *  · 切句只 [DampedSpring.retarget]，保留当前 position / velocity，
+ *    不归零、不重启固定时长动画；位置和速度都够近才停（不再急停）；
+ *  · 用户拖动时由用户直接控制 position 并估算 velocity，松手后从释放
+ *    状态继续；没有自动目标时用 [DampedSpring.glide] 做无回弹惯性滑行；
+ *  · 26.12.11 的「每一句依次 +50ms、每一句都要」保留：每行按 j×50ms
+ *    获得一次位移冲量，再各自用弹簧回落，不再有统一结束时刻。
  *
- * 26.12.8：只修「滚动的停止阶段太生硬激烈」。
+ * 另外修两处：前奏期间切进歌词页第一句「瞬间高亮后灭」；行距随字号
+ * 自动放大 / 设置里手动调（见 [MainViewModel.lyricGap]）。
  *
- * 26.12.7 的收尾是三处急动作叠在一起：
- *  ① 最后一段（当前句）用 easeInOutCubic 在 240ms 内从最高速刹到 0，
- *     三次曲线的一阶导虽为 0、二阶导却突变，人眼对 jerk 很敏感；
- *  ② 所有段走完 p 立刻到 1，列表在 mainMs 处**整屏猛停**；
- *  ③ 末尾 `scrollBy(total - applied)` 一次性补齐 + 相位置 -1 硬收波纹。
- *
- * 现在给停止单独留一段「绵长滑行」：
- *  · 主阶段只推进到总位移的 93%，最后 7% 交给 300ms 的 **smootherstep**
- *    （u³(6u²−15u+10)，一阶/二阶导两端都为 0），缓缓滑到位、缓缓停住；
- *  · 最后一段（当前句）的缓动也换成 smootherstep，急刹不再激烈；
- *  · 行波纹不再各自硬归零，而是乘一个**整体渐隐包络** cascadeFade，
- *    在滑行窗口里从 1 平滑降到 0，收束与列表停止同步；
- *  · 去掉末尾一次性补齐与相位硬切，结束时位移已精确为 total、fade 已为 0。
- *
- * 26.12.7：修「已经滚动过的播放过的歌词和当前歌词一起滚动、当前句不是最后滚」。
- *
- * 26.12.6 的波纹相位是 `dist = i - target`（只有当前句及未来句参与），
- * 而列表整体滚动却是一条独立的 3~6 段平均曲线 —— 视口上方那些**已经播放过
- * 的旧句**被整体滚动一起带着走，当前句并没有「最后到位」，两套相位叠加
- * 看着就不协调。
- *
- * 现在统一成**一条从旧到新的接力相位**：
- *  · 记录本轮最上方可见行 `first` 与当前句在可见行中的序号 `rank`；
- *  · 每行按 `j = i - first` 错峰 50ms：旧句 j=0 先动、逐行往下，
- *    **当前句 j=rank 最后启动**，未来 2 行只留小幅余韵；
- *  · 列表整体 scrollBy 用**同一组段**（0..rank）推进，最后一段正是当前句；
- *  · 幅度按 j 纵深变化，旧句由小到大、当前句最大、未来句快速衰减。
- * 于是「旧句先滚 → 当前句最后滚到位 → 余韵收尾」，且滚动与波纹同相位。
- *
- * 26.12.6：把 26.12.5 磨得太「整齐」的层次找回来。
- *
- * 26.12.5 消灭了硬感，但所有行都用同一个 8dp 钟形波、波峰 420ms 又长，
- * 每行几乎同时起落，逐句 50ms 的接力被抹成一条匀速直线 —— 用户反馈
- * 「太整齐了没有层次感」。现在：
- *  ① 波纹幅度 8dp → 20dp，且按与当前句的距离做纵深衰减（近处动得多、
- *     远处动得少），不再整齐划一；
- *  ② 单句波纹 / 单段滚动 420ms → 240ms，波峰更分明，50ms 错峰看得出来；
- *  ③ 列表仍逐帧连续 scrollBy、每段 easeInOutCubic，钟形包络值与导数
- *     两端仍为 0 —— 有节奏但不瞬跳、不硬弹。
- *
- * 以下 26.12.5 的三处柔化全部保留：钟形包络、波纹自然收尾、高亮连续交叉淡化。
- *
- * 26.12.5：在 26.12.4 的「逐帧连续接力滚动」上，把最后三处硬感磨掉。
- *
- * 26.12.4 已经消灭了瞬间跳与 48dp 硬弹，但仍残留：
- *  ① 每行上抬用半正弦 sin(πt)：值两端为 0，但**导数不为 0**，
- *     起步 / 收尾速度是突变的，看着还是「一顿」；
- *  ② 收尾时相位直接置 -1，最后几行波纹没走完就被硬拽回 0；
- *  ③ 行级高亮在滚动结束时从 0.32 一刀切到 1，整句亮度瞬变。
- *
- * 现在：上抬改钟形 smoothstep 包络（值与导数两端都为 0）；相位一直推进到
- * 最后一行波纹自然归零才切静止态；高亮随滚动进度做旧句淡出 / 新句淡入的
- * 连续交叉过渡。逐句 50ms 接力、连续 scrollBy、逐字时间轴全部保留。
- *
- * 只有纵向位移，没有旋转 / 缩放 / 左右摇摆；不碰逐字时间轴与高亮节奏。
+ * 逐字扫光时间轴、逐字即时高亮、无旋转 / 缩放 / 左右摇摆全部不变。
  */
-private const val CASCADE_STEP_MS = 50L      // 用户要的逐句层次：每句多等 50ms
-private const val CASCADE_SEG_MS = 240L      // 26.12.6：420→240，波峰更分明
-private const val CASCADE_MAX_SEG = 12      // 26.12.11：8→12，保证正常可见行「每一句都要」，不被截断
-private const val CASCADE_LIFT_DP = 20f      // 26.12.6：8→20dp，层次看得见
-/** 26.12.8：停止阶段的绵长滑行，占时 300ms、承担最后 7% 位移 */
-private const val CASCADE_TAIL_MS = 300L
-private const val CASCADE_TAIL_FRAC = 0.07f
+private const val CASCADE_STEP_MS = 50L          // 每一句依次 +50ms，一句都不漏
+/** 感知持续时间（秒）：ω = 2π / duration */
+private const val LYRIC_SPRING_DURATION_SEC = 0.5f
+/** 弹性：ζ = 1 - bounce，默认 0.16 */
+private const val LYRIC_SPRING_BOUNCE = 0.16f
+/** 每行冲量幅度（dp），仍是「略微上抬」 */
+private const val LYRIC_LIFT_DP = 20f
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1286,7 +1235,14 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
      * 现在行级歌词等滚动动画结束才把高亮切到新句 —— 滚动完成时
      * 刚好跳转到该句。制作信息 / 前奏间奏行不受这个延迟影响。
      */
-    val displayActive = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
+    // 26.12.13：切进歌词页时若还在前奏（activeIndex = -1），初值不能是
+    // firstIndex，否则第一句会「瞬间高亮后灭」。用播放器真实位置算初始高亮行。
+    // 用播放器真实位置，且 controller 未连上时按 0 算 —— 不能用 vm.positionMs，
+    // 切歌瞬间它可能是上一首的末尾，会把新歌词算到「最后一句」。
+    val initialActive = w.activeIndex(
+        vm.controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+    )
+    val displayActive = remember(vm.wordLyricSsid) { mutableIntStateOf(initialActive) }
     // 26.11.48：两种歌词都要自动跟随当前行滚动，区别只在刷新频率与是否逐字渲染。
     // 26.11.46 把「无高级歌词不要滚动」误解成列表完全静止，老歌词播到后面几行
     // 还停在顶部；实际要的是「行级跟随滚动」，不要的是逐字扫光那种逐帧滚。
@@ -1296,156 +1252,217 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     val framePos = remember(w) { mutableLongStateOf(0L) }
     val userScrollUntil = remember { mutableLongStateOf(0L) }
     /**
-     * 26.12.4：滚动的逐帧相位（毫秒），-1 表示当前没有滚动在跑。
-     * 列表整体连续滚动由它驱动，每行也按它算自己错峰 50ms 的轻微上抬；
-     * target 是这一轮的目标行，dist = i - target 决定每行的错峰量。
+     * 26.12.13：弹簧场 —— 列表整体位移一个弹簧，每条歌词行一个弹簧。
+     * 换歌整体重建；同一首歌内切句只 retarget，绝不重置 position / velocity。
      */
-    val cascadePhase = remember(vm.wordLyricSsid) { mutableLongStateOf(-1L) }
-    val cascadeTarget = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
-    /** 26.12.7：本轮最上方可见行、当前句在可见行中的序号（当前句最后滚） */
-    val cascadeFirst = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
-    val cascadeRank = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
-    /** 26.12.8：收尾整体渐隐包络，1=正常波纹，0=完全静止 */
-    val cascadeFade = remember(vm.wordLyricSsid) { mutableFloatStateOf(0f) }
+    val springs = remember(vm.wordLyricSsid, w) {
+        LyricSpringField(LYRIC_SPRING_DURATION_SEC, LYRIC_SPRING_BOUNCE, w.lines.size)
+    }
+    /** 每帧 ++，让 graphicsLayer 重新读取弹簧的 position */
+    val springTick = remember(vm.wordLyricSsid, w) { mutableLongStateOf(0L) }
+    val liftPx = with(LocalDensity.current) { LYRIC_LIFT_DP.dp.toPx() }
+    /** 26.12.13：行距随字号自动放大，或由设置手动指定（不建议太大） */
+    val rowGap = vm.lyricGap.dp
     /** 26.12.5：行级歌词旧句 → 新句的连续高亮过渡，不再滚完一刀切 */
-    val hlFrom = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
-    val hlTo = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
+    val hlFrom = remember(vm.wordLyricSsid) { mutableIntStateOf(initialActive) }
+    val hlTo = remember(vm.wordLyricSsid) { mutableIntStateOf(initialActive) }
     val hlT = remember(vm.wordLyricSsid) { mutableFloatStateOf(1f) }
+
     LaunchedEffect(w, vm.wordLyricSsid) {
         var lastActive = -1
-        // 26.11.93：新歌词的第一次迭代直接落位第一句，不用任何可能仍是
-        // 上一首末尾的位置去算 activeIndex，否则又会被滚到最后一。
+        // 换歌第一次迭代：列表直接落在第一句（这是「定位」，不是「输入」）。
         var fresh = true
-        // 26.11.51：只保留一个滚动协程。以前每切一行就 launch 一个新
-        // animateScrollToItem，几个动画并发会互相打断，看起来也会漏行。
-        var scrollJob: Job? = null
-        // 用户手动滑动期间被跳过的那一句，抑制结束后补滚回来
-        var suppressed = false
-        // 第一次拿到有效行：直接无动画落位。之前这里会走 animateScrollToItem，
-        // 于是每次切进歌词页都能看到列表从「开头」飞快滚到当前句。
         var positioned = false
+        var suppressed = false
+        var lastNs = 0L
+        var lastFirstOffset = 0f
+        var lastFirstIndex = -1
+        var wasHeld = false
+        val scroll = springs.scroll
+        scroll.snap(0f)
+        springs.applied = 0f
 
-        /** 26.12.5：高亮落到确定句，不留在半亮状态 */
+        /** 高亮落到确定句，不留在半亮状态 */
         fun settle(v: Int) {
             displayActive.intValue = v
             hlFrom.intValue = v
             hlTo.intValue = v
             hlT.floatValue = 1f
-            // 26.12.8：被取消 / 尾奏 / 手动滑动时也不留半截波纹
-            cascadeFade.floatValue = 0f
         }
 
-        /** 26.12.11：一轮「可见区每一句依次 +50ms」的同相位接力滚动 */
-        fun startCascade(a: Int) {
-            scrollJob?.cancel()
-            scrollJob = launch {
-                val vis = state.layoutInfo.visibleItemsInfo
-                val first = vis.firstOrNull()?.index ?: a
-                val rank = vis.indexOfFirst { it.index == a }.coerceAtLeast(0)
-                // 26.12.11：本轮**全部**可见行都参与 50ms 接力，不再只到当前句
-                val count = vis.size.coerceAtLeast(1)
-                cascadeFirst.intValue = first
-                cascadeRank.intValue = rank
-                cascadeTarget.intValue = a
-                cascadeFade.floatValue = 1f
-                if (!wordTiming) {
-                    hlFrom.intValue = displayActive.intValue
-                    hlTo.intValue = a
-                    hlT.floatValue = 0f
-                }
-                state.cascadeScrollToItem(a, count) { ms, p, fade ->
-                    cascadePhase.longValue = ms
-                    cascadeFade.floatValue = fade
-                    if (!wordTiming && ms >= 0L) hlT.floatValue = p
-                }
-                if (!wordTiming) settle(a)
+        /**
+         * 从当前 position / velocity 重新定向：
+         * 不归零速度、不重启固定时长缓动、不瞬移到目标。
+         */
+        suspend fun retargetTo(a: Int, nowNs: Long) {
+            val vis = state.layoutInfo.visibleItemsInfo
+            val off = vis.firstOrNull { it.index == a }?.offset?.toFloat()
+            if (off == null) {
+                // 目标行不在可视区（点击歌词 seek / 大幅跳转）是用户直接动作，
+                // 一次性落位即可，不假装做一段弹簧。
+                state.scrollToItem(a)
+                springs.applied = scroll.position
+                springs.settleIndex = null
+                settle(a)
+                return
+            }
+            scroll.retarget(scroll.position + off)
+            springs.settleIndex = a
+            val rank = vis.indexOfFirst { it.index == a }.coerceAtLeast(0)
+            // 26.12.11 保留：本轮可见区「每一句」都按 j×50ms 依次接力，
+            // 只是回落改由各自的阻尼弹簧完成，不再有固定时长曲线。
+            springs.startRound(vis.map { it.index }, rank, nowNs)
+            if (!wordTiming) {
+                hlFrom.intValue = displayActive.intValue
+                hlTo.intValue = a
+                hlT.floatValue = 0f
             }
         }
 
         while (true) {
-            if (wordTiming) {
-                if (vm.isPlaying) withFrameNanos { it } else delay(100)
-            } else {
-                // 26.11.92：行级歌词从 250ms 收紧到 60ms。旧版最多晚
-                // 250ms 才发现切句，再叠 520ms 滚动，整句要 770ms 才到位，
-                // 看起来就是「卡顿 / 慢半拍」。
-                delay(60)
-            }
-            // 26.11.93：两种歌词都直接读播放器真实位置，不再用 250ms 轮询的
-            // vm.positionMs。切歌后它立刻就是新歌的 0，不会残留上一首末尾。
+            val ns = withFrameNanos { it }
+            // 秒；首帧按 60fps，长帧钳到 0.1s 再由子步积分消化
+            val dt = if (lastNs == 0L) 1f / 60f
+            else ((ns - lastNs) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            lastNs = ns
             framePos.longValue = vm.controller?.currentPosition?.coerceAtLeast(0L)
                 ?: vm.positionMs
+            val held = System.currentTimeMillis() <= userScrollUntil.longValue
+            val a = w.activeIndex(framePos.longValue)
+
+            // ---- 用户拖动：由用户直接控制 position，按列表位移估算 velocity ----
+            if (held) {
+                if (!wasHeld) {
+                    wasHeld = true
+                    scroll.beginDrag()
+                    lastFirstOffset = 0f
+                    lastFirstIndex = -1
+                    springs.settleIndex = null
+                }
+                val fi = state.layoutInfo.visibleItemsInfo.firstOrNull()
+                val off = fi?.offset?.toFloat() ?: 0f
+                if (lastFirstIndex == (fi?.index ?: -1) && dt > 0f) {
+                    // 列表向下滚 d px → 首个可见行 offset 减少 d
+                    val d = -(off - lastFirstOffset)
+                    val v = d / dt
+                    scroll.dragTo(scroll.position + d, scroll.velocity * 0.65f + v * 0.35f)
+                } else {
+                    // 首个可见行换了（滚过一整行）：只重设基准，不估速度
+                    scroll.dragTo(scroll.position, scroll.velocity)
+                }
+                lastFirstOffset = off
+                lastFirstIndex = fi?.index ?: -1
+            } else if (wasHeld) {
+                // 松手：保留释放瞬间的 position 与 velocity，不回弹、不归零
+                wasHeld = false
+                scroll.endDrag()
+                // 重新对齐，别把拖动期间已经由 LazyColumn 走掉的位移再放一遍
+                springs.applied = scroll.position
+                // 画布 / 滑条式惯性：没有自动目标时，用无回弹摩擦滑行慢慢停
+                springs.glideMode = a < 0 && abs(scroll.velocity) > 20f
+                lastFirstOffset = 0f
+                lastFirstIndex = -1
+            }
+
+            // ---- 弹簧积分（半隐式欧拉 + 子步）----
+            if (!scroll.dragging) {
+                val settled = if (springs.glideMode) {
+                    val done = scroll.glide(dt)
+                    if (done) springs.glideMode = false
+                    false
+                } else scroll.step(dt)
+                val delta = scroll.position - springs.applied
+                if (abs(delta) > 0.01f) {
+                    // 每帧开一个极短的 scroll 会话，不长期占用滚动锁，
+                    // 用户手指随时能插进来接管
+                    state.scroll { scrollBy(delta) }
+                    springs.applied = scroll.position
+                }
+                if (settled) {
+                    springs.settleIndex?.let {
+                        if (!wordTiming) settle(it)
+                        springs.settleIndex = null
+                    }
+                }
+                if (!wordTiming && springs.settleIndex != null) {
+                    hlT.floatValue = scroll.progress
+                }
+            }
+            springs.stepLines(dt, ns, CASCADE_STEP_MS, liftPx)
+            springTick.longValue++   // 触发每行 graphicsLayer 重算 translationY
+
+            // ---- 切句 ----
             if (fresh) {
                 fresh = false
                 positioned = true
+                val a0 = w.activeIndex(
+                    vm.controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                )
+                // 高亮按真实位置（前奏时 a0 = -1，第一句不会「瞬间高亮后灭」）；
+                // lastActive 仍记 firstIndex，下一帧若 a0 != firstIndex 会触发
+                // 一次 retarget —— 从静止由弹簧跑到输入的那一句，而不是瞬移。
                 lastActive = firstIndex
                 suppressed = false
-                scrollJob?.cancel()
                 state.scrollToItem(firstIndex)
-                settle(firstIndex)
+                scroll.snap(0f)
+                springs.applied = 0f
+                settle(a0)
                 continue
             }
-            // 26.11.51：这里**不再**读 state.isScrollInProgress。
-            // 它对 animateScrollToItem 自己发起的滚动也返回 true，于是每自动
-            // 滚一句就把 userScrollUntil 刷成 now+4s，下一句必然被抑制、
-            // 再下一句才滚 —— 正是「每一种歌词都隔一句跳一次」。
-            // 抑制窗口现在只由下面 pointerInput 里的真实手指事件设置。
-            val held = System.currentTimeMillis() <= userScrollUntil.longValue
-            val a = w.activeIndex(framePos.longValue)
             if (a != lastActive) {
                 lastActive = a
                 suppressed = false
-                // 逐字歌词按真实时间即时高亮；行级歌词仍等滚动完成才亮
+                // 逐字歌词按真实时间即时高亮；行级歌词等弹簧停稳才亮
                 if (wordTiming) displayActive.intValue = a
                 when {
                     a < 0 -> {
-                        // 26.11.92：进入尾奏，不高亮任何歌词、不再滚动
-                        scrollJob?.cancel()
-                        cascadePhase.longValue = -1L
-                        settle(-1)
+                        // 尾奏：不高亮、不再拉向新目标，残余速度自然衰减停下
+                        springs.settleIndex = null
+                        scroll.target = scroll.position
                     }
                     !positioned -> {
                         positioned = true
-                        scrollJob?.cancel()
                         state.scrollToItem(a)
-                        cascadePhase.longValue = -1L
+                        springs.applied = scroll.position
                         settle(a)
                     }
                     held -> {
                         suppressed = true
-                        // 用户手动滑动期间不滚动、不级联，高亮直接跟上
-                        scrollJob?.cancel()
-                        cascadePhase.longValue = -1L
                         settle(a)
                     }
-                    else -> startCascade(a)
+                    else -> retargetTo(a, ns)
                 }
             } else if (suppressed && !held && lastActive >= 0) {
                 suppressed = false
-                startCascade(lastActive)
+                retargetTo(lastActive, ns)
             }
         }
     }
     LazyColumn(
         state = state,
         modifier = Modifier.fillMaxSize()
-            // 只把真实手指拖拽记为「用户手动滑歌词」；拖完的 fling 惯性由
-            // 4 秒窗口覆盖，不需要再认 Release（否则点一下歌词也会被当成
-            // 手动滑动，跳转后 4 秒不跟随）。Initial pass 只观察不消费，
-            // 不影响 LazyColumn 自己的滚动手势，也不影响行点击。
+            // 26.12.13：只把真实手指拖拽记为「用户直接控制 position」。
+            // Initial pass 只观察不消费，不影响 LazyColumn 自己的滚动手势。
+            // Move 给 1.6s 窗口覆盖 fling；Release 收短到 0.7s，让弹簧带着
+            // 释放瞬间的速度尽快接管，不再等 4 秒。
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
                         val e = awaitPointerEvent(PointerEventPass.Initial)
-                        if (e.type == PointerEventType.Move) {
-                            userScrollUntil.longValue = System.currentTimeMillis() + 4000
+                        when (e.type) {
+                            PointerEventType.Move ->
+                                userScrollUntil.longValue = System.currentTimeMillis() + 1600
+                            PointerEventType.Release ->
+                                userScrollUntil.longValue = System.currentTimeMillis() + 700
+                            else -> Unit
                         }
                     }
                 }
             },
         contentPadding = PaddingValues(vertical = if (compact) 40.dp else 120.dp),
-        // 26.11.49：不同歌词行之间的 18dp 保持原样，只改同一句折行行距
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        // 26.12.13：行距随字号自动等比放大（或设置里手动指定），
+        // 不再固定 18dp 导致大字号时挤在一起；上限 30dp，不会过大。
+        verticalArrangement = Arrangement.spacedBy(rowGap),
     ) {
         itemsIndexed(w.lines) { i, line ->
             val isActive by remember(w, i) {
@@ -1471,34 +1488,17 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                 }
             }
-            // 26.12.11：本轮**每一句**可见歌词都按 j = i - first 依次晚 50ms
-            // 启动（j=0 最上方那句先动，逐句往下），没有 rank+2 上界，
-            // 制作信息行 / 间奏三点行也照样接力；当前句只是幅度焦点，
-            // 不再是最后一句才动。
-            val cascadePx = with(LocalDensity.current) { CASCADE_LIFT_DP.dp.toPx() }
-            // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
+            // 26.12.13：每条歌词行一个阻尼弹簧，按 j×50ms 依次获得上抬冲量，
+            // 再各自带速度回落到 0。中断时保留 position/velocity，不会整屏急停；
+            // 26.12.11 的「每一句都要 +50ms」由 LyricSpringField.startRound 保证。
+            // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲。
             Column(
                 Modifier.fillMaxWidth()
                     .graphicsLayer {
-                        val ms = cascadePhase.longValue
-                        val j = i - cascadeFirst.intValue
-                        val rank = cascadeRank.intValue
-                        // 26.12.11：只排除「还没轮到 / 不在本轮可见区」，
-                        // 其余每一句（含 meta / 间奏 / 当前句之后的未来句）
-                        // 都按 j*50ms 错峰，一个都不漏。
-                        val t = if (ms < 0L || j < 0) 0f
-                        else ((ms - j.toLong() * CASCADE_STEP_MS).toFloat() /
-                            CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
-                        val depth = when {
-                            j < rank -> 0.55f + 0.45f *
-                                (j.toFloat() / rank.coerceAtLeast(1).toFloat())
-                            j == rank -> 1f
-                            else -> (0.45f - (j - rank) * 0.15f).coerceAtLeast(0.15f)
-                        }
-                        // 负号 = 与列表同向先上抬，再平滑回落；
-                        // 26.12.8：整体渐隐包络让波纹随列表一起缓缓收束
-                        translationY = -cascadeBell(t) * cascadePx * depth *
-                            cascadeFade.floatValue
+                        // 读每帧 tick，让图层在弹簧推进时重绘
+                        @Suppress("UNUSED_VARIABLE")
+                        val frame = springTick.longValue
+                        translationY = springs.lines[i].position
                     }
                     .padding(horizontal = 8.dp)
                     // 点击歌词跳到这一行；制作信息行不跳。
@@ -1602,108 +1602,6 @@ private fun InterludeDots(
             if (i < 2) Spacer(Modifier.width(10.dp))
         }
     }
-}
-
-/**
- * 26.12.4 起：逐句接力的连续滚动，取代 26.12.3 的 scrollToItem 瞬间跳；
- * 26.12.5：onFrame 增加整体进度用于高亮交叉淡化，收尾等波纹自然走完；
- * 26.12.6：单段时长收紧到 240ms，速度曲线的接力起伏变得可见；
- * 26.12.7：段数由 rank 决定，整体滚动与行波纹同相位，当前句最后滚动到位；
- * 26.12.8：留 7% 位移给 300ms smootherstep 滑行，最后一段同曲线，波纹整体渐隐；
- * 26.12.11：段数改回**全部可见行数**，行波纹也不再有上界 / 跳过 meta 与间奏，
- *           每一句都按 50ms 依次接力。
- *
- * 总位移拆成 n 段（n = 本轮可见行数），第 k 段在 k*50ms 启动、用
- * easeInOutCubic 平滑推进自己那一份（最后一段用 smootherstep）；每帧把 n 段
- * 进度平均成整体进度，再用 scrollBy 连续推进 —— 列表始终在连续移动，
- * 速度曲线又因为每 50ms 有一句接力而带层次。onFrame 把相位同步给每一行
- * 做轻微上抬，每一行的 j 与第 k=j 段同相位。
- */
-private suspend fun LazyListState.cascadeScrollToItem(
-    index: Int,
-    visibleCount: Int,
-    onFrame: (Long, Float, Float) -> Unit,
-): Long {
-    if (index < 0) return 0L
-    val target = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
-    if (target == null) {
-        animateScrollToItem(index)
-        onFrame(-1L, 1f, 0f)
-        return 0L
-    }
-    val total = target.offset.toFloat()
-    if (abs(total) < 1f) {
-        onFrame(-1L, 1f, 0f)
-        return 0L
-    }
-    // 26.12.11：段数 = 本轮**全部可见行数**，第 k 段与行波纹 j=k 同相位；
-    // 每一句都有自己的 50ms 错峰段，不再只到当前句为止。
-    val n = visibleCount.coerceIn(1, CASCADE_MAX_SEG)
-    val mainMs = (n - 1).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
-    // 最后一行（j=n-1）波纹走完的时刻正好也是 mainMs；
-    // 26.12.8 的尾段滑行再补 300ms，fade 同步从 1 渐隐到 0。
-    val waveMs = mainMs
-    val endMs = maxOf(mainMs + CASCADE_TAIL_MS, waveMs)
-    val mainFrac = 1f - CASCADE_TAIL_FRAC
-    onFrame(0L, 0f, 1f)
-    val t0 = withFrameNanos { it }
-    var applied = 0f
-    scroll {
-        while (true) {
-            val ms = withFrameNanos { (it - t0) / 1_000_000L }
-            val want: Float
-            val fade: Float
-            if (ms <= mainMs) {
-                var p = 0f
-                for (k in 0 until n) {
-                    val t = ((ms - k.toLong() * CASCADE_STEP_MS).toFloat() /
-                        CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
-                    // 26.12.8：最后一段换 smootherstep，
-                    // 一阶/二阶导两端都为 0，急刹不再「激烈」；其余段不变。
-                    val e = if (k == n - 1) smootherstep(t) else easeInOutCubic(t)
-                    p += e / n
-                }
-                want = total * mainFrac * p
-                fade = 1f
-            } else {
-                val u = ((ms - mainMs).toFloat() / CASCADE_TAIL_MS.toFloat())
-                    .coerceIn(0f, 1f)
-                want = total * (mainFrac + CASCADE_TAIL_FRAC * smootherstep(u))
-                fade = 1f - smootherstep(u)
-            }
-            scrollBy(want - applied)
-            applied = want
-            onFrame(ms, smoothstep((ms.toFloat() / mainMs.toFloat()).coerceIn(0f, 1f)), fade)
-            // 26.12.8：不再 scrollBy(total - applied) 一次性补齐；
-            // u=1 时 want 已精确等于 total，fade 已为 0，直接收束。
-            if (ms >= endMs) break
-        }
-    }
-    onFrame(-1L, 1f, 0f)
-    return endMs
-}
-
-/** 26.12.8：五次 smootherstep，两端一阶/二阶导都为 0 —— 起步与停止都绵长 */
-private fun smootherstep(t: Float): Float {
-    val x = t.coerceIn(0f, 1f)
-    return x * x * x * (x * (6f * x - 15f) + 10f)
-}
-
-/** 26.12.6：钟形包络，值与导数两端都为 0 → 上抬与回落都柔和；
- *  上升/回落收窄到 0.40，波峰更集中，逐句接力的层次更清楚 */
-private fun cascadeBell(t: Float): Float {
-    if (t <= 0f || t >= 1f) return 0f
-    val rise = smoothstep((t / 0.40f).coerceIn(0f, 1f))
-    val fall = 1f - smoothstep(((t - 0.60f) / 0.40f).coerceIn(0f, 1f))
-    return rise * fall
-}
-
-/** 三次缓入缓出：起步与落位速度都为 0，滚起来不「一顿」 */
-private fun easeInOutCubic(t: Float): Float {
-    val x = t.coerceIn(0f, 1f)
-    if (x < 0.5f) return 4f * x * x * x
-    val u = -2f * x + 2f
-    return 1f - u * u * u / 2f
 }
 
 private fun smoothstep(t: Float): Float {

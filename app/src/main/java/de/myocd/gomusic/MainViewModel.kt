@@ -3734,6 +3734,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var lyricFont by mutableIntStateOf(prefs.lyricFont); private set
     /** 歌词字重 wght，默认 [LYRIC_WGHT_DEFAULT] */
     var lyricWght by mutableIntStateOf(prefs.lyricWght); private set
+    /** 26.12.13：行距模式 0 自动 / 1 手动 */
+    var lyricGapMode by mutableIntStateOf(prefs.lyricGapMode); private set
+    /** 手动行距 dp */
+    var lyricGapDp by mutableIntStateOf(prefs.lyricGapDp); private set
+    /** 当前生效的行距 dp：自动时随 lyricSize 等比放大，手动时取设定值 */
+    val lyricGap: Float
+        get() = if (lyricGapMode == 0) autoLyricGapDp(lyricSize)
+        else lyricGapDp.toFloat()
 
     fun chooseLyricSize(v: Int) {
         lyricSize = v.coerceIn(LYRIC_SIZE_MIN, LYRIC_SIZE_MAX)
@@ -3750,11 +3758,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         prefs.lyricWght = lyricWght
     }
 
+    fun chooseLyricGapMode(v: Int) {
+        lyricGapMode = v.coerceIn(0, 1)
+        prefs.lyricGapMode = lyricGapMode
+    }
+
+    fun chooseLyricGapDp(v: Int) {
+        lyricGapDp = v.coerceIn(LYRIC_GAP_MIN_DP, LYRIC_GAP_MAX_DP)
+        prefs.lyricGapDp = lyricGapDp
+    }
+
     /** 恢复三项默认值 */
     fun resetLyricStyle() {
         chooseLyricSize(LYRIC_SIZE_DEFAULT)
         chooseLyricFont(LYRIC_FONT_FOLLOW)
         chooseLyricWght(LYRIC_WGHT_DEFAULT)
+        chooseLyricGapMode(0)
+        chooseLyricGapDp(LYRIC_GAP_DEFAULT_DP)
     }
 
     /** 当前是否为网易云音质档位名（quality 菜单可能是网易云的档位） */

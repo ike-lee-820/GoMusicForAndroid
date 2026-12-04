@@ -3692,6 +3692,38 @@ fun SettingsSheet(vm: MainViewModel) {
                 steps = (LYRIC_WGHT_MAX - LYRIC_WGHT_MIN) / 50 - 1,
                 modifier = Modifier.fillMaxWidth(),
             )
+            VS(10)
+
+            // 26.12.13：行距自动（随字号等比放大）/ 手动
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt(S("行距"), 13, color = go.muted)
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier.clip(RoundedCornerShape(50)).background(go.surface)
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                ) { Txt("${vm.lyricGap.roundToInt()} dp", 13, color = go.primary) }
+                Spacer(Modifier.weight(1f))
+                listOf(0 to S("自动"), 1 to S("手动")).forEach { (mode, name) ->
+                    val sel = vm.lyricGapMode == mode
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(if (sel) go.primary else go.surfaceHi)
+                            .clickable { vm.chooseLyricGapMode(mode) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) { Txt(name, 13, color = if (sel) Color(0xFF1A1A1A) else go.muted) }
+                    Spacer(Modifier.width(6.dp))
+                }
+            }
+            VS(6)
+            if (vm.lyricGapMode == 1) {
+                Slider(
+                    value = vm.lyricGapDp.toFloat(),
+                    onValueChange = { vm.chooseLyricGapDp(it.roundToInt()) },
+                    valueRange = LYRIC_GAP_MIN_DP.toFloat()..LYRIC_GAP_MAX_DP.toFloat(),
+                    steps = 0,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             VS(16)
 
             // ---------- 语言（26.11.101 取代简繁转换） ----------

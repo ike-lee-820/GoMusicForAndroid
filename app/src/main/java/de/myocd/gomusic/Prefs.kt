@@ -245,6 +245,20 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("lyric_wght", LYRIC_WGHT_DEFAULT).coerceIn(LYRIC_WGHT_MIN, LYRIC_WGHT_MAX)
         set(v) { sp.edit().putInt("lyric_wght", v.coerceIn(LYRIC_WGHT_MIN, LYRIC_WGHT_MAX)).apply() }
 
+    /** 26.12.13：歌词行距模式 0 = 自动（随字号）/ 1 = 手动 */
+    var lyricGapMode: Int
+        get() = sp.getInt("lyric_gap_mode", 0).coerceIn(0, 1)
+        set(v) { sp.edit().putInt("lyric_gap_mode", v.coerceIn(0, 1)).apply() }
+
+    /** 手动行距 dp */
+    var lyricGapDp: Int
+        get() = sp.getInt("lyric_gap_dp", LYRIC_GAP_DEFAULT_DP)
+            .coerceIn(LYRIC_GAP_MIN_DP, LYRIC_GAP_MAX_DP)
+        set(v) {
+            sp.edit().putInt("lyric_gap_dp",
+                v.coerceIn(LYRIC_GAP_MIN_DP, LYRIC_GAP_MAX_DP)).apply()
+        }
+
     var nmAccount: String
         get() = sp.getString("nm_account", "") ?: ""
         set(v) { sp.edit().putString("nm_account", v).apply() }

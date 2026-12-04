@@ -59,6 +59,19 @@ const val LYRIC_WGHT_DEFAULT = 700
 const val LYRIC_LINE_HEIGHT_RATIO = 1.30f
 
 /**
+ * 26.12.13：不同歌词行之间的间距（dp）。
+ * 以前写死 18dp，字号调大后行与行挤在一起；现在可自动随字号放大，或手动指定。
+ * 上限刻意压在 30/40dp —— 用户明确「不建议太大」。
+ */
+const val LYRIC_GAP_MIN_DP = 8
+const val LYRIC_GAP_MAX_DP = 40
+const val LYRIC_GAP_DEFAULT_DP = 18
+
+/** 自动：以 26sp / 18dp 为基准，每 +1sp 加 0.28dp，钳制在 12~30dp */
+fun autoLyricGapDp(sizeSp: Int): Float =
+    (LYRIC_GAP_DEFAULT_DP + (sizeSp - LYRIC_SIZE_DEFAULT) * 0.28f).coerceIn(12f, 30f)
+
+/**
  * 构造歌词专用字体：与 [rememberAppFont] 不同，这里按**精确 wght** 注册单个实例，
  * 不再额外 +250 做 Bold 层次——歌词的粗细完全由设置里的字重决定。
  * 返回 null 表示交给调用方用系统字体 / 全局字体。

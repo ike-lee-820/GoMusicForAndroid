@@ -45,6 +45,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -2068,7 +2069,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ================= 26.11.101：资料库（取代电台页） =================
+    // ================= 26.11.101 / 26.12.9：资料库（取代电台页） =================
 
     /** 扫描到的全部本地音频（含已下载歌曲），元信息来自文件自身标签 */
     var librarySongs by mutableStateOf<List<Song>>(emptyList()); private set
@@ -2077,28 +2078,124 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 0 全部 / 1 按歌手 / 2 按专辑 */
     var libraryGroup by mutableIntStateOf(0)
     var librarySelected by mutableStateOf<Set<String>>(emptySet()); private set
-    private var libraryObserver: android.database.ContentObserver? = null
+    /** 最近一次全量扫描完成时间（界面显示缓存时间） */
+    var libraryLastScan by mutableLongStateOf(0L); private set
 
-    /** 启动时、媒体库变化时、进入资料库页时都会重扫 */
-    fun scanLibrary() {
+    /**
+     * 26.12.9：启动时「读缓存 → 全量扫描一次 → 写缓存」。
+     *
+     * 之后运行期间**不再自动获取**：不监听 MediaStore、进页面也不重扫。
+     * 只有两种增量来源：用户手动刷新（全量重扫）与下载完成 / 手动导入
+     * （直接插入那一首，不动其它缓存条目）。
+     */
+    fun loadLibraryAtStart() {
         viewModelScope.launch {
-            libraryBusy = true
-            val list = withContext(Dispatchers.IO) {
-                runCatching { LocalLibrary.scan(app) }.getOrDefault(emptyList())
+            val cached = withContext(Dispatchers.IO) {
+                LocalLibrary.readCache(app) ?: emptyList()
             }
-            librarySongs = list
-            // 清掉已经不在曲库里的选中项
-            val ids = list.mapTo(HashSet()) { it.ssid }
+            if (librarySongs.isEmpty() && cached.isNotEmpty()) librarySongs = cached
+            val hidden = prefs.libraryHidden
+            val scanned = withContext(Dispatchers.IO) {
+                val l = runCatching { LocalLibrary.scan(app, hidden) }.getOrDefault(emptyList())
+                LocalLibrary.writeCache(app, l)
+                l
+            }
+            librarySongs = scanned
+            libraryLastScan = System.currentTimeMillis()
+            val ids = scanned.mapTo(HashSet()) { it.ssid }
             librarySelected = librarySelected.intersect(ids)
-            libraryBusy = false
         }
     }
 
-    /**
-     * 26.12.2：资料库「导入本地音频」。
-     * 文件选择器返回的 content Uri 需要持久化读授权，否则重启后失效；
-     * 存进 Prefs 后由 LocalLibrary.scan 的第三路汇总，MediaStore 没索引的也能进资料库。
-     */
+    /** 进资料库页：只读缓存 / 内存，不重新扫描。force = 手动刷新才全量重扫 */
+    fun scanLibrary(force: Boolean = false) {
+        if (!force) {
+            if (librarySongs.isNotEmpty()) return
+            viewModelScope.launch {
+                val c = withContext(Dispatchers.IO) { LocalLibrary.readCache(app) }
+                if (!c.isNullOrEmpty() && librarySongs.isEmpty()) librarySongs = c
+            }
+            return
+        }
+        if (libraryBusy) return
+        libraryBusy = true
+        viewModelScope.launch {
+            val hidden = prefs.libraryHidden
+            val list = withContext(Dispatchers.IO) {
+                val l = runCatching { LocalLibrary.scan(app, hidden) }.getOrDefault(emptyList())
+                LocalLibrary.writeCache(app, l)
+                l
+            }
+            librarySongs = list
+            libraryLastScan = System.currentTimeMillis()
+            val ids = list.mapTo(HashSet()) { it.ssid }
+            librarySelected = librarySelected.intersect(ids)
+            libraryBusy = false
+            toast("资料库已刷新：${list.size} 首")
+        }
+    }
+
+    /** 下载完成 / 手动导入：把新歌直接插进缓存，不重扫全盘 */
+    private fun insertLibrarySongs(list: List<Song>) {
+        val hidden = prefs.libraryHidden
+        val add = list.filter { !it.audioUri.isNullOrBlank() && it.audioUri !in hidden }
+        if (add.isEmpty()) return
+        val merged = (librarySongs + add).distinctBy { it.audioUri ?: it.ssid }
+        librarySongs = merged
+        viewModelScope.launch(Dispatchers.IO) { LocalLibrary.writeCache(app, merged) }
+    }
+
+    /** 下载成功后插入资料库：与全量扫描一样读文件内置标签 */
+    private fun insertDownloadedSong(rec: DownloadRecord) {
+        if (rec.audio.isBlank()) return
+        viewModelScope.launch {
+            val song = withContext(Dispatchers.IO) {
+                runCatching {
+                    LocalLibrary.songOfUri(
+                        app, Uri.parse(rec.audio),
+                        Triple(rec.title, rec.artist, rec.album),
+                    )
+                }.getOrNull()
+            }
+            if (song != null) insertLibrarySongs(listOf(song))
+        }
+    }
+
+    /** 26.12.9：从资料库移除；可选尽力删除本地文件与对应下载记录 */
+    fun libraryRemove(songs: List<Song>, deleteFiles: Boolean = false) {
+        val l = songs.ifEmpty {
+            librarySongs.filter { it.ssid in librarySelected }
+        }
+        if (l.isEmpty()) { toast("没有可移除的歌曲"); return }
+        val refs = l.mapNotNull { it.audioUri }.filter { it.isNotBlank() }.toSet()
+        prefs.libraryHidden = prefs.libraryHidden + refs
+        val remain = librarySongs.filterNot { it.audioUri in refs }
+        librarySongs = remain
+        librarySelected = emptySet()
+        viewModelScope.launch(Dispatchers.IO) { LocalLibrary.writeCache(app, remain) }
+        if (!deleteFiles) {
+            toast("已从资料库移除 ${l.size} 首")
+            return
+        }
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                val recs = prefs.downloads.filter { it.audio in refs }
+                recs.forEach { runCatching { LocalLib.deleteRecord(app, it) } }
+                val left = prefs.downloads.filterNot { it.audio in refs }
+                prefs.downloads = left
+                val others = l.filter { s -> recs.none { it.audio == s.audioUri } }
+                val deleted = others.count { LocalLibrary.deleteAudioFile(app, it.audioUri) }
+                Triple(left, recs.size + deleted, others.size - deleted)
+            }
+            downloads = r.first
+            toast(
+                if (r.third > 0) "已删除 ${r.second} 首，${r.third} 首文件受系统权限限制未删除"
+                else "已删除 ${r.second} 首",
+            )
+        }
+    }
+
+    /** 资料库「导入本地音频」：持久化授权后**只插入这几首**，不重扫全盘 */
     fun importLocalAudio(uris: List<android.net.Uri>) {
         if (uris.isEmpty()) return
         val keep = prefs.libraryUris.toMutableSet()
@@ -2111,25 +2208,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             keep.add(u.toString())
         }
         prefs.libraryUris = keep
-        scanLibrary()
-        toast("已导入 ${uris.size} 个音频")
-    }
-
-    /** 注册系统媒体库监听：新增 / 删除 / 下载完成后实时刷新资料库 */
-    fun startLibraryWatch() {
-        if (libraryObserver != null) return
-        val o = object : android.database.ContentObserver(
-            android.os.Handler(android.os.Looper.getMainLooper())
-        ) {
-            override fun onChange(selfChange: Boolean) { scanLibrary() }
+        viewModelScope.launch {
+            val songs = withContext(Dispatchers.IO) {
+                uris.mapNotNull { u ->
+                    val name = runCatching {
+                        app.contentResolver.query(u, null, null, null, null)?.use { c ->
+                            val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                            if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+                        }
+                    }.getOrNull().orEmpty()
+                    LocalLibrary.songOfUri(
+                        app, u, Triple(name.substringBeforeLast('.'), "", ""),
+                    )
+                }
+            }
+            insertLibrarySongs(songs)
+            toast("已导入 ${songs.size} 个音频")
         }
-        libraryObserver = o
-        runCatching {
-            app.contentResolver.registerContentObserver(
-                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, o
-            )
-        }
-        scanLibrary()
     }
 
     fun toggleLibrarySelect(ssid: String) {
@@ -4920,52 +5015,85 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     data class DownloadPick(val songs: List<Song>, val token: Long = System.nanoTime())
 
     var downloadPick by mutableStateOf<DownloadPick?>(null); private set
-    /** null = 正在查询可用音质；查询完成后是档位 key 列表 */
+    /** null = 正在查询可用音质；查询完成后是**确认可用**的档位 key 列表 */
     var downloadLevels by mutableStateOf<List<String>?>(null); private set
     var downloadLevelsNote by mutableStateOf(""); private set
+    /** 每个档位「确认可用的歌曲数」，用于弹窗标注 N/M 首 */
+    var downloadLevelCount by mutableStateOf<Map<String, Int>>(emptyMap()); private set
+    var downloadProbeUnknown by mutableIntStateOf(0); private set
+    var downloadProbeBlocked by mutableStateOf(false); private set
+    private var downloadProbeJob: Job? = null
 
     fun closeDownloadPick() {
+        downloadProbeJob?.cancel()
         downloadPick = null
         downloadLevels = null
         downloadLevelsNote = ""
+        downloadLevelCount = emptyMap()
+        downloadProbeUnknown = 0
+        downloadProbeBlocked = false
     }
 
-    /**
-     * ② 弹窗里查询音质：对选中歌曲（最多 2 首）并发探测网易云各档位，
-     * 多首取交集、交集为空取并集、全查不到才退回常用档位。
-     * 探测本身是纯查询，不下载；结果回来前弹窗显示「正在查询」。
-     */
     private fun openDownloadPick(list: List<Song>) {
+        downloadPick = DownloadPick(list)
+        probeDownloadLevels()
+    }
+
+    /** 弹窗里点「重新查询」：网络抖动 / 风控后重试，不把未确认档位当可用 */
+    fun retryDownloadLevels() = probeDownloadLevels()
+
+    /**
+     * 26.12.9：音质探测修正。
+     *
+     * 以前探测失败（请求超时、level 字段缺失、风控）会被当成「没有音源」，
+     * 全失败时又悄悄退回 `NM_LEVELS.take(5)` 假装查过 —— 弹窗列的档位跟
+     * 实际能下载到的完全对不上。Netease.availableLevels 现在与实际下载同口径，
+     * 这里只列**至少一首确认可用**的档位，并标出「N/M 首可用」；未确认的
+     * 不冒充可用，给「重新查询」，用户也可主动选择按常用档位下载。
+     */
+    private fun probeDownloadLevels() {
+        val pick = downloadPick ?: return
+        downloadProbeJob?.cancel()
         downloadLevels = null
         downloadLevelsNote = ""
-        val pick = DownloadPick(list)
-        downloadPick = pick
-        viewModelScope.launch {
-            val ids = list.mapNotNull { song ->
+        downloadLevelCount = emptyMap()
+        downloadProbeUnknown = 0
+        downloadProbeBlocked = false
+        downloadProbeJob = viewModelScope.launch {
+            val ids = pick.songs.mapNotNull { song ->
                 neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
             }.distinct().take(2)
             val probes = withContext(Dispatchers.IO) {
                 ids.map { id ->
-                    runCatching { Netease.availableLevels(id).ok }.getOrDefault(emptyList())
+                    runCatching { Netease.availableLevels(id) }.getOrNull()
+                        ?: Netease.LevelProbe(emptyList(), emptyList(), NM_LEVELS, false)
                 }
             }
             if (downloadPick !== pick) return@launch  // 用户关了或重开了弹窗
-            val common = when {
-                probes.isEmpty() -> emptyList()
-                probes.size == 1 -> probes[0]
-                else -> probes.reduce { a, b -> a.filter { it in b } }
-            }
-            val union = probes.flatten().distinct()
-            val raw = if (common.isNotEmpty()) common else union
-            val levels = if (raw.isEmpty()) NM_LEVELS.take(5) else NM_LEVELS.filter { it in raw }
+            val count = NM_LEVELS.associateWith { lv -> probes.count { lv in it.ok } }
+            val unknown = NM_LEVELS.count { lv -> probes.any { lv in it.unknown } }
+            val blocked = probes.any { it.blocked }
+            val levels = NM_LEVELS.filter { (count[it] ?: 0) > 0 }
+            downloadLevelCount = count
             downloadLevels = levels
+            downloadProbeUnknown = unknown
+            downloadProbeBlocked = blocked
             downloadLevelsNote = when {
                 ids.isEmpty() -> "选中的歌曲没有网易云 id，无法查询在线音质"
-                raw.isEmpty() -> "未能查到可用档位，列出常用档位；下载时会自动降到实际可用档"
-                common.isEmpty() && probes.size > 1 -> "多首歌可用档位不同，已列出并集；没有该档位的歌自动降档"
-                else -> "已查询到 ${levels.size} 个实际可用档位"
+                levels.isEmpty() && blocked -> "账号可能触发风控或需要登录，请重新查询或登录后重试"
+                levels.isEmpty() -> "未确认到可用档位（$unknown 个档位未探出），请重新查询"
+                probes.size > 1 && levels.any { (count[it] ?: 0) < probes.size } ->
+                    "已确认 ${levels.size} 个档位；部分歌曲没有该档位，下载时自动降到实际可用档"
+                unknown > 0 -> "已确认 ${levels.size} 个档位，另有 $unknown 个未确认，可重新查询"
+                else -> "已确认 ${levels.size} 个实际可用档位"
             }
         }
+    }
+
+    /** 用户主动选择：不探测了，按常用档位下载（明确标注未确认） */
+    fun downloadFallbackLevels() {
+        downloadLevels = NM_LEVELS.take(5)
+        downloadLevelsNote = "未确认档位，按常用档位下载；服务端缺档时自动降档"
     }
 
     /** ③④ 选完档位：只下网易云歌曲，按所选档位下载 */
@@ -5014,74 +5142,162 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         openDownloadPick(list)
     }
 
-    /** 实际执行下载：逐个顺序下载，进度同时更新到通知与应用内进度条 */
-    private fun runDownload(todo: List<Song>, quality: String) {
-        val noti = Noti(app)
-        noti.ensureChannel()
-        // 开始下载时立刻给一次应用内提示，不用等通知栏
-        toast(
-            if (todo.size > 1) "开始下载 ${todo.size} 首（${qualityLabel(quality)}）"
-            else "开始下载：${todo.firstOrNull()?.title ?: ""}（${qualityLabel(quality)}）",
-        )
-        // 逐个顺序下载：速度才是当前这一首的真实速度，通知与进度条也才对得上
-        viewModelScope.launch(Dispatchers.IO) {
-            var ok = 0
+    // ---------------------------------------------------------------- 26.12.9 下载任务
+    companion object Dl {
+        const val WAIT = "wait"
+        const val RUNNING = "running"
+        const val DONE = "done"
+        const val FAIL = "fail"
+        const val CANCEL = "cancel"
+    }
+
+    /** 一条下载任务：排队 / 下载中 / 完成 / 失败 / 已取消，界面可逐条管理 */
+    data class DownloadTask(
+        val id: String,
+        val song: Song,
+        val quality: String,
+        val state: String = WAIT,
+        val done: Long = 0L,
+        val size: Long = -1L,
+        val bps: Long = 0L,
+        val error: String = "",
+    )
+
+    var downloadTasks by mutableStateOf<List<DownloadTask>>(emptyList()); private set
+    private var dlWorker: Job? = null
+
+    private fun updateTask(id: String, f: (DownloadTask) -> DownloadTask) {
+        downloadTasks = downloadTasks.map { if (it.id == id) f(it) else it }
+    }
+
+    fun cancelDownloadTask(id: String) {
+        val t = downloadTasks.firstOrNull { it.id == id } ?: return
+        if (t.state == DONE || t.state == FAIL || t.state == CANCEL) return
+        val wasRunning = t.state == RUNNING
+        updateTask(id) { it.copy(state = CANCEL, error = "") }
+        downloading = downloading - t.song.ssid
+        if (wasRunning) dlWorker?.cancel()
+        toast("已取消：${t.song.title}")
+    }
+
+    fun retryDownloadTask(id: String) {
+        val t = downloadTasks.firstOrNull { it.id == id } ?: return
+        if (t.state != FAIL && t.state != CANCEL) return
+        updateTask(id) { it.copy(state = WAIT, done = 0L, size = -1L, bps = 0L, error = "") }
+        downloading = downloading + t.song.ssid
+        pumpDownloads()
+    }
+
+    fun removeDownloadTask(id: String) {
+        val t = downloadTasks.firstOrNull { it.id == id } ?: return
+        if (t.state == WAIT || t.state == RUNNING) { cancelDownloadTask(id); return }
+        downloadTasks = downloadTasks.filterNot { it.id == id }
+    }
+
+    fun clearFinishedTasks() {
+        downloadTasks = downloadTasks.filter { it.state == WAIT || it.state == RUNNING }
+    }
+
+    fun cancelAllDownloads() {
+        val running = downloadTasks.any { it.state == RUNNING }
+        downloadTasks = downloadTasks.map {
+            if (it.state == WAIT || it.state == RUNNING) it.copy(state = CANCEL) else it
+        }
+        downloading = emptySet()
+        if (running) dlWorker?.cancel()
+        toast("已取消全部下载任务")
+    }
+
+    /** 队列驱动器：一次只跑一首，逐首更新任务状态、通知栏与 DownloadBar */
+    private fun pumpDownloads() {
+        if (dlWorker?.isActive == true) return
+        dlWorker = viewModelScope.launch(Dispatchers.IO) {
+            val noti = Noti(app)
+            noti.ensureChannel()
             val done = ArrayList<Pair<Song, DownloadRecord>>()
-            todo.forEachIndexed { i, s ->
-                noti.progress(s.title, i + 1, todo.size, -1, "", "")
-                withContext(Dispatchers.Main) {
-                    dlStatus = DlStatus(s.title, i + 1, todo.size, 0L, -1L, 0L)
-                }
-                var lastBytes = 0L
-                var lastTime = System.currentTimeMillis()
-                val r = runCatching {
-                    LocalLib.download(app, s, quality) { done, total ->
-                        val now = System.currentTimeMillis()
-                        val dt = now - lastTime
-                        if (dt < 400 && done < total) return@download
-                        val bps = if (dt > 0) (done - lastBytes) * 1000 / dt else 0
-                        lastBytes = done
-                        lastTime = now
-                        val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                        viewModelScope.launch(Dispatchers.Main) {
-                            dlStatus = DlStatus(s.title, i + 1, todo.size, done, total, bps)
-                            noti.progress(
-                                s.title, i + 1, todo.size, pct,
-                                Noti.speed(bps),
-                                if (total > 0) "${Noti.size(done)} / ${Noti.size(total)}" else Noti.size(done),
-                            )
+            try {
+                while (true) {
+                    val t = withContext(Dispatchers.Main) {
+                        downloadTasks.firstOrNull { it.state == WAIT }
+                    } ?: break
+                    val (index, totalAll) = withContext(Dispatchers.Main) {
+                        val i = downloadTasks.indexOfFirst { it.id == t.id } + 1
+                        i to downloadTasks.size
+                    }
+                    withContext(Dispatchers.Main) {
+                        updateTask(t.id) {
+                            it.copy(state = RUNNING, done = 0L, size = -1L, bps = 0L, error = "")
+                        }
+                        dlStatus = DlStatus(t.song.title, index, totalAll, 0L, -1L, 0L)
+                    }
+                    noti.progress(t.song.title, index, totalAll, -1, "", "")
+                    var lastBytes = 0L
+                    var lastTime = System.currentTimeMillis()
+                    val r = runCatching {
+                        LocalLib.download(app, t.song, t.quality) { got, size ->
+                            val now = System.currentTimeMillis()
+                            val dt = now - lastTime
+                            if (dt < 400 && got < size) return@download
+                            val bps = if (dt > 0) (got - lastBytes) * 1000 / dt else 0
+                            lastBytes = got
+                            lastTime = now
+                            val pct = if (size > 0) (got * 100 / size).toInt() else -1
+                            viewModelScope.launch(Dispatchers.Main) {
+                                updateTask(t.id) { it.copy(done = got, size = size, bps = bps) }
+                                dlStatus = DlStatus(t.song.title, index, totalAll, got, size, bps)
+                                noti.progress(
+                                    t.song.title, index, totalAll, pct,
+                                    Noti.speed(bps),
+                                    if (size > 0) "${Noti.size(got)} / ${Noti.size(size)}" else Noti.size(got),
+                                )
+                            }
                         }
                     }
-                }
-                withContext(Dispatchers.Main) {
-                    downloading = downloading - s.ssid
-                    r.onSuccess { rec ->
-                        // 同歌不同音质各自保留一条记录
-                        val l = prefs.downloads.filter {
-                            !(it.ssid == rec.ssid && it.quality == rec.quality)
-                        } + rec
-                        prefs.downloads = l
-                        downloads = l
-                        if (offline) songs = LocalLib.songs(app, l)
-                        done += s to rec
-                        ok++
-                        noti.done("${s.title} 下载完成")
-                        toast("已下载：${s.title}（${qualityLabel(rec.quality)}）")
-                    }.onFailure {
-                        noti.done("${s.title} 下载失败")
-                        toast("下载失败：${s.title}")
+                    withContext(Dispatchers.Main) {
+                        val cur = downloadTasks.firstOrNull { it.id == t.id }
+                        downloading = downloading - t.song.ssid
+                        if (cur?.state == CANCEL) {
+                            noti.done("${t.song.title} 已取消")
+                        } else r.fold(
+                            onSuccess = { rec ->
+                                val l = prefs.downloads.filter {
+                                    !(it.ssid == rec.ssid && it.quality == rec.quality)
+                                } + rec
+                                prefs.downloads = l
+                                downloads = l
+                                if (offline) songs = LocalLib.songs(app, l)
+                                done += t.song to rec
+                                updateTask(t.id) { it.copy(state = DONE, error = "") }
+                                insertDownloadedSong(rec)
+                                noti.done("${t.song.title} 下载完成")
+                                toast("已下载：${t.song.title}（${qualityLabel(rec.quality)}）")
+                            },
+                            onFailure = { e ->
+                                updateTask(t.id) {
+                                    it.copy(state = FAIL, error = e.message.orEmpty())
+                                }
+                                noti.done("${t.song.title} 下载失败")
+                                toast("下载失败：${t.song.title}")
+                            },
+                        )
                     }
                 }
+            } finally {
+                // 取消当前任务时清理「仍停在 running」的那条，并接着跑剩下的队列
+                withContext(Dispatchers.Main + NonCancellable) {
+                    downloadTasks = downloadTasks.map {
+                        if (it.state == RUNNING) {
+                            downloading = downloading - it.song.ssid
+                            it.copy(state = CANCEL)
+                        } else it
+                    }
+                    dlStatus = null
+                    noti.cancel()
+                    dlWorker = null
+                    if (downloadTasks.any { it.state == WAIT }) pumpDownloads()
+                }
+                if (done.isNotEmpty()) ensureTranslations(done)
             }
-            withContext(Dispatchers.Main) {
-                dlStatus = null
-                noti.cancel()
-                // 批量下载结束时再给一次汇总提示，避免只看到单首的 toast
-                if (todo.size > 1) toast("下载结束：成功 $ok 首，失败 ${todo.size - ok} 首")
-            }
-            // 汇总提示之后再补译文：AI 整篇翻译可能较慢，
-            // 既不能挡住下一首歌的下载进度，也不该把「下载结束」拖到翻译完才显示
-            if (done.isNotEmpty()) ensureTranslations(done)
         }
     }
 
@@ -5160,9 +5376,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val localTodo = local.filter { it.ssid !in downloading && !isDownloadedWithQuality(it.ssid, localKey) }
         val total = nmTodo.size + localTodo.size
         if (total == 0) { toast("这个音质已下载过"); return }
-        downloading = downloading + nmTodo.map { it.ssid } + localTodo.map { it.ssid }
-        if (nmTodo.isNotEmpty()) runDownload(nmTodo, q)
-        if (localTodo.isNotEmpty()) runDownload(localTodo, localKey)
+        if (nmTodo.isNotEmpty()) addDownloadTasks(nmTodo, q)
+        if (localTodo.isNotEmpty()) addDownloadTasks(localTodo, localKey)
     }
 
     /** 按指定音质下载（重新下载时用） */
@@ -5174,8 +5389,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             toast(if (list.any { it.ssid in downloading }) "已在下载队列中" else "这个音质已下载过")
             return
         }
-        downloading = downloading + todo.map { it.ssid }
-        runDownload(todo, q)
+        addDownloadTasks(todo, q)
+    }
+
+    /** 把一批歌曲加入可管理的下载队列；同歌同档位不重复排 */
+    private fun addDownloadTasks(list: List<Song>, q: String) {
+        val fresh = list.filterNot { s ->
+            downloadTasks.any {
+                it.song.ssid == s.ssid && it.quality == q &&
+                    (it.state == WAIT || it.state == RUNNING)
+            }
+        }
+        if (fresh.isEmpty()) { toast("已在下载队列中"); return }
+        val tasks = fresh.map { DownloadTask(UUID.randomUUID().toString(), it, q) }
+        downloadTasks = downloadTasks + tasks
+        downloading = downloading + fresh.map { it.ssid }
+        toast("已加入下载队列 ${tasks.size} 首（${qualityLabel(q)}）")
+        pumpDownloads()
     }
 
     fun clearDownloads() {
@@ -5322,8 +5552,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // 放在最后：初始化顺序依赖上面的属性
     init {
         runCatching { connectivity?.registerDefaultNetworkCallback(netCallback) }
-        // 26.11.101：资料库启动即扫描，并监听媒体库变化实时更新
-        startLibraryWatch()
+        // 26.12.9：启动读缓存 + 全量扫描一次，之后不再自动刷新
+        loadLibraryAtStart()
         load()
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val f = MediaController.Builder(app, token).buildAsync()

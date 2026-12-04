@@ -4,6 +4,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,10 +26,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -48,18 +49,19 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 
 /**
- * 26.12.2：资料库页重做。
+ * 26.12.9：资料库页紧凑化 + 缓存/删除。
  *
- * 分段控件 + 卡片式操作按钮替代原来一堆挤在一起的小 GoButton；
- * 标题栏新增「导入本地音频」——通过系统文件选择器选中的音频会被持久化授权，
- * 不再依赖 MediaStore 是否索引，也能把任意目录里的文件加进资料库。
+ * 旧的 2×2 大卡片 + 整行分段控件 + 独立「新建歌单」占掉近 140dp 纵向空间，
+ * 现在压成一行 30dp 分段 + 一行 30dp 可横滑工具条，列表多出两行。
+ * 数据只在启动扫描一次、手动刷新全量重扫、下载完成/导入插入单曲时变化。
  */
 @Composable
 fun LibraryPage(vm: MainViewModel) {
     val go = LocalGo.current
-    LaunchedEffect(Unit) { vm.scanLibrary() }
+    LaunchedEffect(Unit) { vm.scanLibrary() }   // 只读缓存，不重新扫描
     var showCreate by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
+    var actionSong by remember { mutableStateOf<Song?>(null) }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris -> vm.importLocalAudio(uris) }
@@ -86,16 +88,16 @@ fun LibraryPage(vm: MainViewModel) {
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         // ---------- 标题栏 ----------
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             HigPageTitle(S("资料库"), go)
             Spacer(Modifier.weight(1f))
             if (vm.libraryBusy) {
                 CircularProgressIndicator(
-                    color = go.primary, modifier = Modifier.size(18.dp), strokeWidth = 2.dp,
+                    color = go.primary, modifier = Modifier.size(16.dp), strokeWidth = 2.dp,
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
             }
             LibIconButton(Icons.Outlined.Add, S("导入音频")) {
                 importLauncher.launch(
@@ -103,7 +105,8 @@ fun LibraryPage(vm: MainViewModel) {
                 )
             }
             Spacer(Modifier.width(6.dp))
-            LibIconButton(Icons.Outlined.Refresh, S("重新扫描")) { vm.scanLibrary() }
+            // 26.12.9：只有这里会全量重扫；进页面 / MediaStore 变化都不再自动刷新
+            LibIconButton(Icons.Outlined.Refresh, S("重新扫描")) { vm.scanLibrary(force = true) }
         }
 
         // ---------- 搜索 ----------
@@ -111,10 +114,10 @@ fun LibraryPage(vm: MainViewModel) {
             Modifier.fillMaxWidth().padding(horizontal = 16.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(go.surfaceHi)
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Outlined.Search, null, tint = go.muted, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.Search, null, tint = go.muted, modifier = Modifier.size(17.dp))
             Spacer(Modifier.width(8.dp))
             BasicTextField(
                 value = vm.libraryQuery,
@@ -124,74 +127,63 @@ fun LibraryPage(vm: MainViewModel) {
                 modifier = Modifier.fillMaxWidth(),
                 decorationBox = { inner ->
                     if (vm.libraryQuery.isEmpty()) {
-                        Box(Modifier.fillMaxWidth()) {
-                            Txt(S("搜索"), 14, color = go.muted)
-                        }
+                        Box(Modifier.fillMaxWidth()) { Txt(S("搜索"), 14, color = go.muted) }
                     }
                     inner()
                 },
             )
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // ---------- 分组切换（iOS 分段控件） ----------
+        // ---------- 分组切换（紧凑 30dp） ----------
         LibSegmented(vm.libraryGroup) { vm.libraryGroup = it }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
 
-        // ---------- 计数 / 全选 ----------
+        // ---------- 计数 / 全选 / 工具条（合并成两行） ----------
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Txt(
                 if (vm.librarySelected.isEmpty()) S("全部歌曲") + " ${filtered.size}"
                 else S("已选") + " ${vm.librarySelected.size}",
-                13, color = go.muted, weight = FontWeight.Medium,
+                12, color = go.muted,
             )
             Spacer(Modifier.weight(1f))
-            LibTextButton(if (vm.librarySelected.isEmpty()) S("全选") else S("取消选择")) {
+            LibMini(if (vm.librarySelected.isEmpty()) S("全选") else S("取消选择")) {
                 if (vm.librarySelected.isEmpty()) vm.librarySelectAll(filtered)
                 else vm.libraryClearSelection()
             }
         }
-        Spacer(Modifier.height(8.dp))
-
-        // ---------- 操作（2×2 卡片） ----------
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LibAction(Icons.Outlined.PlayArrow, S("播放"), Modifier.weight(1f), primary = true) {
-                    vm.libraryPlay(filtered)
-                }
-                LibAction(Icons.Outlined.Shuffle, S("随机播放"), Modifier.weight(1f)) {
-                    if (filtered.isNotEmpty()) vm.libraryPlay(filtered.shuffled())
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LibAction(Icons.Outlined.Add, S("加入播放列表"), Modifier.weight(1f)) {
-                    vm.libraryAddSelectedToQueue(filtered)
-                }
-                LibAction(Icons.Outlined.Add, S("加入歌单"), Modifier.weight(1f)) {
-                    vm.libraryAddSelectedToPlaylist(filtered)
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            LibAction(Icons.Outlined.Add, S("新建歌单并加入"), Modifier.fillMaxWidth()) {
-                newName = ""
-                showCreate = true
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LibMini(S("播放")) { vm.libraryPlay(filtered) }
+            LibMini(S("随机")) { if (filtered.isNotEmpty()) vm.libraryPlay(filtered.shuffled()) }
+            LibMini(S("队列")) { vm.libraryAddSelectedToQueue(filtered) }
+            LibMini(S("歌单")) { vm.libraryAddSelectedToPlaylist(filtered) }
+            LibMini(S("新建")) { newName = ""; showCreate = true }
+            if (vm.librarySelected.isNotEmpty()) {
+                LibMini(S("移除"), danger = true) { vm.libraryRemove(emptyList()) }
             }
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(6.dp))
 
         // ---------- 列表 ----------
         if (filtered.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Txt(if (vm.libraryBusy) S("正在加载") else S("没有音频"), 14, color = go.muted)
-                    Spacer(Modifier.height(12.dp))
-                    LibTextButton(S("导入本地音频")) {
+                    Spacer(Modifier.height(10.dp))
+                    LibMini(S("导入本地音频")) {
                         importLauncher.launch(arrayOf("audio/*", "application/octet-stream"))
                     }
+                    Spacer(Modifier.height(8.dp))
+                    LibMini(S("重新扫描")) { vm.scanLibrary(force = true) }
                 }
             }
         } else {
@@ -205,17 +197,17 @@ fun LibraryPage(vm: MainViewModel) {
                             Row(
                                 Modifier.fillMaxWidth()
                                     .background(go.surfaceHi.copy(alpha = 0.5f))
-                                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Txt(name, 15, weight = FontWeight.SemiBold, maxLines = 1)
+                                Txt(name, 14, weight = FontWeight.SemiBold, maxLines = 1)
                                 Spacer(Modifier.width(8.dp))
                                 Txt("${songs.size} " + S("首"), 12, color = go.muted)
                             }
                         }
                     }
                     items(songs, key = { it.ssid }) { song ->
-                        LibrarySongRow(vm, song, filtered)
+                        LibrarySongRow(vm, song, filtered) { actionSong = song }
                     }
                 }
             }
@@ -244,37 +236,59 @@ fun LibraryPage(vm: MainViewModel) {
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LibTextButton(S("取消"), Modifier.weight(1f)) { showCreate = false }
-                    LibAction(Icons.Outlined.Add, S("确定"), Modifier.weight(1f), primary = true) {
+                    LibMini(S("取消"), Modifier.weight(1f)) { showCreate = false }
+                    LibMini(S("确定"), Modifier.weight(1f), primary = true) {
                         if (vm.libraryCreatePlaylist(newName.trim(), filtered)) showCreate = false
                     }
                 }
             }
         }
     }
-}
 
-// ---------------------------------------------------------------- 26.12.2 新控件
+    // 长按单曲：移出资料库 / 删除本地文件。隐藏集合持久化，重扫也不会回来
+    actionSong?.let { s ->
+        Dialog(onDismissRequest = { actionSong = null }) {
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
+                    .background(go.surface).padding(20.dp),
+            ) {
+                Txt(s.title, 17, weight = FontWeight.Bold, maxLines = 1)
+                Spacer(Modifier.height(6.dp))
+                Txt(s.artist, 12, color = go.muted, maxLines = 1)
+                Spacer(Modifier.height(16.dp))
+                LibMini(S("移出资料库"), Modifier.fillMaxWidth()) {
+                    vm.libraryRemove(listOf(s)); actionSong = null
+                }
+                Spacer(Modifier.height(8.dp))
+                LibMini(S("删除本地文件"), Modifier.fillMaxWidth(), danger = true) {
+                    vm.libraryRemove(listOf(s), deleteFiles = true); actionSong = null
+                }
+                Spacer(Modifier.height(8.dp))
+                LibMini(S("取消"), Modifier.fillMaxWidth()) { actionSong = null }
+            }
+        }
+    }
+}
 
 @Composable
 private fun LibSegmented(selected: Int, onChange: (Int) -> Unit) {
     val go = LocalGo.current
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(go.surfaceHi)
-            .padding(3.dp),
+            .padding(2.dp),
     ) {
         listOf(S("全部歌曲"), S("按歌手"), S("按专辑")).forEachIndexed { i, t ->
             Box(
-                Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
+                Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
                     .background(if (selected == i) go.primary else Color.Transparent)
                     .clickable { onChange(i) }
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Txt(
-                    t, 13,
+                    t, 12,
                     color = if (selected == i) OnPrimary else go.muted,
                     weight = if (selected == i) FontWeight.SemiBold else FontWeight.Normal,
                 )
@@ -287,67 +301,66 @@ private fun LibSegmented(selected: Int, onChange: (Int) -> Unit) {
 private fun LibIconButton(icon: ImageVector, desc: String, onClick: () -> Unit) {
     val go = LocalGo.current
     Box(
-        Modifier.size(34.dp).clip(RoundedCornerShape(10.dp))
+        Modifier.size(30.dp).clip(RoundedCornerShape(9.dp))
             .background(go.surfaceHi).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, desc, tint = go.primary, modifier = Modifier.size(19.dp))
+        Icon(icon, desc, tint = go.primary, modifier = Modifier.size(17.dp))
     }
 }
 
+/** 紧凑小 chip：替代 2×2 大卡片，整排只占 30dp */
 @Composable
-private fun LibTextButton(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val go = LocalGo.current
-    Box(
-        modifier.clip(RoundedCornerShape(10.dp))
-            .background(go.surfaceHi).clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Txt(text, 13, color = go.primary, weight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun LibAction(
-    icon: ImageVector,
+private fun LibMini(
     text: String,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
     val go = LocalGo.current
-    val fg = if (primary) OnPrimary else go.on
-    Row(
-        modifier.clip(RoundedCornerShape(12.dp))
-            .background(if (primary) go.primary else go.surfaceHi)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-    ) {
-        Icon(icon, null, tint = if (primary) fg else go.primary, modifier = Modifier.size(17.dp))
-        Spacer(Modifier.width(7.dp))
-        Txt(text, 13, color = fg, weight = FontWeight.Medium, maxLines = 1)
+    val bg = when {
+        primary -> go.primary
+        danger -> go.primary.copy(alpha = 0.12f)
+        else -> go.surfaceHi
     }
+    val fg = when {
+        primary -> OnPrimary
+        danger -> go.primary
+        else -> go.on
+    }
+    Box(
+        modifier.clip(RoundedCornerShape(9.dp)).background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) { Txt(text, 12, color = fg, maxLines = 1) }
 }
 
 @Composable
-private fun LibrarySongRow(vm: MainViewModel, song: Song, all: List<Song>) {
+private fun LibrarySongRow(
+    vm: MainViewModel,
+    song: Song,
+    all: List<Song>,
+    onLong: () -> Unit,
+) {
     val go = LocalGo.current
     val selected = song.ssid in vm.librarySelected
     Row(
         Modifier.fillMaxWidth()
             .background(if (selected) go.primary.copy(alpha = 0.10f) else go.surface)
-            .clickable { vm.playSongs(all, all.indexOf(song).coerceAtLeast(0)) }
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .combinedClickable(
+                onClick = { vm.playSongs(all, all.indexOf(song).coerceAtLeast(0)) },
+                onLongClick = onLong,
+            )
+            .padding(horizontal = 16.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Cover(song.coverUrl, Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)), 10.dp)
-        Spacer(Modifier.width(12.dp))
+        Cover(song.coverUrl, Modifier.size(42.dp).clip(RoundedCornerShape(9.dp)), 9.dp)
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Txt(song.title, 14, weight = FontWeight.Medium, maxLines = 1)
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Txt(
                 listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · "),
                 12, color = go.muted, maxLines = 1,

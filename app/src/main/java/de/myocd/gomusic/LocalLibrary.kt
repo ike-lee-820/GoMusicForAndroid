@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import java.io.File
+import kotlinx.serialization.encodeToString
 
 /**
  * 26.12.2：资料库数据层。
@@ -46,12 +47,17 @@ object LocalLibrary {
         return t
     }
 
-    fun scan(ctx: Context): List<Song> {
+    /**
+     * 26.12.9：全量扫描。hidden 里是用户从资料库移除的 audioUri，
+     * 手动刷新 / 启动重扫后也不会再把它们加回来。
+     */
+    fun scan(ctx: Context, hidden: Set<String> = emptySet()): List<Song> {
         val out = LinkedHashMap<String, Song>()
         val seen = HashSet<String>()
 
         fun add(uri: Uri, fallback: Triple<String, String, String>, hint: String? = null, size: Long = 0L) {
             val song = songOf(ctx, uri, fallback) ?: return
+            if (song.audioUri.orEmpty() in hidden) return
             val k = dedupKey(ctx, uri, hint, size, song)
             if (!seen.add(k)) return
             out[song.audioUri.orEmpty()] = song
@@ -224,4 +230,43 @@ object LocalLibrary {
 
     private fun firstNonBlank(vararg v: String?): String =
         v.firstOrNull { !it.isNullOrBlank() && !it.equals("<unknown>", true) }?.trim().orEmpty()
+
+    // ---------------------------------------------------------------- 26.12.9 缓存
+    private const val CACHE_FILE = "library_cache_v1.json"
+
+    private fun cacheFile(ctx: Context): File = File(ctx.filesDir, CACHE_FILE)
+
+    /** 启动时读缓存立刻出列表；返回 null 表示还没有缓存，需要全量扫描 */
+    fun readCache(ctx: Context): List<Song>? = runCatching {
+        val f = cacheFile(ctx)
+        if (!f.isFile) null
+        else Http.json.decodeFromString<List<Song>>(f.readText()).takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    /** 原子写：先写 .tmp 再 rename，避免写到一半被杀留下坏 JSON */
+    fun writeCache(ctx: Context, list: List<Song>): Boolean = runCatching {
+        val f = cacheFile(ctx)
+        val tmp = File(f.absolutePath + ".tmp")
+        tmp.writeText(Http.json.encodeToString(list))
+        tmp.renameTo(f) || runCatching { f.writeText(tmp.readText()); tmp.delete(); true }.getOrDefault(false)
+    }.getOrDefault(false)
+
+    /** 下载完成 / 手动导入时插入单曲，走与全量扫描完全相同的文件标签解析 */
+    fun songOfUri(
+        ctx: Context, uri: Uri, fallback: Triple<String, String, String>,
+    ): Song? = runCatching { songOf(ctx, uri, fallback) }.getOrNull()
+
+    /** 尽力删除本地音频文件（公共目录在 Android 11+ 可能无直接删除权限） */
+    fun deleteAudioFile(ctx: Context, ref: String?): Boolean {
+        if (ref.isNullOrBlank()) return false
+        val uri = runCatching { Uri.parse(ref) }.getOrNull() ?: return false
+        return runCatching {
+            when {
+                uri.scheme == null || uri.scheme == "file" ->
+                    File(uri.path.orEmpty()).let { it.exists() && it.delete() }
+                uri.scheme == "content" -> ctx.contentResolver.delete(uri, null, null) > 0
+                else -> false
+            }
+        }.getOrDefault(false)
+    }
 }

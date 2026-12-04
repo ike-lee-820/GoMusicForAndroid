@@ -1589,9 +1589,14 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                     VS(12)
                 }
                 if (levels.isEmpty()) {
-                    Txt("没有可用音质", 13, color = go.muted)
+                    Txt("没有确认可用的档位", 13, color = go.muted)
+                    VS(12)
+                    GoButton("重新查询") { vm.retryDownloadLevels() }
+                    VS(8)
+                    GoButton("仍按常用档位下载") { vm.downloadFallbackLevels() }
                 } else {
                     levels.forEach { lv ->
+                        val n = vm.downloadLevelCount[lv] ?: 0
                         val done = pick.songs.count { vm.isDownloadedWithQuality(it.ssid, lv) }
                         Row(
                             Modifier.fillMaxWidth().height(52.dp)
@@ -1602,8 +1607,16 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Txt(nmLevelLabel(lv), 15, Modifier.weight(1f), color = go.on)
-                            if (done > 0) Txt("已下载 $done 首", 12, color = go.muted)
+                            Txt(
+                                "$n/${pick.songs.size} 首可用" +
+                                    if (done > 0) " · 已下载 $done 首" else "",
+                                12, color = go.muted,
+                            )
                         }
+                        VS(8)
+                    }
+                    if (vm.downloadProbeUnknown > 0 || vm.downloadProbeBlocked) {
+                        GoButton("重新查询未确认档位") { vm.retryDownloadLevels() }
                         VS(8)
                     }
                 }
@@ -3742,39 +3755,141 @@ fun SettingsSheet(vm: MainViewModel) {
 @Composable
 fun DownloadsSheet(vm: MainViewModel) {
     val go = LocalGo.current
+    val active = vm.downloadTasks.count {
+        it.state == MainViewModel.Dl.WAIT || it.state == MainViewModel.Dl.RUNNING
+    }
+    var tab by remember { mutableStateOf(if (active > 0) 0 else 1) }
     GoSheet({ vm.showDownloads = false }) {
-        Txt("已下载（${vm.downloads.size}）", 16, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), FontWeight.SemiBold)
-        if (vm.downloads.isEmpty()) {
-            Box(
-                Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                contentAlignment = Alignment.Center,
-            ) { }
-        } else {
-            // 同一首歌可能下载了多个音质，key 要带上音质才唯一
-            val list = remember(vm.downloads) { vm.downloads.sortedByDescending { it.time } }
-            LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
-                items(list, key = { "${it.ssid}|${it.quality}" }, contentType = { "dl" }) { rec ->
-                    val song = Song(rec.ssid, rec.title, rec.artist, rec.album, rec.cover.ifBlank { null })
-                    Row(
-                        Modifier.fillMaxWidth().height(64.dp)
-                            .clickable { vm.playSongs(listOf(song), 0) }
-                            .padding(start = 16.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Cover(song.coverUrl, Modifier.size(48.dp), 8.dp)
-                        HS(12)
-                        Column(Modifier.weight(1f)) {
-                            Txt(rec.title, 15, weight = FontWeight.Medium, maxLines = 1)
-                            Txt(
-                                "${rec.artist} · ${rec.album} · ${qualityLabel(rec.quality)}",
-                                12, color = go.muted, maxLines = 1,
-                            )
-                        }
-                        IconBtn(Icons.Outlined.Refresh, "重新下载") { vm.redownloadQuality(rec) }
-                        IconBtn(Icons.Outlined.Delete, "删除这个音质") { vm.deleteDownloadQuality(rec) }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DlTab("下载任务 ${vm.downloadTasks.size}", tab == 0, Modifier.weight(1f)) { tab = 0 }
+            HS(8)
+            DlTab("已下载 ${vm.downloads.size}", tab == 1, Modifier.weight(1f)) { tab = 1 }
+        }
+        VS(8)
+        if (tab == 0) {
+            if (vm.downloadTasks.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DlMiniBtn("取消全部") { vm.cancelAllDownloads() }
+                    HS(10)
+                    DlMiniBtn("清空已结束") { vm.clearFinishedTasks() }
+                }
+                VS(8)
+            }
+            if (vm.downloadTasks.isEmpty()) {
+                Box(
+                    Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Txt("暂无下载任务", 13, color = go.muted) }
+            } else {
+                LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
+                    items(vm.downloadTasks, key = { it.id }, contentType = { "task" }) { t ->
+                        DownloadTaskRow(vm, t)
                     }
                 }
             }
+        } else {
+            if (vm.downloads.isEmpty()) {
+                Box(
+                    Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Txt("暂无已下载歌曲", 13, color = go.muted) }
+            } else {
+                // 同一首歌可能下载了多个音质，key 要带上音质才唯一
+                val list = remember(vm.downloads) { vm.downloads.sortedByDescending { it.time } }
+                LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
+                    items(list, key = { "${it.ssid}|${it.quality}" }, contentType = { "dl" }) { rec ->
+                        val song = Song(rec.ssid, rec.title, rec.artist, rec.album, rec.cover.ifBlank { null })
+                        Row(
+                            Modifier.fillMaxWidth().height(64.dp)
+                                .clickable { vm.playSongs(listOf(song), 0) }
+                                .padding(start = 16.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Cover(song.coverUrl, Modifier.size(48.dp), 8.dp)
+                            HS(12)
+                            Column(Modifier.weight(1f)) {
+                                Txt(rec.title, 15, weight = FontWeight.Medium, maxLines = 1)
+                                Txt(
+                                    "${rec.artist} · ${rec.album} · ${qualityLabel(rec.quality)}",
+                                    12, color = go.muted, maxLines = 1,
+                                )
+                            }
+                            IconBtn(Icons.Outlined.Refresh, "重新下载") { vm.redownloadQuality(rec) }
+                            IconBtn(Icons.Outlined.Delete, "删除这个音质") { vm.deleteDownloadQuality(rec) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DlTab(text: String, on: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val go = LocalGo.current
+    Box(
+        modifier.clip(RoundedCornerShape(10.dp))
+            .background(if (on) go.primary else go.surfaceHi)
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) { Txt(text, 13, color = if (on) OnPrimary else go.muted) }
+}
+
+@Composable
+private fun DlMiniBtn(text: String, onClick: () -> Unit) {
+    val go = LocalGo.current
+    Box(
+        Modifier.clip(RoundedCornerShape(9.dp)).background(go.surfaceHi)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) { Txt(text, 12, color = go.primary) }
+}
+
+@Composable
+private fun DownloadTaskRow(vm: MainViewModel, t: MainViewModel.DownloadTask) {
+    val go = LocalGo.current
+    val stateText = when (t.state) {
+        MainViewModel.Dl.WAIT -> "等待中"
+        MainViewModel.Dl.RUNNING -> if (t.size > 0)
+            "${Noti.size(t.done)} / ${Noti.size(t.size)} · ${Noti.speed(t.bps)}" else "准备中"
+        MainViewModel.Dl.DONE -> "已完成"
+        MainViewModel.Dl.FAIL -> "失败 ${t.error.take(24)}"
+        else -> "已取消"
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 7.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Txt(t.song.title, 14, weight = FontWeight.Medium, maxLines = 1)
+                Txt("${qualityLabel(t.quality)} · $stateText", 12, color = go.muted, maxLines = 1)
+            }
+            when (t.state) {
+                MainViewModel.Dl.WAIT, MainViewModel.Dl.RUNNING ->
+                    DlMiniBtn("取消") { vm.cancelDownloadTask(t.id) }
+                MainViewModel.Dl.FAIL, MainViewModel.Dl.CANCEL -> {
+                    DlMiniBtn("重试") { vm.retryDownloadTask(t.id) }
+                    HS(6)
+                    DlMiniBtn("移除") { vm.removeDownloadTask(t.id) }
+                }
+                MainViewModel.Dl.DONE -> DlMiniBtn("移除") { vm.removeDownloadTask(t.id) }
+            }
+        }
+        if (t.state == MainViewModel.Dl.RUNNING && t.size > 0) {
+            VS(6)
+            LinearProgressIndicator(
+                progress = (t.done.toFloat() / t.size).coerceIn(0f, 1f),
+                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                color = go.primary,
+                trackColor = go.surfaceHi,
+            )
         }
     }
 }

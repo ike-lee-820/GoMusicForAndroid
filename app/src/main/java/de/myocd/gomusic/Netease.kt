@@ -779,59 +779,52 @@ object Netease {
      * 又回退成显示全部档位 —— 两头都不准，于是出现「没有的也显示有」。
      */
     data class LevelProbe(
-        /** 确认有音源（接口返回了地址） */
+        /** 确认有音源（接口返回了地址，且实际档位与请求一致） */
         val ok: List<String>,
-        /** 确认没有（接口正常返回但地址为空） */
+        /** 确认没有（接口正常返回但地址为空，或明确降档返回了低档位） */
         val absent: List<String>,
+        /** 没探出来：请求失败 / 非 200 / 命中风控，不能当成「没有音源」 */
+        val unknown: List<String> = emptyList(),
+        /** 命中风控 / 需要登录，重试同档位也没意义 */
+        val blocked: Boolean = false,
     )
 
     fun availableLevels(id: Long): LevelProbe {
-        // 7 个档位并发探测：串行要 7 个来回，菜单里「哪些档位有音源」
-        // 要等很久才显示得出来。并发后总耗时等于最慢的那一个请求。
-        // 每个档位返回三态：true=有 / false=没有 / null=没探出来（请求失败）
+        // 26.12.9：探测口径与**实际下载**完全一致（此前不一致就是「探测错误」的根因）。
+        //
+        // 旧版探测：prefetchClient 单变体、无 allowErrorBody、要求返回的 level
+        // 字段与请求档位严格相等（缺失就算未探出）；而下载用的 tryLevel 是
+        // 「基础 + realIP」双变体、allowErrorBody、level 缺失时按请求档位算命中。
+        // 于是下载明明能拿到的档位，弹窗里常被判成「无 / 未探出」，最后退回
+        // 常用 5 档假装查过了 —— 用户看到的就是「探测音质探测错误」。
+        //
+        // 现在直接复用 tryLevel(id, lv, urlClient)，并发限 5 档避免 20 个请求
+        // 同时打服务端；结果按「命中且未降档 / 明确没有 / 没探出来 / 风控」四态分。
+        val gate = java.util.concurrent.Semaphore(5)
         val res = runBlocking(Dispatchers.IO) {
             NM_LEVELS.map { lv ->
                 lv to async {
-                    fun probe(): Boolean? {
-                        val r = runCatching {
-                            getOnce(
-                                "/song/url/v1", "id" to id.toString(), "level" to lv,
-                                client = prefetchClient,
-                            )
-                        }.getOrNull() ?: return null
-                        // 非 200 是接口报错，同样算没探出来，不能当成「没有音源」
-                        if (r.code() != 200) return null
-                        val first =
-                            (r["data"] as? JsonElement)?.jsonArray?.firstOrNull() as? JsonObject
-                        val u = first?.str("url")
-                            ?: first?.str("freeTrialInfo", "url")?.takeIf { it.startsWith("http") }
-                        if (u.isNullOrBlank()) return false
-                        // 关键：请求 hires 时服务端可能降档返回 standard 的地址。
-                        // 以前只要有 url 就算这一档「有音源」，于是菜单把没有的
-                        // 档位也显示成有，切过去听到的其实还是低音质。
-                        // 现在要求返回的音质名与发送的音质名相同才算有；
-                        // 明确不同 = 这一档没有；压根没返回 level = 没探出来
-                        // （返回 null，既不置灰也不冒充有）。
-                        val got = first?.str("level", "levelName", "quality")
-                            ?.takeIf { it.isNotBlank() }?.let { nmLevelKey(it) }
-                        if (got == null) return null
-                        if (got != lv) {
-                            NmLog.note("音质探测 $lv 被降档为 $got，视为无音源")
-                            return false
-                        }
-                        return true
-                    }
-                    // 只探一次，不重试：7 个档位各重试一次就是 14 个请求，
-                    // 而它只是用来给菜单置灰「无音源」，不值得为偶发抖动
-                    // 把请求量翻倍。探不出来按 unknown 处理（不置灰）
-                    probe()
+                    gate.acquire()
+                    try { tryLevel(id, lv, urlClient) } finally { gate.release() }
                 }
             }.map { (lv, d) -> lv to d.await() }
         }
-        val ok = res.filter { it.second == true }.map { it.first }
-        val absent = res.filter { it.second == false }.map { it.first }
-        NmLog.note("音质探测 id=$id -> 有=$ok 无=$absent")
-        return LevelProbe(ok, absent)
+        val ok = ArrayList<String>()
+        val absent = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        var blocked = false
+        for ((lv, r) in res) {
+            when (r) {
+                is LevelResult.Hit ->
+                    // 服务端自动降档返回 low 档地址：这一档确实没有，不能列给下载
+                    if (r.hit.lv == lv) ok += lv else absent += lv
+                LevelResult.Miss -> absent += lv
+                LevelResult.Blocked -> { unknown += lv; blocked = true }
+                LevelResult.Unknown -> unknown += lv
+            }
+        }
+        NmLog.note("音质探测 id=$id -> 有=$ok 无=$absent 未确认=$unknown 风控=$blocked")
+        return LevelProbe(ok, absent, unknown, blocked)
     }
 
     /**
@@ -1118,7 +1111,10 @@ object Netease {
     /** 单个档位的结果：命中 / 这一档没有 / 命中风控（换档也无意义） */
     private sealed class LevelResult {
         data class Hit(val hit: UrlHit) : LevelResult()
+        /** 接口正常返回、这一档确实没有地址 */
         object Miss : LevelResult()
+        /** 请求失败 / 非 200，不能当成「没有音源」 */
+        object Unknown : LevelResult()
         object Blocked : LevelResult()
     }
 
@@ -1145,7 +1141,7 @@ object Netease {
             listOf("id" to id.toString(), "level" to lv),
             listOf("id" to id.toString(), "level" to lv, "realIP" to FALLBACK_CN_IP),
         )
-        val rs = runBlocking(Dispatchers.IO) {
+        val responses = runBlocking(Dispatchers.IO) {
             variants.map { ps ->
                 async {
                     getOnce(
@@ -1153,18 +1149,22 @@ object Netease {
                         allowErrorBody = true, client = client,
                     )
                 }
-            }.awaitAll().filterNotNull()
+            }.awaitAll()
         }
+        val rs = responses.filterNotNull()
         if (rs.any { isBlocking(it) }) {
             NmLog.note("音质 $lv 命中风控/需登录，停止逐档降档（code=${rs.first { isBlocking(it) }.code()}）")
             return LevelResult.Blocked
         }
+        // 一个正常 200 且 url 为空 = 这一档确实没有；全都是失败 / 非 200 =
+        // 没探出来，不能据此把菜单置灰或把弹窗显示成「无此档位」。
+        var sawEmptyOk = false
         for (r in rs) {
             if (r.code() != 200) continue
             val first = (r["data"] as? JsonElement)?.jsonArray?.firstOrNull() as? JsonObject
             val u = first?.str("url")
                 ?: first?.str("freeTrialInfo", "url")?.takeIf { it.startsWith("http") }
-            if (u.isNullOrBlank()) continue
+            if (u.isNullOrBlank()) { sawEmptyOk = true; continue }
             // 服务端降档返回时，实际档位以它返回的为准，
             // 否则界面会把 standard 的地址标成 Hi-Res。
             val got = first?.str("level", "levelName", "quality")
@@ -1172,7 +1172,7 @@ object Netease {
             val real = got?.takeIf { it in NM_LEVELS } ?: lv
             return LevelResult.Hit(UrlHit(real, u))
         }
-        return LevelResult.Miss
+        return if (sawEmptyOk) LevelResult.Miss else LevelResult.Unknown
     }
 
     /**
@@ -1243,7 +1243,8 @@ object Netease {
                     return r.hit.url to r.hit.lv
                 }
                 LevelResult.Blocked -> return null
-                LevelResult.Miss -> NmLog.note("音质 $lv 请求失败，继续降档")
+                LevelResult.Miss, LevelResult.Unknown ->
+                    NmLog.note("音质 $lv 无地址 / 未探出，继续降档")
             }
         }
         // v1 全部档位都拿不到时走 /song/url/match 解灰匹配（变灰歌曲 v1 地址为空）
@@ -1270,7 +1271,7 @@ object Netease {
                             return r.hit.url to r.hit.lv
                         }
                         LevelResult.Blocked -> break
-                        LevelResult.Miss -> Unit
+                        LevelResult.Miss, LevelResult.Unknown -> Unit
                     }
                 }
             } finally {

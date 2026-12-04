@@ -456,6 +456,11 @@ class Prefs(ctx: Context) {
         get() = sp.getStringSet("library_uris_v1", emptySet()) ?: emptySet()
         set(v) { sp.edit().putStringSet("library_uris_v1", v).apply() }
 
+    /** 26.12.9：用户从资料库移除的 audioUri；重扫 / 重启都不会再出现 */
+    var libraryHidden: Set<String>
+        get() = sp.getStringSet("library_hidden_v1", emptySet()) ?: emptySet()
+        set(v) { sp.edit().putStringSet("library_hidden_v1", v).apply() }
+
     fun putChatListCache(list: List<CachedConversation>) {
         sp.edit().putString(
             "chat_list_cache",

@@ -2,27 +2,37 @@ package de.myocd.gomusic
 
 import android.content.ContentUris
 import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import java.io.File
 
 /**
- * 26.11.101：资料库数据层（取代电台页）。
+ * 26.12.2：资料库数据层。
  *
- * 扫描**整台设备**的音频：系统媒体库里的全部音频 + App 下载目录里所有已下载的
- * 歌曲（下载走 MediaStore.Downloads，未必都进得去 Audio.Media，所以两路都收），
- * 按 Uri 去重。每首歌优先读「文件自身的内置元信息」：
- *  - 我们写进 FLAC VORBIS_COMMENT / PICTURE、MP3 ID3v2.4 的
- *    TITLE / ARTIST / ALBUM / 封面 / 网易云 id（[SongTags.read]）
- *  - 其余容器由系统 [MediaMetadataRetriever]（[LocalAudio.songOf]）读标准标签
- *  - 两者都没有时退回 MediaStore 的 TITLE / ARTIST / ALBUM 列
+ * 四路汇总，按「文件名 + 字节数」去重：
+ *  ① 系统媒体库全部音频（MediaStore.Audio.Media）
+ *  ② App 下载目录里的全部已下载歌曲
+ *  ③ 用户在资料库页手动导入的音频（SAF Uri，持久化授权后存入 Prefs）
+ *  ④ 公共目录（Music / Download / Documents / Podcasts / Ringtones）递归找音频文件，
+ *     只依赖系统媒体库会漏掉没被 MediaScanner 索引的文件 —— 26.12.2 补上这一路。
  *
- * 歌手或专辑为空的，统一归到「未知」，由 UI 分组时兜底。
- * ssid 沿用设备音频的 `dev:` 前缀，因此播放器、歌词链路都能直接复用，
- * 并且同步网易云云端歌单时会被明确排除（这部分歌曲不上传）。
+ * 每首歌优先读文件内置标签（SongTags.read → LocalAudio.songOf → MediaStore 兜底），
+ * 空元信息归「未知」。ssid 沿用 `dev:` 前缀，播放器/歌词链路直接复用，
+ * 且明确不参与云端歌单上传。
  */
 object LocalLibrary {
 
     const val UNKNOWN = "未知"
+
+    private val AUDIO_EXT = setOf(
+        "mp3", "flac", "ape", "wav", "m4a", "aac", "ogg", "oga", "opus",
+        "wma", "aiff", "aif", "dsf", "dff", "m4b", "amr", "mp4", "3gp",
+    )
+    private val MAX_SCAN_FILES = 6000
+    private val MAX_SCAN_DEPTH = 6
 
     /** 归一化分组键：空 / 未知 / <unknown> 一律并到「未知」 */
     fun key(v: String?): String {
@@ -38,6 +48,15 @@ object LocalLibrary {
 
     fun scan(ctx: Context): List<Song> {
         val out = LinkedHashMap<String, Song>()
+        val seen = HashSet<String>()
+
+        fun add(uri: Uri, fallback: Triple<String, String, String>, hint: String? = null, size: Long = 0L) {
+            val song = songOf(ctx, uri, fallback) ?: return
+            val k = dedupKey(ctx, uri, hint, size, song)
+            if (!seen.add(k)) return
+            out[song.audioUri.orEmpty()] = song
+        }
+
         // ① 系统媒体库全部音频
         runCatching {
             val collection = if (Build.VERSION.SDK_INT >= 29)
@@ -48,7 +67,8 @@ object LocalLibrary {
                 MediaStore.Audio.Media.TITLE,
                 MediaStore.Audio.Media.ARTIST,
                 MediaStore.Audio.Media.ALBUM,
-                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.SIZE,
             )
             ctx.contentResolver.query(
                 collection, projection, null, null,
@@ -58,35 +78,114 @@ object LocalLibrary {
                 val ixTitle = c.getColumnIndex(MediaStore.Audio.Media.TITLE)
                 val ixArtist = c.getColumnIndex(MediaStore.Audio.Media.ARTIST)
                 val ixAlbum = c.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+                val ixName = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                val ixSize = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
                 while (c.moveToNext()) {
                     val id = c.getLong(ixId)
                     val uri = ContentUris.withAppendedId(collection, id)
-                    val fallback = Triple(
-                        if (ixTitle >= 0) c.getString(ixTitle).orEmpty() else "",
-                        if (ixArtist >= 0) c.getString(ixArtist).orEmpty() else "",
-                        if (ixAlbum >= 0) c.getString(ixAlbum).orEmpty() else "",
+                    val name = if (ixName >= 0) c.getString(ixName).orEmpty() else ""
+                    val size = if (ixSize >= 0) c.getLong(ixSize) else 0L
+                    if (name.isNotBlank() && !isAudioName(name)) continue
+                    add(
+                        uri,
+                        Triple(
+                            if (ixTitle >= 0) c.getString(ixTitle).orEmpty() else "",
+                            if (ixArtist >= 0) c.getString(ixArtist).orEmpty() else "",
+                            if (ixAlbum >= 0) c.getString(ixAlbum).orEmpty() else "",
+                        ),
+                        name, size,
                     )
-                    val song = songOf(ctx, uri, fallback) ?: continue
-                    out.putIfAbsent(song.audioUri.orEmpty(), song)
                 }
             }
         }
+
         // ② 已下载歌曲（含 FLAC 单文件，元信息最全）
         runCatching {
             Prefs(ctx).downloads.forEach { rec ->
                 if (rec.audio.isBlank()) return@forEach
-                val uri = runCatching { android.net.Uri.parse(rec.audio) }.getOrNull()
-                    ?: return@forEach
-                val fallback = Triple(rec.title, rec.artist, rec.album)
-                val song = songOf(ctx, uri, fallback) ?: return@forEach
-                out.putIfAbsent(song.audioUri.orEmpty(), song)
+                val uri = runCatching { Uri.parse(rec.audio) }.getOrNull() ?: return@forEach
+                val f = runCatching { File(uri.path.orEmpty()) }.getOrNull()
+                add(uri, Triple(rec.title, rec.artist, rec.album),
+                    f?.name ?: rec.title, f?.length() ?: 0L)
+            }
+        }
+
+        // ③ 用户手动导入的音频（content Uri，已持久化读权限）
+        runCatching {
+            Prefs(ctx).libraryUris.forEach { raw ->
+                val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return@forEach
+                val name = runCatching {
+                    ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+                    }
+                }.getOrNull().orEmpty()
+                add(uri, Triple(name.substringBeforeLast('.'), "", ""), name)
+            }
+        }
+
+        // ④ 公共目录递归找音频（补上未被 MediaStore 索引的文件）
+        runCatching {
+            val roots = listOf(
+                Environment.DIRECTORY_MUSIC,
+                Environment.DIRECTORY_DOWNLOADS,
+                Environment.DIRECTORY_DOCUMENTS,
+                Environment.DIRECTORY_PODCASTS,
+                Environment.DIRECTORY_RINGTONES,
+                Environment.DIRECTORY_ALARMS,
+            ).mapNotNull { d -> runCatching {
+                Environment.getExternalStoragePublicDirectory(d)
+            }.getOrNull() }
+                .filter { it.exists() && it.isDirectory }
+            var count = 0
+            for (root in roots) {
+                val it = root.walkTopDown().maxDepth(MAX_SCAN_DEPTH).iterator()
+                while (it.hasNext() && count < MAX_SCAN_FILES) {
+                    val f = it.next()
+                    if (!f.isFile || !isAudioName(f.name)) continue
+                    count++
+                    add(Uri.fromFile(f), Triple(f.name.substringBeforeLast('.'), "", ""),
+                        f.name, f.length())
+                }
+            }
+            // App 私有外部目录（下载封面/音频也在这里）
+            runCatching {
+                ctx.getExternalFilesDir(null)?.let { root ->
+                    root.walkTopDown().maxDepth(4).filter { it.isFile && isAudioName(it.name) }
+                        .take(1000).forEach { f ->
+                            add(Uri.fromFile(f),
+                                Triple(f.name.substringBeforeLast('.'), "", ""), f.name, f.length())
+                        }
+                }
             }
         }
         return out.values.toList()
     }
 
+    private fun isAudioName(n: String): Boolean {
+        val d = n.lastIndexOf('.')
+        return d >= 0 && d < n.lastIndex && n.substring(d + 1).lowercase() in AUDIO_EXT
+    }
+
+    /** content Uri 与 file Uri 指向同一文件时用「文件名 + 大小」并掉 */
+    private fun dedupKey(
+        ctx: Context, uri: Uri, hint: String?, size: Long, song: Song,
+    ): String {
+        val name = (hint?.takeIf { it.contains('.') } ?: uri.lastPathSegment
+            ?: song.title).substringAfterLast('/').lowercase()
+        val bytes = if (size > 0L) size else runCatching {
+            when {
+                uri.scheme == null || uri.scheme == "file" -> File(uri.path.orEmpty()).length()
+                else -> ctx.contentResolver.query(
+                    uri, arrayOf(OpenableColumns.SIZE), null, null, null,
+                )?.use { c -> if (c.moveToFirst()) c.getLong(0) else 0L } ?: 0L
+            }
+        }.getOrDefault(0L)
+        return "$name|$bytes"
+    }
+
     /** 单首歌：文件内置标签 → 系统解析 → MediaStore 兜底 */
-    private fun songOf(ctx: Context, uri: android.net.Uri, fallback: Triple<String, String, String>): Song? {
+    private fun songOf(ctx: Context, uri: Uri, fallback: Triple<String, String, String>): Song? {
         val base = runCatching { LocalAudio.songOf(ctx, uri) }.getOrNull()
         val ref = uri.toString()
         val tag = runCatching { SongTags.read(ctx, ref) }.getOrNull()
@@ -95,7 +194,6 @@ object LocalLibrary {
         val artist = key(firstNonBlank(tag?.artist, base?.artist, fallback.second, ""))
         val album = key(firstNonBlank(tag?.album, base?.album, fallback.third, ""))
         if (title.isBlank() && artist == UNKNOWN && album == UNKNOWN) return null
-        // 封面：优先 FLAC PICTURE / ID3 APIC，落到 App 私有缓存（不是交付文件）
         val cover = tag?.let { t ->
             t.cover?.let { bytes -> SongTags.ensureCover(ctx, ssid, bytes, t.coverMime) }
         } ?: base?.coverUrl ?: fallbackCover(ctx, uri, ssid)
@@ -111,7 +209,7 @@ object LocalLibrary {
         )
     }
 
-    private fun fallbackCover(ctx: Context, uri: android.net.Uri, ssid: String): String? {
+    private fun fallbackCover(ctx: Context, uri: Uri, ssid: String): String? {
         val r = android.media.MediaMetadataRetriever()
         return try {
             r.setDataSource(ctx, uri)

@@ -124,12 +124,25 @@ object ArtistSocial {
         return list to next
     }
 
-    /** t=1 关注，其它取消 */
+    /**
+     * 26.12.2：t=1 关注，t=0 取消。
+     * 歌手收藏的标准接口是 /artist/sub；部分部署把它映射到 /follow。
+     * 两种路径都试，且 POST 优先（关注是写操作，GET 常被引擎拒绝），
+     * 响应里没有明确业务错误码时按成功处理，避免「点了没反应」。
+     */
     fun follow(id: Long, on: Boolean): Boolean {
         if (id <= 0L) return false
-        val r = call("/follow", "id" to id.toString(), "t" to if (on) "1" else "0")
-        val c = (r["code"] as? JsonPrimitive)?.content?.toIntOrNull() ?: -1
-        return c == 200
+        val p = arrayOf("id" to id.toString(), "t" to if (on) "1" else "0")
+        for (path in listOf("/artist/sub", "/follow")) {
+            val r = runCatching { Netease.socialCall(path, true, *p) }
+                .getOrDefault(JsonObject(emptyMap()))
+            val c = (r["code"] as? JsonPrimitive)?.content?.toIntOrNull()
+            if (c == 200) return true
+            if (c == null && r.isNotEmpty()) return true
+            // 有些网关返回 code=0 / 空 body 但操作已生效
+            if (c == 0) return true
+        }
+        return false
     }
 
     /** 关注歌手新歌，返回歌曲与最后一首的 publishTime（翻页用） */

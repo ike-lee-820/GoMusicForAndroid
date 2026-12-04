@@ -1137,6 +1137,14 @@ private fun LyricsPane(
     }
 }
 
+/**
+ * 26.12.2：切句后的「延迟」是**滚动动画**的延迟启动，不是高亮动画。
+ * 两种歌词（行级 LRC / 逐字卡拉 OK）统一：检测到换句后先等 LYRIC_SCROLL_DELAY_MS，
+ * 再启动 LYRIC_SCROLL_NS 的平滑滚动；高亮按各自原有节奏（逐字即时、行级滚完才亮）。
+ */
+private const val LYRIC_SCROLL_DELAY_MS = 180L
+private const val LYRIC_SCROLL_NS = 420_000_000L
+
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
     // 所有来源（/lyric/new 的 yrc、退回的老 /lyric、本地、本地、离线）
@@ -1212,13 +1220,6 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     // 否则一次跳 250ms，几个字一起变色，看起来就是「生硬跳动」。
     val framePos = remember(w) { mutableLongStateOf(0L) }
     val userScrollUntil = remember { mutableLongStateOf(0L) }
-    /**
-     * 26.12.1：两种歌词共用的「延迟转移 + 流动感」。
-     * 切句滚动到 50% 时高亮由上一句交给下一句；高亮每转移一次就自增，
-     * 下面每行按与当前句的距离递增 100ms 依次泛起一次亮度脉冲。
-     * 逐字歌词内部的字级时间轴仍严格按帧推进，不受这里影响。
-     */
-    val flowGen = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
     LaunchedEffect(w, vm.wordLyricSsid) {
         var lastActive = -1
         // 26.11.93：新歌词的第一次迭代直接落位第一句，不用任何可能仍是
@@ -1264,9 +1265,13 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
             val a = w.activeIndex(framePos.longValue)
             // 行级歌词滚动更快一些：检测 60ms + 360ms 动画，约 420ms 到位
             val scrollNs = if (wordTiming) 520_000_000L else 360_000_000L
+            // 26.12.2：滚动时长两种歌词统一，切句后统一延迟启动滚动动画
+            val scrollNs = LYRIC_SCROLL_NS
             if (a != lastActive) {
                 lastActive = a
                 suppressed = false
+                // 逐字歌词按真实时间即时高亮；行级歌词仍等滚动完成才亮
+                if (wordTiming) displayActive.intValue = a
                 when {
                     a < 0 -> {
                         // 26.11.92：进入尾奏，不高亮任何歌词、不再滚动
@@ -1274,38 +1279,24 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                         displayActive.intValue = -1
                     }
                     !positioned -> {
-                        // 直接进入当前行，不播滚动动画；之后切句才平滑跟随
                         positioned = true
                         scrollJob?.cancel()
                         state.scrollToItem(a)
                         displayActive.intValue = a
-                        flowGen.intValue++
                     }
                     held -> {
                         suppressed = true
-                        // 用户手动滑动期间不滚动，高亮直接跟上，别停在旧句
+                        // 用户手动滑动期间不滚动，高亮直接跟上
                         displayActive.intValue = a
-                        flowGen.intValue++
                     }
                     else -> {
                         scrollJob?.cancel()
                         scrollJob = launch {
-                            var switched = false
-                            state.easeScrollToItem(a, scrollNs) { t ->
-                                // 26.12.1：动画进行到 50% 时高亮由上一句转移到下一句，
-                                // 老版行级歌词与新版逐字歌词一视同仁
-                                if (!switched && t >= 0.5f) {
-                                    switched = true
-                                    displayActive.intValue = a
-                                    flowGen.intValue++
-                                }
-                            }
-                            // 目标不可见 / 位移极小时 easeScrollToItem 会提前返回，
-                            // 兜底一次，别把高亮卡在旧句上
-                            if (!switched) {
-                                displayActive.intValue = a
-                                flowGen.intValue++
-                            }
+                            // 26.12.2：延迟只发生在滚动动画开始之前，两种歌词一致；
+                            // 期间又切句会 cancel 掉这个 job，不会叠加多个滚动
+                            delay(LYRIC_SCROLL_DELAY_MS)
+                            state.easeScrollToItem(a, scrollNs)
+                            if (!wordTiming) displayActive.intValue = a
                         }
                     }
                 }
@@ -1313,18 +1304,9 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 suppressed = false
                 scrollJob?.cancel()
                 scrollJob = launch {
-                    var switched = false
-                    state.easeScrollToItem(lastActive, scrollNs) { t ->
-                        if (!switched && t >= 0.5f) {
-                            switched = true
-                            displayActive.intValue = lastActive
-                            flowGen.intValue++
-                        }
-                    }
-                    if (!switched) {
-                        displayActive.intValue = lastActive
-                        flowGen.intValue++
-                    }
+                    delay(LYRIC_SCROLL_DELAY_MS)
+                    state.easeScrollToItem(lastActive, scrollNs)
+                    if (!wordTiming) displayActive.intValue = lastActive
                 }
             }
         }
@@ -1353,32 +1335,16 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
         itemsIndexed(w.lines) { i, line ->
             val isActive by remember(w, i) {
                 derivedStateOf {
-                    // 26.12.1：两种歌词都用「滚动到 50% 才转移」的高亮行；
-                    // 前奏 / 间奏三点仍按真实时间轴即时判定。
-                    val a = if (line.breakKind == 1) w.activeIndex(framePos.longValue)
-                    else displayActive.intValue
+                    // 逐字歌词 / 前奏间奏标记按真实时间即时判定；行级歌词
+                    // 用「滚动完成才切换」的 displayActive，做到滚到才亮。
+                    // 26.12.2：高亮不再延迟，延迟只作用于上面的滚动动画。
+                    val a = if (wordTiming || line.breakKind == 1)
+                        w.activeIndex(framePos.longValue) else displayActive.intValue
                     a == i
                 }
             }
-            // 26.12.1：从当前句开始，后一句延迟 100ms、后后一句 200ms …
-            // 依次泛起一次亮度脉冲，形成向下流动的感觉（两种歌词都参与）。
-            var flow by remember(vm.wordLyricSsid, i) { mutableFloatStateOf(0f) }
-            LaunchedEffect(flowGen.intValue) {
-                if (flowGen.intValue == 0) return@LaunchedEffect
-                val dist = i - displayActive.intValue
-                if (dist <= 0 || dist > 8) return@LaunchedEffect
-                kotlinx.coroutines.delay(dist * 100L)
-                androidx.compose.animation.core.animate(
-                    0f, 1f,
-                    animationSpec = androidx.compose.animation.core.tween(150),
-                ) { v, _ -> flow = v }
-                androidx.compose.animation.core.animate(
-                    1f, 0f,
-                    animationSpec = androidx.compose.animation.core.tween(220),
-                ) { v, _ -> flow = v }
-            }
-            val alpha = (if (isActive) 1f else 0.32f) + flow * 0.34f
-            // 26.12.1：删掉切句时当前行的左右扭动 / 缩放形变，只保留亮度变化
+            val alpha = if (isActive) 1f else 0.32f
+            // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 8.dp)
@@ -1614,8 +1580,8 @@ private fun DrawScope.drawBand(
  * 滚动式擦亮 —— 「顺」字先只亮左边的丿、再亮川、最后全字亮。时间轴严格线性。
  *
  * 26.11.79：擦亮边界从一条硬裁切边改成两侧各 14% 字宽、10 档的软过渡带，明暗
- * 不再一刀切。26.12.1 起切句不再有任何扭动形变，只靠亮度延迟转移与逐句
- * 流动脉冲表现切换；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
+ * 不再一刀切。26.12.2 起切句不再有任何扭动形变或高亮脉冲，延迟只放在
+ * 列表滚动动画上；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
  */
 @Composable
 private fun WordLineText(

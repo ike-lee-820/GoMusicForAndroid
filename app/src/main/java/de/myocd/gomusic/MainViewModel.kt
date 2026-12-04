@@ -418,6 +418,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var nmPageLoadingMore by mutableStateOf(false); private set
     /** 页头封面（歌手页用歌手自己的头像，不用专辑封面） */
     var nmPageCover by mutableStateOf<String?>(null); private set
+    /** 26.12.2：这张封面属于哪个详情页 id，避免上一页的图串到新页面 */
+    var nmPageCoverFor by mutableStateOf(0L); private set
     /** 详情页内容缓存：kind/id -> (歌曲, 专辑)，返回上层时直接复用，不再重复请求 */
     private val nmPageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<List<Song>, List<Group>>>()
     /** 页头副标题：专辑显示歌手名，歌手显示「网易云歌手」 */
@@ -1640,6 +1642,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         nmPageAlbumsHasMore = false
         // 歌手页不沿用歌曲封面：先留空，拿到歌手详情后填真实头像
         nmPageCover = if (g.nmKind == "artist") null else g.cover
+        nmPageCoverFor = g.nmId
         // 专辑页副标题显示歌手名（列表没带时稍后补）；歌手页留空
         nmPageSubtitle = if (g.nmKind == "album") g.artist else ""
         val kind = g.nmKind
@@ -1659,9 +1662,24 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            val l = withContext(Dispatchers.IO) {
-                runCatching { Netease.songsOf(kind, id, NM_PAGE_SIZE, 0) }.getOrDefault(emptyList())
+            // 26.12.2：歌曲 / 头像 / 专辑列表三个请求并行，不再等歌曲回来才发后两个
+            val bundle = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val songs = async {
+                        runCatching { Netease.songsOf(kind, id, NM_PAGE_SIZE, 0) }
+                            .getOrDefault(emptyList())
+                    }
+                    val detail = if (kind == "artist") async {
+                        runCatching { Netease.artistDetail(id) }.getOrNull()
+                    } else null
+                    val albums = if (kind == "artist") async {
+                        runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, 0) }
+                            .getOrDefault(emptyList())
+                    } else null
+                    Triple(songs.await(), detail?.await(), albums?.await())
+                }
             }
+            val l = bundle.first
             keepNetease(l)
             nmPageSongs = l
             nmPageSongOffset = NM_PAGE_SIZE
@@ -1669,8 +1687,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             nmPageLoading = false
             if (kind != "artist") {
                 nmPageCache[ck] = l to emptyList()
-                // 专辑页副标题显示歌手名；列表里没带歌手时，单独取一次详情。
-                // 榜单（playlist）的副标题是更新频率，不需要补，也不该去调 /album
                 if (kind == "album" && nmPageSubtitle.isBlank()) {
                     launch {
                         val a = withContext(Dispatchers.IO) {
@@ -1679,26 +1695,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         if (!a.isNullOrBlank()) nmPageSubtitle = a
                     }
                 }
-            }
-            // 歌手：并行取头像与专辑列表
-            if (kind == "artist") {
-                launch {
-                    val d = withContext(Dispatchers.IO) {
-                        runCatching { Netease.artistDetail(id) }.getOrNull()
-                    }
-                    // 用歌手自己的头像，避免误用专辑封面
-                    if (d?.cover != null) nmPageCover = d.cover
-                }
-                launch {
-                    val al = withContext(Dispatchers.IO) {
-                        runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, 0) }.getOrDefault(emptyList())
-                    }
-                    nmPageAlbums = al
-                    nmPageAlbumOffset = NM_PAGE_SIZE
-                    nmPageAlbumsHasMore = al.size >= NM_PAGE_SIZE
-                    nmPageAlbumsLoading = false
-                    nmPageCache[ck] = nmPageSongs to al
-                }
+            } else {
+                val d = bundle.second
+                if (d?.cover != null && nmPageCoverFor == id) nmPageCover = d.cover
+                val al = bundle.third.orEmpty()
+                nmPageAlbums = al
+                nmPageAlbumOffset = NM_PAGE_SIZE
+                nmPageAlbumsHasMore = al.size >= NM_PAGE_SIZE
+                nmPageAlbumsLoading = false
+                nmPageCache[ck] = l to al
             }
         }
     }
@@ -1764,6 +1769,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         nmPageSongOffset = 0
         nmPageAlbumOffset = 0
         nmPageCover = null
+        nmPageCoverFor = 0L
         nmPageSubtitle = ""
     }
 
@@ -1975,14 +1981,87 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun toggleFollowArtist(id: Long) {
         if (id <= 0L) { toast("无法关注：没有歌手 id"); return }
-        if (prefs.nmCookie.isBlank()) { toast("请先登录网易云"); return }
+        if (!nmLogged) { toast("请先登录网易云"); return }
         val on = id !in artistFollowed
+        // 26.12.2：星标先即时响应（乐观更新），请求失败再回滚
+        artistFollowed = if (on) artistFollowed + id else artistFollowed - id
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) { ArtistSocial.follow(id, on) }
             if (ok) {
-                artistFollowed = if (on) artistFollowed + id else artistFollowed - id
                 toast(if (on) "已关注" else "取消关注")
-            } else toast(if (on) "关注失败，请检查登录态" else "取消关注失败")
+            } else {
+                artistFollowed = if (on) artistFollowed - id else artistFollowed + id
+                toast(if (on) "关注失败，请检查登录态" else "取消关注失败")
+            }
+        }
+    }
+
+    /** 26.12.2：本地歌手页没有网易云 id 时按名字补一个，让星标也能关注 */
+    private val artistIdByName = HashMap<String, Long>()
+
+    fun toggleFollowArtistByName(name: String) {
+        if (name.isBlank()) { toast("无法关注：没有歌手 id"); return }
+        val cached = artistIdByName[name]
+        if (cached != null) { toggleFollowArtist(cached); return }
+        viewModelScope.launch {
+            val id = withContext(Dispatchers.IO) {
+                runCatching {
+                    Netease.searchArtists(name, 1).firstOrNull()?.nmId?.takeIf { it > 0 } ?: 0L
+                }.getOrDefault(0L)
+            }
+            if (id > 0L) {
+                artistIdByName[name] = id
+                toggleFollowArtist(id)
+            } else toast("无法关注：没有歌手 id")
+        }
+    }
+
+    /**
+     * 26.12.2：歌手页一次性并行补齐「简介 / 关注状态 / 相似歌手」。
+     * 之前 loadIntro + loadArtistSocial 各自串行发 5~6 个请求，页面要等很久；
+     * 现在三个请求并发，并按歌手 id 缓存，再进同一页直接复用。
+     */
+    private data class ArtistPageData(
+        val desc: String,
+        val followed: Boolean,
+        val similar: List<ArtistSocial.ArtistBrief>,
+    )
+    private val artistPageCache = HashMap<Long, ArtistPageData>()
+
+    fun loadArtistPage(id: Long, name: String, cover: String?) {
+        if (id <= 0L) return
+        artistSocialFor = id
+        val hit = artistPageCache[id]
+        if (hit != null) {
+            artistSimilar = hit.similar
+            if (hit.followed) artistFollowed = artistFollowed + id
+            intro = IntroState(kind = "artist", id = id, title = name, cover = cover,
+                desc = hit.desc, brief = hit.desc, descOk = hit.desc.isNotBlank())
+            return
+        }
+        artistSimilar = emptyList()
+        intro = IntroState(kind = "artist", id = id, title = name, cover = cover,
+            descLoading = true, detailLoading = true)
+        viewModelScope.launch {
+            val (desc, dyn, sim) = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val a = async {
+                        runCatching { Netease.artistDesc(id).brief }.getOrDefault("")
+                    }
+                    val b = async {
+                        runCatching { ArtistSocial.dynamic(id) }.getOrNull()
+                    }
+                    val c = async {
+                        runCatching { ArtistSocial.similar(id) }.getOrDefault(emptyList())
+                    }
+                    Triple(a.await(), b.await(), c.await())
+                }
+            }
+            artistSimilar = sim
+            if (dyn?.followed == true) artistFollowed = artistFollowed + id
+            intro = IntroState(kind = "artist", id = id, title = name, cover = cover,
+                desc = desc, brief = desc, descOk = desc.isNotBlank())
+            artistPageCache[id] = ArtistPageData(desc, dyn?.followed == true, sim)
         }
     }
 
@@ -2010,6 +2089,27 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             librarySelected = librarySelected.intersect(ids)
             libraryBusy = false
         }
+    }
+
+    /**
+     * 26.12.2：资料库「导入本地音频」。
+     * 文件选择器返回的 content Uri 需要持久化读授权，否则重启后失效；
+     * 存进 Prefs 后由 LocalLibrary.scan 的第三路汇总，MediaStore 没索引的也能进资料库。
+     */
+    fun importLocalAudio(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val keep = prefs.libraryUris.toMutableSet()
+        uris.forEach { u ->
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(
+                    u, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            keep.add(u.toString())
+        }
+        prefs.libraryUris = keep
+        scanLibrary()
+        toast("已导入 ${uris.size} 个音频")
     }
 
     /** 注册系统媒体库监听：新增 / 删除 / 下载完成后实时刷新资料库 */

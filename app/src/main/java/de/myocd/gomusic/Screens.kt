@@ -3379,9 +3379,10 @@ fun SettingsSheet(vm: MainViewModel) {
     // 打开设置页时读一次当前状态（从系统电池设置返回由 Activity 的 onResume 负责刷新）
     LaunchedEffect(Unit) { vm.refreshBatteryExempt() }
     GoSheet({ vm.showSettings = false }, "设置") {
+        // 26.12.2：设置页背景与顶部标题栏同色（go.surface），不再用分组灰/播放器黑
         Column(
             Modifier.verticalScroll(rememberScrollState())
-                .background(go.playerBg)
+                .background(go.surface)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
             // ---------- 外观（26.11.42） ----------

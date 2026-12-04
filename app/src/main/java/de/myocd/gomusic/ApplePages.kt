@@ -3,12 +3,15 @@ package de.myocd.gomusic
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +33,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Shuffle
@@ -42,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +62,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -75,14 +84,17 @@ fun AppleAlbumPage(vm: MainViewModel, s: Screen.Album) {
     val list = remember(vm.songs, vm.snapshots, vm.queueSongs, s) {
         vm.songsForGroup(s.artist, s.album)
     }
-    val cover = list.firstNotNullOfOrNull { it.coverUrl }
+    // 26.12.2：封面用专辑分组自己的图，简介只认本专辑，避免串到上一页
+    val cover = vm.albumGroupList.firstOrNull { it.title == s.album }?.cover
+        ?: list.firstNotNullOfOrNull { it.coverUrl }
+    val intro = vm.intro?.takeIf { it.kind == "album" && it.title == s.album }?.desc.orEmpty()
     AppleAlbumBody(
         vm = vm,
         title = s.album.ifBlank { "未知专辑" },
         artist = s.artist,
         cover = cover,
         songs = list,
-        intro = vm.intro?.desc.orEmpty(),
+        intro = intro,
         onArtist = { vm.stack.add(Screen.Artist(s.artist)) },
         onIntroPage = { vm.openLocalAlbumIntro(s.artist, s.album, cover, list) },
         menuExtra = { dismiss ->
@@ -102,7 +114,9 @@ fun AppleArtistPage(vm: MainViewModel, s: Screen.Artist) {
     val list = remember(vm.songs, vm.snapshots, vm.queueSongs, s) { vm.songsForGroup(s.name) }
     val albums = remember(list) { vm.albums(list) }
     val info = vm.artistInfo[s.name]
-    val img = info?.image?.takeIf { it.isNotBlank() } ?: list.firstNotNullOfOrNull { it.coverUrl }
+    val img = info?.image?.takeIf { it.isNotBlank() }
+        ?: list.firstOrNull { it.artist.contains(s.name, true) }?.coverUrl
+        ?: list.firstNotNullOfOrNull { it.coverUrl }
     val artistId = list.firstNotNullOfOrNull { it.nmArtistId.takeIf { v -> v > 0 } } ?: 0L
     LaunchedEffect(artistId) { if (artistId > 0) vm.loadArtistSocial(artistId) }
     AppleArtistBody(
@@ -121,13 +135,14 @@ fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
     LaunchedEffect(s.kind, s.id) {
         vm.ensureNmPage(s)
         if (s.kind == "artist") {
-            vm.loadArtistSocial(s.id)
-            vm.loadIntro(Screen.ArtistIntro(s.id, s.title, s.cover))
+            // 26.12.2：简介 / 关注 / 相似歌手一次并行拉取并缓存，取代两个串行入口
+            vm.loadArtistPage(s.id, s.title, s.cover)
         } else if (s.kind == "album") {
             vm.loadIntro(Screen.AlbumIntro(s.id, s.title, s.cover, s.artist))
         }
     }
-    val cover = vm.nmPageCover ?: s.cover
+    // 26.12.2：只认属于当前 id 的封面，避免上一页的图串到新页面
+    val cover = (vm.nmPageCover.takeIf { vm.nmPageCoverFor == s.id } ?: s.cover)
     val songs = vm.nmPageSongs
     if (s.kind != "artist" && s.kind != "album") {
         // 歌单页不在本次改版范围内，保留原来的列表样式
@@ -137,7 +152,8 @@ fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
     if (s.kind == "artist") {
         AppleArtistBody(
             vm = vm, name = s.title, cover = cover, songs = songs,
-            albums = vm.nmPageAlbums, intro = vm.intro?.desc.orEmpty(),
+            albums = vm.nmPageAlbums,
+            intro = vm.intro?.takeIf { it.kind == "artist" && it.id == s.id }?.desc.orEmpty(),
             artistId = s.id,
             onAlbum = { g -> vm.openNmGroup(g) },
             onArtistDetail = { vm.openArtistIntro(s.id, s.title, cover) },
@@ -147,12 +163,16 @@ fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
     } else {
         AppleAlbumBody(
             vm = vm, title = s.title, artist = vm.nmPageSubtitle, cover = cover,
-            songs = songs, intro = vm.intro?.desc.orEmpty(),
+            songs = songs,
+            intro = vm.intro?.takeIf { it.kind == "album" && it.id == s.id }?.desc.orEmpty(),
             onArtist = {
+                val an = vm.nmPageSubtitle
+                // 26.12.2：按歌手名匹配 id，别随手抓到合唱里别的歌手
                 val aid = songs.firstNotNullOfOrNull {
+                    it.nmArtistId.takeIf { v -> v > 0 && it.artist.contains(an, true) }
+                } ?: songs.firstNotNullOfOrNull {
                     it.nmArtistId.takeIf { v -> v > 0 }
                 } ?: 0L
-                val an = vm.nmPageSubtitle
                 if (aid > 0) vm.openNmGroup(
                     Group(an, "", cover, emptyList(), source = SRC_NETEASE,
                         nmId = aid, nmKind = "artist")
@@ -185,8 +205,11 @@ private fun AppleAlbumBody(
 ) {
     val go = LocalGo.current
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
+    // 26.12.2：点封面 = 看大图，长按 = 保存，简介只走「更多 / 菜单」
+    var showCover by remember { mutableStateOf(false) }
     val w = minOf(LocalConfiguration.current.screenWidthDp * 0.74f, 320f).dp
 
     Column(Modifier.fillMaxSize()) {
@@ -211,17 +234,18 @@ private fun AppleAlbumBody(
                     Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // 长按大图自动下载最清晰版本
                     Cover(
                         cover,
                         Modifier.size(w).aspectRatio(1f).clip(RoundedCornerShape(12.dp))
                             .combinedClickable(
-                                onClick = { showIntro = true },
+                                onClick = { showCover = true },
                                 onLongClick = {
-                                    vm.toast(
-                                        if (saveHdCover(ctx, cover, title)) "已保存高清封面"
-                                        else "没有可用的封面原图"
-                                    )
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            saveHdCover(ctx, cover, title)
+                                        }
+                                        vm.toast(if (ok) "已保存高清封面" else "没有可用的封面原图")
+                                    }
                                 },
                             ),
                         12.dp, hd = true,
@@ -240,7 +264,7 @@ private fun AppleAlbumBody(
                             Txt(intro, 13, color = go.muted, maxLines = 2,
                                 modifier = Modifier.weight(1f))
                             Spacer(Modifier.width(8.dp))
-                            Txt("更多", 13, color = go.on, weight = FontWeight.Bold,
+                            Txt("更多", 13, color = go.primary, weight = FontWeight.Bold,
                                 modifier = Modifier.clickable { showIntro = true })
                         }
                     }
@@ -268,6 +292,9 @@ private fun AppleAlbumBody(
     }
     if (showIntro) {
         IntroDialog(title, intro.ifBlank { "暂无简介" }, onIntroPage) { showIntro = false }
+    }
+    if (showCover) {
+        CoverViewer(cover, title, vm) { showCover = false }
     }
 }
 
@@ -315,18 +342,26 @@ private fun AppleArtistBody(
 ) {
     val go = LocalGo.current
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
-    val followed = artistId in vm.artistFollowed
+    var showCover by remember { mutableStateOf(false) }
+    // 26.12.2：热门歌曲默认 20 首，可展开全部
+    var showAllSongs by remember { mutableStateOf(false) }
+    val topSongs = if (showAllSongs) songs else songs.take(20)
+    val followed = artistId > 0L && artistId in vm.artistFollowed
 
     Column(Modifier.fillMaxSize()) {
         TopBar(vm, trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // 星标 = 关注该歌手
                 IconBtn(
                     if (followed) Icons.Filled.Star else Icons.Outlined.Star,
                     if (followed) "取消关注" else "关注歌手",
-                ) { vm.toggleFollowArtist(artistId) }
+                ) {
+                    // 26.12.2：本地歌手没有 id 时按名字补一个，点击一定有效
+                    if (artistId > 0L) vm.toggleFollowArtist(artistId)
+                    else vm.toggleFollowArtistByName(name)
+                }
                 Box {
                     IconBtn(Icons.Outlined.MoreVert, "更多") { menu = true }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -346,17 +381,19 @@ private fun AppleArtistBody(
                 Box(
                     Modifier.fillMaxWidth().height(280.dp)
                         .combinedClickable(
-                            onClick = { showIntro = true },
+                            onClick = { showCover = true },
                             onLongClick = {
-                                vm.toast(
-                                    if (saveHdCover(ctx, cover, name)) "已保存高清封面"
-                                    else "没有可用的封面原图"
-                                )
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        saveHdCover(ctx, cover, name)
+                                    }
+                                    vm.toast(if (ok) "已保存高清封面" else "没有可用的封面原图")
+                                }
                             },
                         ),
                 ) {
                     AsyncImage(
-                        model = cover?.let { hdCoverUrl(it, 1500) },
+                        model = cover?.let { hdCoverUrl(it, 1500) } ?: cover,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -389,8 +426,18 @@ private fun AppleArtistBody(
             // Top Songs
             if (songs.isNotEmpty()) {
                 item { AppleSectionTitle("热门歌曲") }
-                itemsIndexed(songs.take(5), key = { _, s -> "top${s.ssid}" }) { i, song ->
+                itemsIndexed(topSongs, key = { _, s -> "top${s.ssid}" }) { i, song ->
                     AppleNumberedSong(vm, i + 1, song, songs)
+                }
+                if (songs.size > 20) {
+                    item {
+                        Txt(
+                            if (showAllSongs) "收起" else "显示全部 ${songs.size} 首",
+                            13, color = go.primary, weight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                                .clickable { showAllSongs = !showAllSongs },
+                        )
+                    }
                 }
             }
             // Essential Albums / Albums
@@ -463,6 +510,9 @@ private fun AppleArtistBody(
     if (showIntro) {
         IntroDialog(name, intro.ifBlank { "暂无简介" }, onArtistDetail) { showIntro = false }
     }
+    if (showCover) {
+        CoverViewer(cover, name, vm) { showCover = false }
+    }
 }
 
 @Composable
@@ -488,36 +538,118 @@ private fun AppleMenuItem(text: String, onClick: () -> Unit) {
 @Composable
 private fun IntroDialog(title: String, body: String, onFull: () -> Unit, onClose: () -> Unit) {
     val go = LocalGo.current
+    // 26.12.2：可滑动的卡片式弹窗（原来一段纯文字 + 两个挤在一起的小按钮）
     Dialog(onDismissRequest = onClose) {
         Column(
-            Modifier.clip(RoundedCornerShape(18.dp)).background(go.surface)
-                .padding(20.dp),
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(go.surface)
+                .padding(horizontal = 22.dp, vertical = 18.dp),
         ) {
-            Txt(title, 18, weight = FontWeight.Bold)
-            Spacer(Modifier.height(12.dp))
-            Txt(body, 14, color = go.on)
+            Box(
+                Modifier.width(38.dp).height(4.dp).clip(RoundedCornerShape(2.dp))
+                    .background(go.muted.copy(alpha = 0.35f))
+                    .align(Alignment.CenterHorizontally),
+            )
             Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GoButton("关闭") { onClose() }
-                GoButton("查看完整简介", primary = true) { onClose(); onFull() }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt(title, 19, Modifier.weight(1f), weight = FontWeight.Bold, maxLines = 2)
+                IconBtn(Icons.Outlined.Close, "关闭", size = 32.dp) { onClose() }
+            }
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Txt(body, 15, color = go.on)
+            }
+            Spacer(Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                IntroButton("关闭", false, Modifier.weight(1f)) { onClose() }
+                IntroButton("查看完整简介", true, Modifier.weight(1f)) { onClose(); onFull() }
             }
         }
     }
 }
 
-/** 长按大图：去掉缩略参数取最清晰原图，存到 Download/GoMusic/封面/ */
+/** 26.12.2：点封面看大图，长按之外的保存入口也放这里 */
+@Composable
+private fun CoverViewer(
+    url: String?,
+    name: String,
+    vm: MainViewModel,
+    onClose: () -> Unit,
+) {
+    val go = LocalGo.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Dialog(onDismissRequest = onClose) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                .background(go.surface).padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            AsyncImage(
+                model = url?.let { hdCoverUrl(it, 2000) } ?: url,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                    .clip(RoundedCornerShape(16.dp)).background(go.surfaceHi),
+            )
+            Spacer(Modifier.height(14.dp))
+            Txt(name, 15, weight = FontWeight.SemiBold, maxLines = 1)
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                IntroButton("关闭", false, Modifier.weight(1f)) { onClose() }
+                IntroButton("保存图片", true, Modifier.weight(1f)) {
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) { saveHdCover(ctx, url, name) }
+                        vm.toast(if (ok) "已保存高清封面" else "没有可用的封面原图")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IntroButton(
+    text: String,
+    primary: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val go = LocalGo.current
+    Box(
+        modifier.clip(RoundedCornerShape(12.dp))
+            .background(if (primary) go.primary else go.surfaceHi)
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Txt(text, 14, color = if (primary) OnPrimary else go.on,
+            weight = FontWeight.SemiBold)
+    }
+}
+
+/**
+ * 26.12.2：长按大图 / 大图弹窗保存封面。
+ *
+ * 必须在 IO 线程调用（Http.fetch 是同步网络请求，之前在主线程被
+ * NetworkOnMainThreadException 吞掉 → 永远提示「没有可用的封面原图」）。
+ * http 图先按原地址取、失败再试去缩略参数的高清版；content:// / file:// /
+ * 本地路径直接读字节，不再只认 http。
+ */
 fun saveHdCover(ctx: Context, url: String?, name: String): Boolean = runCatching {
-    val u = url?.takeIf { it.startsWith("http") }?.let { hdCoverUrl(it, 3000) }
-        ?: return false
-    val buf = ByteArrayOutputStream()
-    Http.fetch(u, buf, null)
-    val bytes = buf.toByteArray()
+    val bytes = readCoverBytes(ctx, url) ?: return false
     if (bytes.isEmpty()) return false
-    val safe = name.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").take(60).ifBlank { "cover" }
+    val safe = name.replace(Regex("[\\/:*?\"<>|\n\r\t]"), "_").take(60).ifBlank { "cover" }
+    val mime = SongTags.imageMime(bytes).ifBlank { "image/jpeg" }
+    val ext = if (mime.contains("png")) "png" else "jpg"
     if (Build.VERSION.SDK_INT >= 29) {
         val cv = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, "$safe.jpg")
-            put(MediaStore.Downloads.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Downloads.DISPLAY_NAME, "$safe.$ext")
+            put(MediaStore.Downloads.MIME_TYPE, mime)
             put(MediaStore.Downloads.RELATIVE_PATH, "Download/GoMusic/封面")
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
@@ -534,10 +666,38 @@ fun saveHdCover(ctx: Context, url: String?, name: String): Boolean = runCatching
             "GoMusic/封面",
         )
         if (!dir.exists()) dir.mkdirs()
-        FileOutputStream(File(dir, "$safe.jpg")).use { it.write(bytes) }
+        FileOutputStream(File(dir, "$safe.$ext")).use { it.write(bytes) }
     }
     true
 }.getOrDefault(false)
+
+private fun readCoverBytes(ctx: Context, url: String?): ByteArray? {
+    if (url.isNullOrBlank()) return null
+    if (url.startsWith("http")) {
+        val candidates = listOfNotNull(url, hdCoverUrl(url, 3000)).distinct()
+        for (u in candidates) {
+            val b = runCatching {
+                val buf = ByteArrayOutputStream()
+                Http.fetch(u, buf, null)
+                buf.toByteArray().takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            if (b != null) return b
+        }
+        return null
+    }
+    val uri = when {
+        url.startsWith("content://") || url.startsWith("file://") || url.startsWith("data:") ->
+            Uri.parse(url)
+        else -> Uri.fromFile(File(url))
+    }
+    if (url.startsWith("data:")) return null
+    return runCatching {
+        ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: if (uri.scheme == null || uri.scheme == "file")
+                File(uri.path.orEmpty()).takeIf { it.exists() }?.readBytes()
+            else null
+    }.getOrNull()
+}
 
 /** 26.11.101：设置页图三风格 —— 红色分组小标题 + 0.5pt 分隔线 */
 @Composable

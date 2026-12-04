@@ -449,6 +449,13 @@ class Prefs(ctx: Context) {
         )
     }.getOrDefault(emptyList())
 
+    // ---------- 26.12.2：用户手动导入的本地音频（SAF Uri，重启后仍有效） ----------
+
+    /** 手动导入的音频 Uri；导入时已 takePersistableUriPermission */
+    var libraryUris: Set<String>
+        get() = sp.getStringSet("library_uris_v1", emptySet()) ?: emptySet()
+        set(v) { sp.edit().putStringSet("library_uris_v1", v).apply() }
+
     fun putChatListCache(list: List<CachedConversation>) {
         sp.edit().putString(
             "chat_list_cache",

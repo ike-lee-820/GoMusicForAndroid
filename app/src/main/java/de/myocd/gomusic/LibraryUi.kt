@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package de.myocd.gomusic
 
 import androidx.activity.compose.rememberLauncherForActivityResult

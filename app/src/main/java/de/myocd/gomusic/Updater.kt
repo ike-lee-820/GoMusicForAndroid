@@ -253,11 +253,65 @@ object Updater {
     fun downloadUrl(info: Info): String =
         if (info.url.isNotBlank()) PROXY + info.url else info.page
 
+    /** 探测结果：地址、总大小、是否支持 Range、响应耗时 */
+    private data class Probe(val url: String, val total: Long, val range: Boolean, val ms: Long)
+
+    /**
+     * 26.12.6：并发探测所有候选的 Range 支持与真实大小。
+     *
+     * 以前是「先试加速、不行再试直连」串行，慢节点只要不报错就会一直占着，
+     * 用户看到的就是「更新下载太慢」。现在所有候选一起发 1 字节的
+     * Range 请求，谁先回、谁支持分段都记下来，下载时轮流用。
+     */
+    private fun probeAll(urls: List<String>): List<Probe> {
+        if (urls.isEmpty()) return emptyList()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(urls.size, 6))
+        val cs = java.util.concurrent.ExecutorCompletionService<Probe?>(pool)
+        val futures = urls.map { u ->
+            cs.submit(java.util.concurrent.Callable<Probe?> {
+                val t0 = System.currentTimeMillis()
+                try {
+                    val req = Request.Builder().url(u).header("Range", "bytes=0-0").get().build()
+                    client.newCall(req).execute().use { r ->
+                        val ct = r.header("Content-Type").orEmpty()
+                        if (!r.isSuccessful || ct.contains("text/html", true) ||
+                            ct.contains("text/plain", true)
+                        ) return@use null
+                        val cr = r.header("Content-Range")
+                        val total = cr?.substringAfterLast('/')?.toLongOrNull()
+                            ?: r.body?.contentLength()?.takeIf { it > 0 }
+                            ?: return@use null
+                        Probe(u, total, r.code == 206 && cr != null,
+                            System.currentTimeMillis() - t0)
+                    }
+                } catch (e: Exception) {
+                    NmLog.note("更新探测异常 ${e.message}：$u")
+                    null
+                }
+            })
+        }
+        val out = ArrayList<Probe>()
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        for (i in urls.indices) {
+            val left = deadline - System.nanoTime()
+            if (left <= 0) break
+            val f = cs.poll(left, java.util.concurrent.TimeUnit.NANOSECONDS) ?: break
+            runCatching { f.get() }.getOrNull()?.let { out += it }
+        }
+        futures.forEach { it.cancel(true) }
+        pool.shutdownNow()
+        return out.distinctBy { it.url }.sortedBy { it.ms }
+    }
+
     /**
      * 下载 APK 到应用私有目录，返回本地文件。
      *
-     * [onProgress] 回调 已下载字节 / 总字节。失败返回 null。
-     * 先试加速地址，拿不到再回退原始直连。
+     * 26.12.6：**多源竞速 + 分块并发 + 断点续传**。
+     *  ① 所有候选（加速 + 直连）并发探测，按响应速度排序；
+     *  ② 总大小切成 3~6 块，块轮流走不同源，多条连接叠加带宽；
+     *  ③ 每块独立重试与换源，失败的块不拖累已完成的块；
+     *  ④ .part + .idx 记录已完成块，下次同版本接着下，不再从头来。
+     * 服务端不支持 Range 时退回单连接，仍按竞速结果选最快源。
      */
     fun downloadApk(
         info: Info,
@@ -268,50 +322,186 @@ object Updater {
         val urls = apkUrls(info).flatMap { listOf(PROXY + it, it) }.distinct()
         if (urls.isEmpty()) return null
         if (!dir.exists()) dir.mkdirs()
+        val out = java.io.File(dir, "GoMusic-${info.latest}.apk")
+        val part = java.io.File(dir, "GoMusic-${info.latest}.apk.part")
+        val idx = java.io.File(dir, "GoMusic-${info.latest}.apk.idx")
+        val probes = probeAll(urls)
+        if (probes.isEmpty()) {
+            NmLog.note("更新下载：没有可用源")
+            return null
+        }
+        // 进度回调多线程并发触发，这里统一节流到 100ms，最后一定补一次
+        val lastEmit = java.util.concurrent.atomic.AtomicLong(0L)
+        fun emit(done: Long, total: Long) {
+            val now = System.currentTimeMillis()
+            if (done < total && now - lastEmit.get() < 100) return
+            lastEmit.set(now)
+            onProgress(done, total)
+        }
+        val total = probes.first().total.takeIf { it > 0 } ?: info.size
+        val rangeSources = probes.filter { it.range }
+        if (total <= 0L || rangeSources.isEmpty()) {
+            return singleDownload(probes.map { it.url }, out, part, idx, total) { d, t -> emit(d, t) }
+        }
+
+        val parts = minOf(6, maxOf(3, (total / (8L * 1024 * 1024)).toInt()))
+        val partsL = parts.toLong()
+        val chunk = (total + partsL - 1) / partsL
+        val done = java.util.concurrent.atomic.AtomicLong(0L)
+        val flags = BooleanArray(parts)
+        // 断点：索引里的版本 / 大小 / 分块数全对上，才复用已完成的块
+        val restored = runCatching {
+            val v = idx.readText().trim().split("|")
+            if (v.size == 5 && v[0] == "1" && v[1].toLong() == total &&
+                v[2].toInt() == parts && v[3].toLong() == chunk &&
+                v[4].length == parts && part.length() == total
+            ) {
+                v[4].forEachIndexed { k, c -> if (c == '1') flags[k] = true }
+                val bytes = (0 until parts).sumOf { k ->
+                    if (flags[k]) minOf(chunk, total - k.toLong() * chunk) else 0L
+                }
+                done.set(bytes)
+                bytes > 0L
+            } else false
+        }.getOrDefault(false)
+        if (!restored || part.length() != total) {
+            idx.delete()
+            java.io.RandomAccessFile(part, "rw").use { it.setLength(total) }
+            done.set(0L)
+            flags.fill(false)
+        }
+        emit(done.get(), total)
+        fun saveIdx() {
+            synchronized(idx) {
+                runCatching {
+                    val f = java.io.File(idx.absolutePath + ".tmp")
+                    f.writeText("1|$total|$parts|$chunk|" +
+                        flags.joinToString("") { if (it) "1" else "0" })
+                    if (!f.renameTo(idx)) idx.writeText(f.readText())
+                }
+            }
+        }
+
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(parts)
+        val lock = Any()
+        val futures = (0 until parts).filterNot { flags[it] }.map { k ->
+            pool.submit(java.util.concurrent.Callable<Boolean> {
+                val start = k.toLong() * chunk
+                val end = minOf(total - 1, (k + 1).toLong() * chunk - 1)
+                val len = end - start + 1
+                // 块按 k 轮转起点，不同块优先走不同源
+                val order = rangeSources.indices.map { j -> rangeSources[(j + k) % rangeSources.size] }
+                for (src in order) {
+                    var contributed = 0L
+                    try {
+                        val req = Request.Builder().url(src.url)
+                            .header("Range", "bytes=$start-$end").get().build()
+                        client.newCall(req).execute().use { r ->
+                            if (r.code != 206) throw IllegalStateException("HTTP ${r.code}")
+                            val ct = r.header("Content-Type").orEmpty()
+                            if (ct.contains("text/html", true)) throw IllegalStateException("html")
+                            val body = r.body ?: throw IllegalStateException("empty body")
+                            java.io.RandomAccessFile(part, "rw").use { raf ->
+                                raf.seek(start)
+                                val buf = ByteArray(256 * 1024)
+                                var got = 0L
+                                body.byteStream().use { input ->
+                                    while (got < len) {
+                                        val n = input.read(buf)
+                                        if (n <= 0) break
+                                        val w = minOf(n.toLong(), len - got).toInt()
+                                        raf.write(buf, 0, w)
+                                        got += w
+                                        contributed += w
+                                        emit(done.addAndGet(w.toLong()), total)
+                                    }
+                                }
+                            }
+                            if (got != len) throw IllegalStateException("short $got/$len")
+                        }
+                        synchronized(lock) { flags[k] = true }
+                        saveIdx()
+                        NmLog.note("更新分块 $k 完成：$len 字节 @ ${src.url}")
+                        return@Callable true
+                    } catch (e: Exception) {
+                        NmLog.note("更新分块 $k 失败（${e.message}），换源重试")
+                        // 只扣掉这一块本次写进去的字节，不动其它块的进度
+                        if (contributed > 0L) done.addAndGet(-contributed)
+                    }
+                }
+                false
+            })
+        }
+        val ok = runCatching { futures.all { it.get() } }.getOrDefault(false)
+        pool.shutdownNow()
+        if (!ok) {
+            NmLog.note("更新下载未全部完成，保留 .part 供下次续传")
+            return null
+        }
+        emit(total, total)
+        if (!looksLikeApk(part) || (info.size > 0L && part.length() < info.size / 2)) {
+            NmLog.note("下载内容不是 APK（字节=${part.length()}）")
+            part.delete(); idx.delete()
+            return null
+        }
+        if (out.exists()) out.delete()
+        val moved = part.renameTo(out) || runCatching {
+            out.outputStream().use { os -> part.inputStream().use { it.copyTo(os) } }
+            part.delete(); true
+        }.getOrDefault(false)
+        idx.delete()
+        if (!moved) return null
+        NmLog.note("APK 下载完成：${out.absolutePath}（${out.length()} 字节）")
+        return out
+    }
+
+    /** 不支持 Range 时的兜底：按竞速顺序单连接下载，支持已下载部分续传 */
+    private fun singleDownload(
+        urls: List<String>,
+        out: java.io.File,
+        part: java.io.File,
+        idx: java.io.File,
+        total: Long,
+        emit: (Long, Long) -> Unit,
+    ): java.io.File? {
+        idx.delete()
         for (u in urls) {
-            NmLog.note("开始下载 APK：$u")
-            val out = java.io.File(dir, "GoMusic-${info.latest}.apk")
-            if (out.exists()) out.delete()
-            var ok = false
+            val resume = if (part.exists()) part.length() else 0L
+            if (resume > 0L && total > 0L && resume >= total) break
             try {
-                val req = Request.Builder().url(u).build()
-                client.newCall(req).execute().use { r ->
-                    if (!r.isSuccessful) {
-                        NmLog.note("APK 下载失败 HTTP ${r.code}：$u")
-                        return@use
-                    }
+                val b = Request.Builder().url(u)
+                if (resume > 0L) b.header("Range", "bytes=$resume-")
+                client.newCall(b.get().build()).execute().use { r ->
+                    if (!r.isSuccessful) return@use
                     val ct = r.header("Content-Type").orEmpty()
-                    if (ct.contains("text/html", true) || ct.contains("text/plain", true)) {
-                        NmLog.note("APK 下载拿到网页 Content-Type=$ct，跳过：$u")
-                        return@use
-                    }
+                    if (ct.contains("text/html", true)) return@use
                     val body = r.body ?: return@use
-                    val total = body.contentLength()
-                    body.byteStream().use { input ->
-                        out.outputStream().use { os ->
-                            val buf = ByteArray(64 * 1024)
-                            var done = 0L
+                    val t = if (r.code == 206 && total > 0L) total else
+                        resume + body.contentLength().coerceAtLeast(0L)
+                    java.io.FileOutputStream(part, resume > 0L && r.code == 206).use { os ->
+                        val buf = ByteArray(256 * 1024)
+                        var done = resume
+                        body.byteStream().use { input ->
                             while (true) {
                                 val n = input.read(buf)
                                 if (n <= 0) break
                                 os.write(buf, 0, n)
                                 done += n
-                                onProgress(done, total)
+                                emit(done, t)
                             }
                         }
                     }
                 }
-                ok = looksLikeApk(out) &&
-                    (info.size <= 0L || out.length() >= info.size / 2)
-                if (!ok) NmLog.note("下载内容不是 APK（字节=${out.length()}），跳过：$u")
+                if (looksLikeApk(part)) {
+                    if (out.exists()) out.delete()
+                    if (part.renameTo(out)) {
+                        NmLog.note("APK 单连接下载完成：$u")
+                        return out
+                    }
+                }
             } catch (e: Exception) {
-                NmLog.note("APK 下载异常 ${e.message}：$u")
+                NmLog.note("APK 单连接下载异常 ${e.message}：$u")
             }
-            if (ok) {
-                NmLog.note("APK 下载完成：${out.absolutePath}（${out.length()} 字节）")
-                return out
-            }
-            out.delete()
         }
         return null
     }

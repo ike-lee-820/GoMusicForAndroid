@@ -1138,6 +1138,19 @@ private fun LyricsPane(
 }
 
 /**
+ * 26.12.6：把 26.12.5 磨得太「整齐」的层次找回来。
+ *
+ * 26.12.5 消灭了硬感，但所有行都用同一个 8dp 钟形波、波峰 420ms 又长，
+ * 每行几乎同时起落，逐句 50ms 的接力被抹成一条匀速直线 —— 用户反馈
+ * 「太整齐了没有层次感」。现在：
+ *  ① 波纹幅度 8dp → 20dp，且按与当前句的距离做纵深衰减（近处动得多、
+ *     远处动得少），不再整齐划一；
+ *  ② 单句波纹 / 单段滚动 420ms → 240ms，波峰更分明，50ms 错峰看得出来；
+ *  ③ 列表仍逐帧连续 scrollBy、每段 easeInOutCubic，钟形包络值与导数
+ *     两端仍为 0 —— 有节奏但不瞬跳、不硬弹。
+ *
+ * 以下 26.12.5 的三处柔化全部保留：钟形包络、波纹自然收尾、高亮连续交叉淡化。
+ *
  * 26.12.5：在 26.12.4 的「逐帧连续接力滚动」上，把最后三处硬感磨掉。
  *
  * 26.12.4 已经消灭了瞬间跳与 48dp 硬弹，但仍残留：
@@ -1153,9 +1166,10 @@ private fun LyricsPane(
  * 只有纵向位移，没有旋转 / 缩放 / 左右摇摆；不碰逐字时间轴与高亮节奏。
  */
 private const val CASCADE_STEP_MS = 50L      // 用户要的逐句层次：每句多等 50ms
-private const val CASCADE_SEG_MS = 420L      // 单句接力的滚动时长
+private const val CASCADE_SEG_MS = 240L      // 26.12.6：420→240，波峰更分明
 private const val CASCADE_ROWS = 8           // 最多参与 8 行
-private const val CASCADE_LIFT_DP = 8f       // 每行轻微上抬幅度（柔和）
+private const val CASCADE_LIFT_DP = 20f      // 26.12.6：8→20dp，层次看得见
+private const val CASCADE_DEPTH_FADE = 0.11f // 26.12.6：越往后的行幅度越小
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1403,8 +1417,9 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                 }
             }
-            // 26.12.5：层次位移由滚动相位连续算出，钟形包络的值与导数
-            // 两端都为 0 —— 上抬与回落都柔和，没有半正弦的硬起硬停。
+            // 26.12.6：逐句 50ms 错峰的连续波纹，幅度按距离做纵深衰减。
+            // 钟形包络值与导数两端都为 0（柔和），但近处 20dp、远处逐行
+            // 递减 —— 一眼能看出「当前句先上滚，后面一句句跟着来」。
             val cascadePx = with(LocalDensity.current) { CASCADE_LIFT_DP.dp.toPx() }
             // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
@@ -1416,8 +1431,9 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                             dist < 0 || dist >= CASCADE_ROWS) 0f
                         else ((ms - dist.toLong() * CASCADE_STEP_MS).toFloat() /
                             CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
-                        // 负号 = 与列表同向先轻轻上抬，再平滑回落
-                        translationY = -cascadeBell(t) * cascadePx
+                        val depth = (1f - dist.toFloat() * CASCADE_DEPTH_FADE).coerceAtLeast(0.35f)
+                        // 负号 = 与列表同向先上抬，再平滑回落
+                        translationY = -cascadeBell(t) * cascadePx * depth
                     }
                     .padding(horizontal = 8.dp)
                     // 点击歌词跳到这一行；制作信息行不跳。
@@ -1525,7 +1541,8 @@ private fun InterludeDots(
 
 /**
  * 26.12.4 起：逐句接力的连续滚动，取代 26.12.3 的 scrollToItem 瞬间跳；
- * 26.12.5：onFrame 增加整体进度用于高亮交叉淡化，收尾等波纹自然走完。
+ * 26.12.5：onFrame 增加整体进度用于高亮交叉淡化，收尾等波纹自然走完；
+ * 26.12.6：单段时长收紧到 240ms，速度曲线的接力起伏变得可见。
  *
  * 总位移拆成 n 段（n = 可视行数，3~6），第 k 段在 k*50ms 启动、
  * 用 easeInOutCubic 平滑推进自己那一份；每帧把 n 段进度平均成整体进度，
@@ -1581,11 +1598,12 @@ private suspend fun LazyListState.cascadeScrollToItem(
     return endMs
 }
 
-/** 26.12.5：钟形包络，值与导数两端都为 0 → 上抬与回落都柔和 */
+/** 26.12.6：钟形包络，值与导数两端都为 0 → 上抬与回落都柔和；
+ *  上升/回落收窄到 0.40，波峰更集中，逐句接力的层次更清楚 */
 private fun cascadeBell(t: Float): Float {
     if (t <= 0f || t >= 1f) return 0f
-    val rise = smoothstep((t / 0.45f).coerceIn(0f, 1f))
-    val fall = 1f - smoothstep(((t - 0.55f) / 0.45f).coerceIn(0f, 1f))
+    val rise = smoothstep((t / 0.40f).coerceIn(0f, 1f))
+    val fall = 1f - smoothstep(((t - 0.60f) / 0.40f).coerceIn(0f, 1f))
     return rise * fall
 }
 

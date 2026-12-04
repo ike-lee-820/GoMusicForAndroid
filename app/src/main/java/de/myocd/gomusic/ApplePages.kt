@@ -1,6 +1,7 @@
 @file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 package de.myocd.gomusic
 
+import android.graphics.BitmapFactory
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -65,7 +66,6 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -633,12 +633,62 @@ private fun IntroButton(
 }
 
 /**
+ * 26.12.7：大图保存统一取「短边 ≥ 1000」的最高清晰度版本。
+ *
+ * 旧版两个保存入口都是「第一个能下下来的地址就存」：网易云 `picUrl` 常带
+ * `?param=300y300`，或不带参数时 CDN 默认回 300×300，于是长按存下来的
+ * 就是 300×300 低清图，而不是界面大图用的 1000×1000。
+ *
+ * 现在按 1000 → 1500 → 2000 → 3000 → 去参数原图 → 原地址的顺序逐个试，
+ * 每个都带 UA/Referer，并用 `inJustDecodeBounds` 解码真实尺寸：
+ *  · 短边 ≥ 1000 立刻采用（用户要的 1000×1000）；
+ *  · 全都不够时保留短边最大的那张，不再把 300×300 当成成功结果。
+ */
+fun bestCoverBytes(urls: List<String>): ByteArray? {
+    val raw = urls.asSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("http", ignoreCase = true) }
+        .map { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it }
+        .distinct()
+        .toList()
+    if (raw.isEmpty()) return null
+    val candidates = raw.flatMap { u ->
+        listOfNotNull(
+            hdCoverUrl(u, 1000), hdCoverUrl(u, 1500), hdCoverUrl(u, 2000),
+            hdCoverUrl(u, 3000), u.substringBefore('?'), u,
+        )
+    }.distinct()
+    var best: ByteArray? = null
+    var bestShort = 0
+    for (u in candidates) {
+        val b = runCatching {
+            val req = okhttp3.Request.Builder().url(u)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 GoMusic")
+                .header("Referer", "https://music.163.com/")
+                .build()
+            Http.downloadClient.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) null
+                else r.body?.bytes()?.takeIf { it.size > 1024 }
+            }
+        }.getOrNull() ?: continue
+        val op = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(b, 0, b.size, op)
+        val short = minOf(op.outWidth, op.outHeight)
+        if (short <= 0) continue
+        if (short > bestShort) { best = b; bestShort = short }
+        if (short >= 1000) break
+    }
+    return best
+}
+
+/**
  * 26.12.2：长按大图 / 大图弹窗保存封面。
  *
  * 必须在 IO 线程调用（Http.fetch 是同步网络请求，之前在主线程被
  * NetworkOnMainThreadException 吞掉 → 永远提示「没有可用的封面原图」）。
- * http 图先按原地址取、失败再试去缩略参数的高清版；content:// / file:// /
- * 本地路径直接读字节，不再只认 http。
+ * 26.12.7：http 图统一走 bestCoverBytes（1000×1000 档 + 实际尺寸校验），
+ * 不再「原地址第一、下到就存」把 300×300 当成功；content:// / file:// /
+ * 本地路径直接读字节。
  */
 fun saveHdCover(ctx: Context, url: String?, name: String): Boolean = runCatching {
     val bytes = readCoverBytes(ctx, url) ?: return false
@@ -674,16 +724,8 @@ fun saveHdCover(ctx: Context, url: String?, name: String): Boolean = runCatching
 private fun readCoverBytes(ctx: Context, url: String?): ByteArray? {
     if (url.isNullOrBlank()) return null
     if (url.startsWith("http")) {
-        val candidates = listOfNotNull(url, hdCoverUrl(url, 3000)).distinct()
-        for (u in candidates) {
-            val b = runCatching {
-                val buf = ByteArrayOutputStream()
-                Http.fetch(u, buf, null)
-                buf.toByteArray().takeIf { it.isNotEmpty() }
-            }.getOrNull()
-            if (b != null) return b
-        }
-        return null
+        // 26.12.7：不再「原地址第一、下到就存」，统一按高清档 + 实际尺寸校验
+        return bestCoverBytes(listOf(url))
     }
     val uri = when {
         url.startsWith("content://") || url.startsWith("file://") || url.startsWith("data:") ->

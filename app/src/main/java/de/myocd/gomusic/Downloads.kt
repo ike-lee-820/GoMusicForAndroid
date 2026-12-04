@@ -175,59 +175,30 @@ object LocalLib {
      * 原始地址多组候选，带浏览器请求头逐个尝试，校验响应确实是图片后才落盘。
      */
     fun saveImageSmart(ctx: Context, name: String, urls: List<String>): String {
-        val candidates = urls.asSequence()
-            .map { it.trim() }
-            .filter { it.startsWith("http", ignoreCase = true) }
-            .flatMap { raw ->
-                val secure = if (raw.startsWith("http://")) {
-                    "https://" + raw.removePrefix("http://")
-                } else raw
-                sequenceOf(
-                    hdCoverUrl(secure, 2000),   // 高清档
-                    secure.substringBefore('?'), // 不带参数原图
-                    secure,                      // https 原样
-                    raw,                         // 原始地址（含参数）
-                )
-            }
-            .filterNotNull()
-            .distinct()
-            .toList()
-        if (candidates.isEmpty()) throw IOException("没有可用的图片地址")
-        var last: Exception? = null
-        for (u in candidates) {
-            try {
-                val req = Request.Builder().url(u)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 GoMusic")
-                    .header("Referer", "https://music.163.com/")
-                    .build()
-                val bytes = Http.downloadClient.newCall(req).execute().use { r ->
-                    if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-                    val b = r.body?.bytes() ?: throw IOException("空响应")
-                    if (b.size < 1024) throw IOException("响应过小（${b.size} 字节）")
-                    b
-                }
-                val ext = imageExt(bytes) ?: throw IOException("响应不是图片")
-                val mime = when (ext) {
-                    "png" -> "image/png"
-                    "webp" -> "image/webp"
-                    "gif" -> "image/gif"
-                    else -> "image/jpeg"
-                }
-                val (uri, f) = openOut(ctx, "图片", "${safe(name)}.$ext", mime)
-                val os = stream(ctx, uri, f) ?: throw IOException("无法写入下载目录")
-                try {
-                    os.use { it.write(bytes) }
-                } catch (e: Exception) {
-                    uri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
-                    throw e
-                }
-                finish(ctx, uri)
-                return uriText(uri, f)
-            } catch (e: Exception) {
-                last = e
-            }
+        // 26.12.7：与长按保存共用同一套高清取图逻辑。
+        // 旧版是「hdCoverUrl(2000) → 不带参数原图 → 原地址」哪个先返回就存哪个，
+        // 而 picUrl 常带 ?param=300y300，第一个成功响应往往就是 300×300 低清图。
+        // 现在按 1000/1500/2000/3000 档逐个试并解码校验真实尺寸，
+        // 短边 ≥1000 才采用；全都不足时保留最大的一张。
+        val bytes = bestCoverBytes(urls)
+            ?: throw IOException("所有图片地址均不可用或不是图片")
+        val ext = imageExt(bytes) ?: throw IOException("响应不是图片")
+        val mime = when (ext) {
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            else -> "image/jpeg"
         }
-        throw IOException(last?.message ?: "所有图片地址均不可用")
+        val (uri, f) = openOut(ctx, "图片", "${safe(name)}.$ext", mime)
+        val os = stream(ctx, uri, f) ?: throw IOException("无法写入下载目录")
+        try {
+            os.use { it.write(bytes) }
+        } catch (e: Exception) {
+            uri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            throw e
+        }
+        finish(ctx, uri)
+        return uriText(uri, f)
     }
 
     /** 按魔数判断图片格式，避免把 403 的 HTML / JSON 错误页存成 .jpg */

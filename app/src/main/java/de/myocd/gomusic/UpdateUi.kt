@@ -192,7 +192,7 @@ fun UpdateScreen(vm: MainViewModel) {
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {
                     val u = vm.updateByBrowser()
-                    if (u != null) vm.openInternalLink(u)
+                    if (u != null) vm.openExternalBrowser(u)
                 }
                 Spacer(Modifier.height(8.dp))
             }

@@ -1138,6 +1138,21 @@ private fun LyricsPane(
 }
 
 /**
+ * 26.12.7：修「已经滚动过的播放过的歌词和当前歌词一起滚动、当前句不是最后滚」。
+ *
+ * 26.12.6 的波纹相位是 `dist = i - target`（只有当前句及未来句参与），
+ * 而列表整体滚动却是一条独立的 3~6 段平均曲线 —— 视口上方那些**已经播放过
+ * 的旧句**被整体滚动一起带着走，当前句并没有「最后到位」，两套相位叠加
+ * 看着就不协调。
+ *
+ * 现在统一成**一条从旧到新的接力相位**：
+ *  · 记录本轮最上方可见行 `first` 与当前句在可见行中的序号 `rank`；
+ *  · 每行按 `j = i - first` 错峰 50ms：旧句 j=0 先动、逐行往下，
+ *    **当前句 j=rank 最后启动**，未来 2 行只留小幅余韵；
+ *  · 列表整体 scrollBy 用**同一组段**（0..rank）推进，最后一段正是当前句；
+ *  · 幅度按 j 纵深变化，旧句由小到大、当前句最大、未来句快速衰减。
+ * 于是「旧句先滚 → 当前句最后滚到位 → 余韵收尾」，且滚动与波纹同相位。
+ *
  * 26.12.6：把 26.12.5 磨得太「整齐」的层次找回来。
  *
  * 26.12.5 消灭了硬感，但所有行都用同一个 8dp 钟形波、波峰 420ms 又长，
@@ -1167,9 +1182,8 @@ private fun LyricsPane(
  */
 private const val CASCADE_STEP_MS = 50L      // 用户要的逐句层次：每句多等 50ms
 private const val CASCADE_SEG_MS = 240L      // 26.12.6：420→240，波峰更分明
-private const val CASCADE_ROWS = 8           // 最多参与 8 行
+private const val CASCADE_MAX_SEG = 8       // 接力最多 8 段，避免可见行过多时拖太长
 private const val CASCADE_LIFT_DP = 20f      // 26.12.6：8→20dp，层次看得见
-private const val CASCADE_DEPTH_FADE = 0.11f // 26.12.6：越往后的行幅度越小
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1253,6 +1267,9 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
      */
     val cascadePhase = remember(vm.wordLyricSsid) { mutableLongStateOf(-1L) }
     val cascadeTarget = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
+    /** 26.12.7：本轮最上方可见行、当前句在可见行中的序号（当前句最后滚） */
+    val cascadeFirst = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
+    val cascadeRank = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
     /** 26.12.5：行级歌词旧句 → 新句的连续高亮过渡，不再滚完一刀切 */
     val hlFrom = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
     val hlTo = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
@@ -1277,6 +1294,29 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
             hlFrom.intValue = v
             hlTo.intValue = v
             hlT.floatValue = 1f
+        }
+
+        /** 26.12.7：一轮「旧句先 → 当前句最后」的同相位接力滚动 */
+        fun startCascade(a: Int) {
+            scrollJob?.cancel()
+            scrollJob = launch {
+                val vis = state.layoutInfo.visibleItemsInfo
+                val first = vis.firstOrNull()?.index ?: a
+                val rank = vis.indexOfFirst { it.index == a }.coerceAtLeast(0)
+                cascadeFirst.intValue = first
+                cascadeRank.intValue = rank
+                cascadeTarget.intValue = a
+                if (!wordTiming) {
+                    hlFrom.intValue = displayActive.intValue
+                    hlTo.intValue = a
+                    hlT.floatValue = 0f
+                }
+                state.cascadeScrollToItem(a, rank) { ms, p ->
+                    cascadePhase.longValue = ms
+                    if (!wordTiming && ms >= 0L) hlT.floatValue = p
+                }
+                if (!wordTiming) settle(a)
+            }
         }
 
         while (true) {
@@ -1335,40 +1375,11 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                         cascadePhase.longValue = -1L
                         settle(a)
                     }
-                    else -> {
-                        scrollJob?.cancel()
-                        scrollJob = launch {
-                            // 26.12.5：连续接力滚动 + 高亮同步连续交叉淡化
-                            cascadeTarget.intValue = a
-                            if (!wordTiming) {
-                                hlFrom.intValue = displayActive.intValue
-                                hlTo.intValue = a
-                                hlT.floatValue = 0f
-                            }
-                            state.cascadeScrollToItem(a) { ms, p ->
-                                cascadePhase.longValue = ms
-                                if (!wordTiming && ms >= 0L) hlT.floatValue = p
-                            }
-                            if (!wordTiming) settle(a)
-                        }
-                    }
+                    else -> startCascade(a)
                 }
             } else if (suppressed && !held && lastActive >= 0) {
                 suppressed = false
-                scrollJob?.cancel()
-                scrollJob = launch {
-                    cascadeTarget.intValue = lastActive
-                    if (!wordTiming) {
-                        hlFrom.intValue = displayActive.intValue
-                        hlTo.intValue = lastActive
-                        hlT.floatValue = 0f
-                    }
-                    state.cascadeScrollToItem(lastActive) { ms, p ->
-                        cascadePhase.longValue = ms
-                        if (!wordTiming && ms >= 0L) hlT.floatValue = p
-                    }
-                    if (!wordTiming) settle(lastActive)
-                }
+                startCascade(lastActive)
             }
         }
     }
@@ -1417,21 +1428,27 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                 }
             }
-            // 26.12.6：逐句 50ms 错峰的连续波纹，幅度按距离做纵深衰减。
-            // 钟形包络值与导数两端都为 0（柔和），但近处 20dp、远处逐行
-            // 递减 —— 一眼能看出「当前句先上滚，后面一句句跟着来」。
+            // 26.12.7：从最上方可见旧句到当前句逐句接力，当前句最后滚。
+            // j = i - first，j=0 的旧句先动、每往下一句晚 50ms，
+            // j=rank（当前句）最后启动；未来 2 行只留小幅余韵。
             val cascadePx = with(LocalDensity.current) { CASCADE_LIFT_DP.dp.toPx() }
             // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
                 Modifier.fillMaxWidth()
                     .graphicsLayer {
                         val ms = cascadePhase.longValue
-                        val dist = i - cascadeTarget.intValue
+                        val j = i - cascadeFirst.intValue
+                        val rank = cascadeRank.intValue
                         val t = if (ms < 0L || line.breakKind == 1 || line.meta ||
-                            dist < 0 || dist >= CASCADE_ROWS) 0f
-                        else ((ms - dist.toLong() * CASCADE_STEP_MS).toFloat() /
+                            j < 0 || j > rank + 2) 0f
+                        else ((ms - j.toLong() * CASCADE_STEP_MS).toFloat() /
                             CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
-                        val depth = (1f - dist.toFloat() * CASCADE_DEPTH_FADE).coerceAtLeast(0.35f)
+                        val depth = when {
+                            j < rank -> 0.55f + 0.45f *
+                                (j.toFloat() / rank.coerceAtLeast(1).toFloat())
+                            j == rank -> 1f
+                            else -> (0.45f - (j - rank) * 0.15f).coerceAtLeast(0.15f)
+                        }
                         // 负号 = 与列表同向先上抬，再平滑回落
                         translationY = -cascadeBell(t) * cascadePx * depth
                     }
@@ -1542,7 +1559,8 @@ private fun InterludeDots(
 /**
  * 26.12.4 起：逐句接力的连续滚动，取代 26.12.3 的 scrollToItem 瞬间跳；
  * 26.12.5：onFrame 增加整体进度用于高亮交叉淡化，收尾等波纹自然走完；
- * 26.12.6：单段时长收紧到 240ms，速度曲线的接力起伏变得可见。
+ * 26.12.6：单段时长收紧到 240ms，速度曲线的接力起伏变得可见；
+ * 26.12.7：段数由 rank 决定，整体滚动与行波纹同相位，当前句最后滚动到位。
  *
  * 总位移拆成 n 段（n = 可视行数，3~6），第 k 段在 k*50ms 启动、
  * 用 easeInOutCubic 平滑推进自己那一份；每帧把 n 段进度平均成整体进度，
@@ -1551,6 +1569,7 @@ private fun InterludeDots(
  */
 private suspend fun LazyListState.cascadeScrollToItem(
     index: Int,
+    rank: Int,
     onFrame: (Long, Float) -> Unit,
 ): Long {
     if (index < 0) return 0L
@@ -1565,11 +1584,12 @@ private suspend fun LazyListState.cascadeScrollToItem(
         onFrame(-1L, 1f)
         return 0L
     }
-    val n = layoutInfo.visibleItemsInfo.size.coerceIn(3, 6)
+    // 26.12.7：段数 = 从最上方可见旧句到当前句（rank+1），与行波纹的
+    // j=0..rank 完全同一相位；最后一段正是当前句 → 当前句最后滚到位。
+    val n = (rank + 1).coerceIn(1, CASCADE_MAX_SEG)
     val totalMs = (n - 1).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
-    // 26.12.5：相位要一直推进到最后一行的波纹也走完（dist 最大 7 需要
-    // 7*50+420=770ms），收尾才不会把仍在上抬的行硬拽回 0。
-    val waveMs = (CASCADE_ROWS - 1).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
+    // 26.12.5：收尾要等最后一行波纹（含未来 2 行余韵）自然归零才切静止态
+    val waveMs = (rank + 2).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
     val endMs = maxOf(totalMs, waveMs)
     onFrame(0L, 0f)
     val t0 = withFrameNanos { it }

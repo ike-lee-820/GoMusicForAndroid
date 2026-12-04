@@ -2321,10 +2321,44 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         else if (!granted) toast("需要允许安装未知应用才能更新")
     }
 
-    /** 应用外更新：交给浏览器 / 系统下载器 */
+    /** 应用外更新：交给浏览器 / 系统下载器（26.12.7 起不再进应用内 WebView） */
     fun updateByBrowser(): String? {
         val info = updateInfo ?: return null
         return Updater.downloadUrl(info)
+    }
+
+    /**
+     * 26.12.7：用**系统浏览器**打开链接。
+     *
+     * 26.11.88 把应用内所有链接收口到 WebView（固定网易云 UA + cookie），
+     * 但「应用外更新」按钮要的是交给浏览器 / 系统下载器：传进去的是
+     * GitHub 加速后的 APK 直链或 releases 页面，WebView 既不会触发下载、
+     * 又因为强制 UA 常被 GitHub 挡掉，点了就像没反应。
+     * 这里明确走 ACTION_VIEW + 浏览器选择器，私信 / 验证码安全验证
+     * 仍保持应用内 WebView 不变。
+     */
+    fun openExternalBrowser(raw: String?) {
+        val u = raw?.trim().orEmpty()
+        if (u.isBlank()) { toast("没有可用的下载地址"); return }
+        val base = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        // 先 ACTION_VIEW 直达下载页（Manifest 只接自家 host，不会被本应用劫持）；
+        // 没有默认浏览器时给选择器，最后才退到「打开浏览器主页」。
+        val ok = runCatching { app.startActivity(base); true }.getOrDefault(false)
+            || runCatching {
+                app.startActivity(Intent.createChooser(base, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+            || runCatching {
+                app.startActivity(
+                    Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                true
+            }.getOrDefault(false)
+        if (!ok) toast("没有可用的浏览器，请改用应用内更新")
     }
 
     // ================= 首页 =================

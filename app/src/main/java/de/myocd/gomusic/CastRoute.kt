@@ -113,7 +113,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
             if (!wifi) {
                 devices = emptyList()
                 scanning = false
-                hint = "当前使用移动数据，投屏需要 WiFi。连接同一局域网后点「重新搜索」。"
+                hint = ""
                 return@launch
             }
             val found = runCatching {
@@ -121,9 +121,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
             }.getOrDefault(emptyList())
             devices = found
             scanning = false
-            hint = if (found.isEmpty()) {
-                "没有自动发现设备。请确认手机与电视 / 音箱在同一 WiFi，点「重新搜索」，或手动填设备描述地址。"
-            } else ""
+            hint = ""
         }
     }
 
@@ -171,7 +169,7 @@ fun CastSheet(vm: MainViewModel, onClose: () -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                hint.ifEmpty { "同一 WiFi 下的电视 / 音箱；音源由手机转发，不要求设备能访问外网" },
+                hint,
                 fontSize = 13.sp, color = if (hint.isNotEmpty()) go.primary else go.muted,
             )
             Spacer(Modifier.height(12.dp))

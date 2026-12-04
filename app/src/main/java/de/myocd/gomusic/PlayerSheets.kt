@@ -131,7 +131,6 @@ fun ArtistChooserSheet(vm: MainViewModel) {
     PlayerCardSheet(
         onDismiss = { vm.closeArtistChooser() },
         title = S("选择歌手"),
-        subtitle = "",
     ) {
         if (vm.artistChoiceBusy) {
             LinearProgressIndicator(
@@ -176,7 +175,6 @@ fun CreditsSheet(vm: MainViewModel, text: String) {
     PlayerCardSheet(
         onDismiss = { vm.closeCredits() },
         title = S("制作人员"),
-        subtitle = "",
     ) {
         LazyColumn(
             Modifier.fillMaxWidth().heightIn(max = 380.dp),
@@ -236,7 +234,6 @@ fun LyricsSheet(vm: MainViewModel) {
     PlayerCardSheet(
         onDismiss = { vm.closeLyricsSheet() },
         title = S("歌词"),
-        subtitle = "",
     ) {
         // 歌曲信息小卡
         Row(

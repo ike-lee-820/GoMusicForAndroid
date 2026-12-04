@@ -189,7 +189,7 @@ private fun SearchResults(
         songs.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty() && vm.searchBusy ->
             CenteredHint(go, vm.searchHint.takeIf { it.isNotBlank() } ?: "正在搜索…", null)
         songs.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty() ->
-            CenteredHint(go, "没有找到「${vm.query}」", "换个关键词试试")
+            CenteredHint(go, "", "换个关键词试试")
         else -> when (vm.searchFilter) {
             0 -> MixedResults(vm, go, songs, albums, artists, playlists)
             1 -> ArtistResults(vm, go, artists)
@@ -272,19 +272,6 @@ private fun PendingResults(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 96.dp),
     ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(S("按回车搜索「$query」"),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = go.muted,
-                    maxLines = 1,
-                )
-            }
-        }
         if (local.isNotEmpty()) {
             // 26.11.66：只显示曲库内容，不再加「本机曲库」这行大标题
             items(local, key = { it.ssid }) { s -> SongRow(vm, go, s) }
@@ -749,7 +736,7 @@ private fun openGroup(vm: MainViewModel, g: Group) {
 private fun RecentSearchList(vm: MainViewModel, go: GoColors) {
     val recent = vm.recentItems
     if (recent.isEmpty()) {
-        CenteredHint(go, "输入关键词开始搜索", "试试歌名、歌手或专辑名")
+        CenteredHint(go, "输入关键词开始搜索", "")
         return
     }
     val accent = go.appleAccent()

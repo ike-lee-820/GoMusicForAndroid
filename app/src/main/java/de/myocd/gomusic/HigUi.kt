@@ -317,12 +317,7 @@ private fun ColumnScope.MineSongList(
         }
         Spacer(Modifier.height(6.dp))
         if (shown.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (query.isBlank()) "还没有内容" else "没有找到「$query」",
-                    fontSize = 15.sp, color = go.muted,
-                )
-            }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { }
         } else {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 items(shown, key = { it.ssid }) { s ->

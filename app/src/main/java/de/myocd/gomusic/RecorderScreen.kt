@@ -363,7 +363,7 @@ fun RecorderScreen(vm: MainViewModel) {
                 }
                 RecChips("人声", cfg.vocalMode, listOf("原声", "减弱人声")) { persist(cfg.copy(vocalMode = it)) }
                 if (cfg.vocalMode == "减弱人声") {
-                    RecStep("减弱强度", "${(cfg.vocalStrength * 100).toInt()}%（100%≈伴奏）",
+                    RecStep("减弱强度", "${(cfg.vocalStrength * 100).toInt()}%",
                         { persist(cfg.copy(vocalStrength = (cfg.vocalStrength - 0.1f).coerceIn(0f, 1f))) },
                         { persist(cfg.copy(vocalStrength = (cfg.vocalStrength + 0.1f).coerceIn(0f, 1f))) })
                 }
@@ -372,7 +372,7 @@ fun RecorderScreen(vm: MainViewModel) {
         }
         Spacer(Modifier.height(10.dp))
         GoButton(
-            if (busy) "提交中…" else "开始生成（后台进行）",
+            if (busy) "提交中…" else "开始生成",
             modifier = Modifier.fillMaxWidth(),
             primary = true,
             loading = busy,

@@ -116,7 +116,6 @@ fun UpdateScreen(vm: MainViewModel) {
                 ) {
                     SelectionContainer {
                         if (notes.isBlank()) {
-                            Txt("暂无更新说明", 13, color = go.on)
                         } else {
                             MarkdownDoc(notes)
                         }

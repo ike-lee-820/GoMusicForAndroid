@@ -91,7 +91,7 @@ fun NmLoginSheet(vm: MainViewModel) {
                             GoButton("复制链接") { vm.copyNmVerify() }
                             Spacer(Modifier.width(8.dp))
                         }
-                        GoButton("关闭提示") { vm.clearNmRisk() }
+                        GoButton("关闭") { vm.clearNmRisk() }
                     }
                 }
             }
@@ -167,7 +167,7 @@ private fun PhoneLogin(vm: MainViewModel) {
             GoButton(if (vm.nmBusy) "发送中" else "获取验证码", enabled = !vm.nmBusy) { vm.nmSendCode(phone) }
         }
         Spacer(Modifier.height(8.dp))
-        GoField(nick, { nick = it }, "昵称（留空为登录，填写即注册）")
+        GoField(nick, { nick = it }, "昵称")
         if (reg) {
             Spacer(Modifier.height(8.dp))
             GoField(pwd, { pwd = it }, "密码（注册时必填）")

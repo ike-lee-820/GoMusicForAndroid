@@ -768,7 +768,6 @@ fun HomeTab(vm: MainViewModel) {
             if (dl.isEmpty()) {
                 item {
                     Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                        Txt("还没有下载歌曲", 14, color = go.muted)
                     }
                 }
             } else {
@@ -1484,7 +1483,6 @@ fun ExportPlaylistSheet(
             VS(4)
             VS(12)
             if (vm.playlists.isEmpty()) {
-                Txt("还没有歌单", 13, color = go.muted)
             } else {
                 vm.playlists.forEach { p ->
                     val sel = p.id in picked
@@ -3435,11 +3433,6 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("电池优化白名单", 14, weight = FontWeight.Medium)
-                    Txt(
-                        if (vm.batteryExempt) "已加入：熄屏后不会被系统中断"
-                        else "未加入：熄屏几分钟后播放会停、通知会消失，点这里去设置",
-                        12, color = go.muted,
-                    )
                 }
                 Txt(if (vm.batteryExempt) "✓" else "去设置", 13, color = if (vm.batteryExempt) go.primary else go.primary)
             }
@@ -3451,8 +3444,6 @@ fun SettingsSheet(vm: MainViewModel) {
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                }
                 Txt("去设置", 13, color = go.primary)
             }
             VS(16)
@@ -3466,10 +3457,6 @@ fun SettingsSheet(vm: MainViewModel) {
                     null, tint = if (vm.offline) go.muted else go.primary, modifier = Modifier.size(20.dp),
                 )
                 HS(8)
-                Txt(
-                    if (vm.offline) "离线模式：无网络，仅显示已下载歌曲与全部歌单" else "在线：网易云曲库与本地曲库已就绪",
-                    13, Modifier.weight(1f), color = go.muted,
-                )
                 GoButton("刷新网络", primary = vm.offline) { vm.refreshOffline() }
             }
             VS(16)
@@ -3484,12 +3471,6 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("接入网易云曲库", 14, weight = FontWeight.Medium)
-                    Txt(
-                        if (!vm.nmOn) "关闭：不接入网易云，仅使用本地曲库（设备文件 / 已下载 / 导入歌单）"
-                        else if (vm.nmUser.isNullOrBlank()) "已开启：搜索与播放可直接用，登录后才能同步我的歌单"
-                        else "已开启：${vm.nmUser}",
-                        12, color = go.muted,
-                    )
                 }
                 Switch(
                     checked = vm.nmOn,
@@ -3505,11 +3486,6 @@ fun SettingsSheet(vm: MainViewModel) {
             if (vm.nmOn) {
                 VS(8)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Txt(
-                        if (vm.nmUser.isNullOrBlank()) "未登录：搜索与播放照常用，仅同步歌单需要登录"
-                        else "已登录：${vm.nmUser}",
-                        12, Modifier.weight(1f), color = go.muted,
-                    )
                     if (vm.nmUser.isNullOrBlank()) {
                         GoButton("登录 / 注册", primary = true) { vm.setNmLogin(true) }
                     } else {
@@ -3554,7 +3530,7 @@ fun SettingsSheet(vm: MainViewModel) {
             }
             VS(16)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { SearchField(hex, { hex = it }, "自定义颜色，如 #64B5F6", showIcon = false) }
+                Box(Modifier.weight(1f)) { SearchField(hex, { hex = it }, "", showIcon = false) }
                 HS(8)
                 GoButton("应用") {
                     val t = if (hex.startsWith("#")) hex else "#$hex"
@@ -3640,11 +3616,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 steps = (WGHT_MAX - WGHT_MIN) / 10 - 1,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Txt(
-                if (vm.fontKind == FONT_SYSTEM) "系统字体不支持调字重，切换内置字体后可用"
-                else "范围 $WGHT_MIN–$WGHT_MAX，默认 $WGHT_DEFAULT；改动立即保存",
-                11, color = go.muted,
-            )
             VS(16)
 
             // ---------- 歌词排版（26.11.49：与全局字体完全独立） ----------
@@ -3670,7 +3641,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 steps = 0,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Txt("范围 $LYRIC_SIZE_MIN–$LYRIC_SIZE_MAX sp，默认 $LYRIC_SIZE_DEFAULT sp", 11, color = go.muted)
             VS(10)
 
             // 字体
@@ -3707,10 +3677,6 @@ fun SettingsSheet(vm: MainViewModel) {
                 valueRange = LYRIC_WGHT_MIN.toFloat()..LYRIC_WGHT_MAX.toFloat(),
                 steps = (LYRIC_WGHT_MAX - LYRIC_WGHT_MIN) / 50 - 1,
                 modifier = Modifier.fillMaxWidth(),
-            )
-            Txt(
-                "范围 $LYRIC_WGHT_MIN–$LYRIC_WGHT_MAX，默认 $LYRIC_WGHT_DEFAULT；内置字体按 wght 轴精确生效",
-                11, color = go.muted,
             )
             VS(16)
 
@@ -3758,10 +3724,8 @@ fun SettingsSheet(vm: MainViewModel) {
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                }
                 HS(8)
-                GoButton("清除") { vm.clearSearchCache() }
+                GoButton("清除搜索缓存") { vm.clearSearchCache() }
             }
             VS(8)
         }
@@ -3783,7 +3747,7 @@ fun DownloadsSheet(vm: MainViewModel) {
             Box(
                 Modifier.fillMaxWidth().padding(vertical = 32.dp),
                 contentAlignment = Alignment.Center,
-            ) { Txt("还没有下载歌曲", 14, color = go.muted) }
+            ) { }
         } else {
             // 同一首歌可能下载了多个音质，key 要带上音质才唯一
             val list = remember(vm.downloads) { vm.downloads.sortedByDescending { it.time } }

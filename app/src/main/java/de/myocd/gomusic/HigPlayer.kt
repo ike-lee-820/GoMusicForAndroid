@@ -1213,7 +1213,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     val framePos = remember(w) { mutableLongStateOf(0L) }
     val userScrollUntil = remember { mutableLongStateOf(0L) }
     /**
-     * 26.11.102：两种歌词共用的「延迟转移 + 流动感」。
+     * 26.12.1：两种歌词共用的「延迟转移 + 流动感」。
      * 切句滚动到 50% 时高亮由上一句交给下一句；高亮每转移一次就自增，
      * 下面每行按与当前句的距离递增 100ms 依次泛起一次亮度脉冲。
      * 逐字歌词内部的字级时间轴仍严格按帧推进，不受这里影响。
@@ -1292,7 +1292,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                         scrollJob = launch {
                             var switched = false
                             state.easeScrollToItem(a, scrollNs) { t ->
-                                // 26.11.102：动画进行到 50% 时高亮由上一句转移到下一句，
+                                // 26.12.1：动画进行到 50% 时高亮由上一句转移到下一句，
                                 // 老版行级歌词与新版逐字歌词一视同仁
                                 if (!switched && t >= 0.5f) {
                                     switched = true
@@ -1353,14 +1353,14 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
         itemsIndexed(w.lines) { i, line ->
             val isActive by remember(w, i) {
                 derivedStateOf {
-                    // 26.11.102：两种歌词都用「滚动到 50% 才转移」的高亮行；
+                    // 26.12.1：两种歌词都用「滚动到 50% 才转移」的高亮行；
                     // 前奏 / 间奏三点仍按真实时间轴即时判定。
                     val a = if (line.breakKind == 1) w.activeIndex(framePos.longValue)
                     else displayActive.intValue
                     a == i
                 }
             }
-            // 26.11.102：从当前句开始，后一句延迟 100ms、后后一句 200ms …
+            // 26.12.1：从当前句开始，后一句延迟 100ms、后后一句 200ms …
             // 依次泛起一次亮度脉冲，形成向下流动的感觉（两种歌词都参与）。
             var flow by remember(vm.wordLyricSsid, i) { mutableFloatStateOf(0f) }
             LaunchedEffect(flowGen.intValue) {
@@ -1378,7 +1378,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 ) { v, _ -> flow = v }
             }
             val alpha = (if (isActive) 1f else 0.32f) + flow * 0.34f
-            // 26.11.102：删掉切句时当前行的左右扭动 / 缩放形变，只保留亮度变化
+            // 26.12.1：删掉切句时当前行的左右扭动 / 缩放形变，只保留亮度变化
             Column(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 8.dp)
@@ -1614,7 +1614,7 @@ private fun DrawScope.drawBand(
  * 滚动式擦亮 —— 「顺」字先只亮左边的丿、再亮川、最后全字亮。时间轴严格线性。
  *
  * 26.11.79：擦亮边界从一条硬裁切边改成两侧各 14% 字宽、10 档的软过渡带，明暗
- * 不再一刀切。26.11.102 起切句不再有任何扭动形变，只靠亮度延迟转移与逐句
+ * 不再一刀切。26.12.1 起切句不再有任何扭动形变，只靠亮度延迟转移与逐句
  * 流动脉冲表现切换；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
  */
 @Composable

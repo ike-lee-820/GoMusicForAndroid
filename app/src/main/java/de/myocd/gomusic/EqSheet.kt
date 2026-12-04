@@ -74,20 +74,6 @@ fun EqSheet(vm: MainViewModel) {
             )
             VS(10)
 
-            // ---------- 危险提示 ----------
-            val warns = cfg.warnings()
-            if (warns.isNotEmpty()) {
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF7A2E2E).copy(alpha = 0.35f))
-                        .padding(10.dp),
-                ) {
-                    Txt("增益提醒", 12, color = Color(0xFFFFB4AB), weight = FontWeight.SemiBold)
-                    warns.forEach { Txt("· $it", 11, color = Color(0xFFFFB4AB)) }
-                }
-                VS(10)
-            }
-
             // ---------- 预设（按场景分组） ----------
             EqGroup.values().forEach { group ->
                 val items = EQ_PRESETS.filter { it.group == group }
@@ -112,7 +98,6 @@ fun EqSheet(vm: MainViewModel) {
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Txt(p.name, 13, color = if (sel) go.primary else go.on, weight = FontWeight.Medium)
-                            Txt(p.desc, 11, color = go.muted)
                         }
                     }
                 }

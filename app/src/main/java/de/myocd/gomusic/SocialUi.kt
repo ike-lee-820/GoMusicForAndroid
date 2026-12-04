@@ -234,7 +234,7 @@ private fun ConversationsPane(vm: MainViewModel) {
             Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center,
         ) { CircularProgressIndicator(color = go.primary) }
         vm.conversations.isEmpty() -> EmptyHint(
-            vm.socialError.ifBlank { "还没有私信会话，去「找朋友」发起一个" },
+            vm.socialError,
         )
         else -> LazyColumn(Modifier.fillMaxSize()) {
             items(vm.conversations.distinctBy { it.uid }, key = { it.uid }) { c ->
@@ -280,7 +280,7 @@ private fun FindFriendPane(vm: MainViewModel) {
     Spacer(Modifier.height(12.dp))
     when {
         vm.friendBusy -> CircularProgressIndicator(color = go.primary)
-        vm.friendResults.isEmpty() -> EmptyHint("输入 uid 或昵称后点「查找」")
+        vm.friendResults.isEmpty() -> EmptyHint("")
         else -> LazyColumn(Modifier.fillMaxSize()) {
             items(vm.friendResults, key = { it.id }) { u ->
                 Row(
@@ -456,7 +456,7 @@ private fun ListenTogetherPane(vm: MainViewModel) {
         if (vm.ltPlaylistResults.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             Text(
-                "${vm.ltPlaylistQuery.ifBlank { "候选" }} · ${vm.ltPlaylistResults.size} 张（点选加载）",
+                "${vm.ltPlaylistQuery.ifBlank { "候选" }} · ${vm.ltPlaylistResults.size} 张",
                 fontSize = 12.sp, color = go.muted,
             )
             Spacer(Modifier.height(6.dp))

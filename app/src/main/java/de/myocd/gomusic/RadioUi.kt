@@ -81,7 +81,7 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
         Text(
             when {
                 vm.radioLoading -> "正在一次性获取全部板块…"
-                vm.radioCacheAt > 0L -> "缓存于 $stamp · 48h 内不自动刷新"
+                vm.radioCacheAt > 0L -> ""
                 else -> "尚未缓存"
             },
             fontSize = 11.sp, color = go.muted, modifier = Modifier.weight(1f),
@@ -127,7 +127,7 @@ private fun RadioHome(vm: MainViewModel, go: GoColors) {
                             SocialInput(
                                 vm.radioParams[feed.key].orEmpty(),
                                 { vm.setRadioParam(feed.key, it) },
-                                feed.paramName + if (feed.paramDefault.isNotBlank()) "（默认 ${feed.paramDefault}）" else "",
+                                feed.paramName,
                                 go,
                             )
                         }
@@ -161,7 +161,7 @@ private fun RadioFeedSection(vm: MainViewModel, go: GoColors, feed: RadioFeed) {
             SocialInput(
                 vm.radioParams[feed.key].orEmpty(),
                 { vm.setRadioParam(feed.key, it) },
-                feed.paramName + if (feed.paramDefault.isNotBlank()) "（默认 ${feed.paramDefault}）" else "",
+                feed.paramName,
                 go,
             )
             Spacer(Modifier.height(6.dp))

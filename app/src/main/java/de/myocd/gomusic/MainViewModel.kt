@@ -327,7 +327,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // ---------- 设置 ----------
     /** 设置里指定的主题色，null = 跟随封面 */
     /** 26.11.101：#FA233B 设为默认主体色（不再被封面取色覆盖），用户仍可在设置里改 */
-    var fixedTheme by mutableStateOf(
+    var fixedTheme by mutableStateOf<Color?>(
         prefs.themeColor?.let { Color(it) } ?: DefaultPrimary
     ); private set
     /** 26.11.101：界面语言 tag，空 = 跟随设备 */

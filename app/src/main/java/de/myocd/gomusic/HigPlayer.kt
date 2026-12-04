@@ -1138,12 +1138,19 @@ private fun LyricsPane(
 }
 
 /**
- * 26.12.2：切句后的「延迟」是**滚动动画**的延迟启动，不是高亮动画。
- * 两种歌词（行级 LRC / 逐字卡拉 OK）统一：检测到换句后先等 LYRIC_SCROLL_DELAY_MS，
- * 再启动 LYRIC_SCROLL_NS 的平滑滚动；高亮按各自原有节奏（逐字即时、行级滚完才亮）。
+ * 26.12.3：切句时的「滚动动画」= **逐句级联上滚**，不是整列表一次性滚。
+ *
+ * 当前句先上滚到位 → 等 50ms → 下一句上滚 → 再等 50ms → 第三句上滚……
+ * 每一行按与当前句的距离错峰 50ms，从下方做一次纵向位移回到原位，
+ * 形成一层层往上走的层次感。两种歌词（行级 LRC / 逐字卡拉 OK）完全一致。
+ *
+ * 这里只有纵向 translationY 位移，没有旋转 / 缩放 / 左右摇摆（26.12.1 已删），
+ * 也不碰逐字时间轴与高亮节奏（逐字即时、行级滚完才亮）。
  */
-private const val LYRIC_SCROLL_DELAY_MS = 180L
-private const val LYRIC_SCROLL_NS = 420_000_000L
+private const val CASCADE_STEP_MS = 50L      // 每往后一句多等 50ms
+private const val CASCADE_ANIM_MS = 260      // 单行上滚时长
+private const val CASCADE_ROWS = 8           // 最多参与 8 行
+private const val CASCADE_OFFSET_DP = 48f    // 每行从下方 48dp 上滚到位
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1220,6 +1227,12 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     // 否则一次跳 250ms，几个字一起变色，看起来就是「生硬跳动」。
     val framePos = remember(w) { mutableLongStateOf(0L) }
     val userScrollUntil = remember { mutableLongStateOf(0L) }
+    /**
+     * 26.12.3：切句时自增，驱动每一行的级联上滚；target 是这一轮的目标行，
+     * 每行按 (i - target) * 50ms 错峰启动。
+     */
+    val cascadeGen = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
+    val cascadeTarget = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
     LaunchedEffect(w, vm.wordLyricSsid) {
         var lastActive = -1
         // 26.11.93：新歌词的第一次迭代直接落位第一句，不用任何可能仍是
@@ -1263,8 +1276,6 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
             // 抑制窗口现在只由下面 pointerInput 里的真实手指事件设置。
             val held = System.currentTimeMillis() <= userScrollUntil.longValue
             val a = w.activeIndex(framePos.longValue)
-            // 26.12.2：滚动时长两种歌词统一，切句后统一延迟启动滚动动画
-            val scrollNs = LYRIC_SCROLL_NS
             if (a != lastActive) {
                 lastActive = a
                 suppressed = false
@@ -1284,16 +1295,21 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                     held -> {
                         suppressed = true
-                        // 用户手动滑动期间不滚动，高亮直接跟上
+                        // 用户手动滑动期间不滚动、不级联，高亮直接跟上
+                        scrollJob?.cancel()
                         displayActive.intValue = a
                     }
                     else -> {
                         scrollJob?.cancel()
                         scrollJob = launch {
-                            // 26.12.2：延迟只发生在滚动动画开始之前，两种歌词一致；
-                            // 期间又切句会 cancel 掉这个 job，不会叠加多个滚动
-                            delay(LYRIC_SCROLL_DELAY_MS)
-                            state.easeScrollToItem(a, scrollNs)
+                            // 26.12.3：不再做整列表的一次性平滑滚动。
+                            // 列表先无动画落位到目标句，滚动感完全由每一行
+                            // 错峰 50ms 的纵向位移构成 → 一句接一句往上层叠。
+                            state.scrollToItem(a)
+                            cascadeTarget.intValue = a
+                            cascadeGen.intValue++
+                            // 行级歌词：当前句上滚结束再把高亮交给新句
+                            delay(CASCADE_ANIM_MS.toLong())
                             if (!wordTiming) displayActive.intValue = a
                         }
                     }
@@ -1302,8 +1318,10 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 suppressed = false
                 scrollJob?.cancel()
                 scrollJob = launch {
-                    delay(LYRIC_SCROLL_DELAY_MS)
-                    state.easeScrollToItem(lastActive, scrollNs)
+                    state.scrollToItem(lastActive)
+                    cascadeTarget.intValue = lastActive
+                    cascadeGen.intValue++
+                    delay(CASCADE_ANIM_MS.toLong())
                     if (!wordTiming) displayActive.intValue = lastActive
                 }
             }
@@ -1335,16 +1353,40 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 derivedStateOf {
                     // 逐字歌词 / 前奏间奏标记按真实时间即时判定；行级歌词
                     // 用「滚动完成才切换」的 displayActive，做到滚到才亮。
-                    // 26.12.2：高亮不再延迟，延迟只作用于上面的滚动动画。
+                    // 26.12.3：高亮不参与级联，滚动层次只由纵向位移表现。
                     val a = if (wordTiming || line.breakKind == 1)
                         w.activeIndex(framePos.longValue) else displayActive.intValue
                     a == i
                 }
             }
             val alpha = if (isActive) 1f else 0.32f
+            // 26.12.3：逐句级联上滚。当前句 dist=0 先动，往后每句多等 50ms，
+            // 形成「第一句上滚 → 等 50ms → 第二句上滚 → 再等 50ms → 第三句…」的层次。
+            // 只做纵向位移，没有旋转 / 缩放 / 左右摇摆，也不影响高亮与逐字时间轴。
+            val cascadePx = with(LocalDensity.current) { CASCADE_OFFSET_DP.dp.toPx() }
+            var cascade by remember(vm.wordLyricSsid, i) { mutableFloatStateOf(0f) }
+            var playedGen by remember(vm.wordLyricSsid, i) { mutableIntStateOf(0) }
+            LaunchedEffect(cascadeGen.intValue) {
+                val gen = cascadeGen.intValue
+                // 同一个 gen 只播一次：行滚出可视区再回来时不重播
+                if (gen == 0 || gen == playedGen) return@LaunchedEffect
+                playedGen = gen
+                if (line.breakKind == 1 || line.meta) return@LaunchedEffect
+                val dist = i - cascadeTarget.intValue
+                if (dist < 0 || dist > CASCADE_ROWS) return@LaunchedEffect
+                delay(dist * CASCADE_STEP_MS)
+                androidx.compose.animation.core.animate(
+                    1f, 0f,
+                    animationSpec = androidx.compose.animation.core.tween(
+                        CASCADE_ANIM_MS,
+                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                    ),
+                ) { v, _ -> cascade = v }
+            }
             // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
                 Modifier.fillMaxWidth()
+                    .graphicsLayer { translationY = cascade * cascadePx }
                     .padding(horizontal = 8.dp)
                     // 点击歌词跳到这一行；制作信息行不跳。
                     // 清掉手动滑动抑制窗口：用户主动选行，就该立刻跟到那一行
@@ -1449,63 +1491,6 @@ private fun InterludeDots(
     }
 }
 
-/**
- * 26.11.78：纵向跟随滚动的果冻回弹。
- *
- * 轻微 easeOutBack：推进到位前多走约 6% 再收回，起止速度仍为 0，
- * 落位时轻轻弹一下。只作用在列表位移上，**不碰逐字时间轴** ——
- * 字亮起的时刻依旧与真实演唱时间一一对应，不会像 26.11.76 那样错位。
- */
-private fun jellyScroll(t: Float): Float {
-    val x = t.coerceIn(0f, 1f)
-    val c1 = 1.25f
-    val c3 = c1 + 1f
-    val u = x - 1f
-    return 1f + c3 * u * u * u + c1 * u * u
-}
-
-/**
- * 26.11.77：行与行之间的跟随滚动换成定时长连续推进；26.11.78 加果冻回弹。
- *
- * 系统 animateScrollToItem 用固定 spring：每切一句先 cancel 上一个动画，
- * 速度归零再弹出去，落到下一句时一顿 —— 这就是「不同句滚动很生硬」。
- * 逐字歌词和行级歌词共用这段循环，所以两种歌词都生硬。
- *
- * 这里只在目标行已经出现在可视区时接管（自动切句几乎总是相邻行）：
- * 按目标行相对视口顶部的真实像素距离逐帧推进 520ms，末端轻微回弹。
- * 目标不可见时退回系统动画，行为不变。
- * 首次直接落位、抑制窗口、点击跳转、补滚回当前行这些状态机一行没动。
- */
-private suspend fun LazyListState.easeScrollToItem(
-    index: Int,
-    durationNs: Long = 520_000_000L,
-    onProgress: (Float) -> Unit = {},
-) {
-    if (index < 0) return
-    val target = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
-    if (target == null) {
-        animateScrollToItem(index)
-        return
-    }
-    val total = target.offset.toFloat()
-    if (abs(total) < 1f) return
-    val t0 = withFrameNanos { it }
-    var applied = 0f
-    scroll {
-        while (true) {
-            val t = withFrameNanos {
-                ((it - t0).toFloat() / durationNs).coerceIn(0f, 1f)
-            }
-            onProgress(t)
-            val want = total * jellyScroll(t)
-            this.scrollBy(want - applied)
-            applied = want
-            if (t >= 1f) break
-        }
-    }
-    onProgress(0f)
-}
-
 private fun smoothstep(t: Float): Float {
     val x = t.coerceIn(0f, 1f)
     return x * x * (3f - 2f * x)
@@ -1578,8 +1563,8 @@ private fun DrawScope.drawBand(
  * 滚动式擦亮 —— 「顺」字先只亮左边的丿、再亮川、最后全字亮。时间轴严格线性。
  *
  * 26.11.79：擦亮边界从一条硬裁切边改成两侧各 14% 字宽、10 档的软过渡带，明暗
- * 不再一刀切。26.12.2 起切句不再有任何扭动形变或高亮脉冲，延迟只放在
- * 列表滚动动画上；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
+ * 不再一刀切。26.12.3 起切句不再有任何扭动形变或高亮脉冲，滚动层次由
+ * 逐句错峰 50ms 的纵向位移构成；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
  */
 @Composable
 private fun WordLineText(

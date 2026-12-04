@@ -1138,19 +1138,23 @@ private fun LyricsPane(
 }
 
 /**
- * 26.12.3：切句时的「滚动动画」= **逐句级联上滚**，不是整列表一次性滚。
+ * 26.12.4：逐句接力的**连续滚动**。
  *
- * 当前句先上滚到位 → 等 50ms → 下一句上滚 → 再等 50ms → 第三句上滚……
- * 每一行按与当前句的距离错峰 50ms，从下方做一次纵向位移回到原位，
- * 形成一层层往上走的层次感。两种歌词（行级 LRC / 逐字卡拉 OK）完全一致。
+ * 26.12.3 用 scrollToItem 瞬间跳到目标句、再让每行从 +48dp 各自弹回，
+ * 列表没有连续位移，行又各自硬弹，所以「太太太生硬没有滚动感」。
  *
- * 这里只有纵向 translationY 位移，没有旋转 / 缩放 / 左右摇摆（26.12.1 已删），
- * 也不碰逐字时间轴与高亮节奏（逐字即时、行级滚完才亮）。
+ * 现在：列表用逐帧 scrollBy **连续地**从上一句滚到当前句，总位移拆成 n 段，
+ * 第 k 段在 k*50ms 启动、用平滑缓动推进自己那一份 —— 每 50ms 有一句接力
+ * 上滚，速度曲线带层次，但列表始终在连续移动，不再有瞬间跳。
+ * 每行再按同一相位叠加一个错峰 50ms 的半正弦轻微上抬（起止都是 0，
+ * 全程连续、无跳变），把层次落实到行上。
+ *
+ * 只有纵向位移，没有旋转 / 缩放 / 左右摇摆；不碰逐字时间轴与高亮节奏。
  */
 private const val CASCADE_STEP_MS = 50L      // 每往后一句多等 50ms
-private const val CASCADE_ANIM_MS = 260      // 单行上滚时长
+private const val CASCADE_SEG_MS = 420L      // 单句接力的滚动时长
 private const val CASCADE_ROWS = 8           // 最多参与 8 行
-private const val CASCADE_OFFSET_DP = 48f    // 每行从下方 48dp 上滚到位
+private const val CASCADE_LIFT_DP = 8f       // 每行轻微上抬幅度（柔和）
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1228,10 +1232,11 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
     val framePos = remember(w) { mutableLongStateOf(0L) }
     val userScrollUntil = remember { mutableLongStateOf(0L) }
     /**
-     * 26.12.3：切句时自增，驱动每一行的级联上滚；target 是这一轮的目标行，
-     * 每行按 (i - target) * 50ms 错峰启动。
+     * 26.12.4：滚动的逐帧相位（毫秒），-1 表示当前没有滚动在跑。
+     * 列表整体连续滚动由它驱动，每行也按它算自己错峰 50ms 的轻微上抬；
+     * target 是这一轮的目标行，dist = i - target 决定每行的错峰量。
      */
-    val cascadeGen = remember(vm.wordLyricSsid) { mutableIntStateOf(0) }
+    val cascadePhase = remember(vm.wordLyricSsid) { mutableLongStateOf(-1L) }
     val cascadeTarget = remember(vm.wordLyricSsid) { mutableIntStateOf(initialIndex) }
     LaunchedEffect(w, vm.wordLyricSsid) {
         var lastActive = -1
@@ -1285,31 +1290,32 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     a < 0 -> {
                         // 26.11.92：进入尾奏，不高亮任何歌词、不再滚动
                         scrollJob?.cancel()
+                        cascadePhase.longValue = -1L
                         displayActive.intValue = -1
                     }
                     !positioned -> {
                         positioned = true
                         scrollJob?.cancel()
                         state.scrollToItem(a)
+                        cascadePhase.longValue = -1L
                         displayActive.intValue = a
                     }
                     held -> {
                         suppressed = true
                         // 用户手动滑动期间不滚动、不级联，高亮直接跟上
                         scrollJob?.cancel()
+                        cascadePhase.longValue = -1L
                         displayActive.intValue = a
                     }
                     else -> {
                         scrollJob?.cancel()
                         scrollJob = launch {
-                            // 26.12.3：不再做整列表的一次性平滑滚动。
-                            // 列表先无动画落位到目标句，滚动感完全由每一行
-                            // 错峰 50ms 的纵向位移构成 → 一句接一句往上层叠。
-                            state.scrollToItem(a)
+                            // 26.12.4：列表连续逐帧滚动，每 50ms 一句接力；
+                            // 滚动 suspend 结束才把行级高亮交给新句
                             cascadeTarget.intValue = a
-                            cascadeGen.intValue++
-                            // 行级歌词：当前句上滚结束再把高亮交给新句
-                            delay(CASCADE_ANIM_MS.toLong())
+                            state.cascadeScrollToItem(a) { ms ->
+                                cascadePhase.longValue = ms
+                            }
                             if (!wordTiming) displayActive.intValue = a
                         }
                     }
@@ -1318,10 +1324,10 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 suppressed = false
                 scrollJob?.cancel()
                 scrollJob = launch {
-                    state.scrollToItem(lastActive)
                     cascadeTarget.intValue = lastActive
-                    cascadeGen.intValue++
-                    delay(CASCADE_ANIM_MS.toLong())
+                    state.cascadeScrollToItem(lastActive) { ms ->
+                        cascadePhase.longValue = ms
+                    }
                     if (!wordTiming) displayActive.intValue = lastActive
                 }
             }
@@ -1353,40 +1359,30 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 derivedStateOf {
                     // 逐字歌词 / 前奏间奏标记按真实时间即时判定；行级歌词
                     // 用「滚动完成才切换」的 displayActive，做到滚到才亮。
-                    // 26.12.3：高亮不参与级联，滚动层次只由纵向位移表现。
+                    // 26.12.4：高亮不参与滚动层次，只由连续滚动与行位移表现。
                     val a = if (wordTiming || line.breakKind == 1)
                         w.activeIndex(framePos.longValue) else displayActive.intValue
                     a == i
                 }
             }
             val alpha = if (isActive) 1f else 0.32f
-            // 26.12.3：逐句级联上滚。当前句 dist=0 先动，往后每句多等 50ms，
-            // 形成「第一句上滚 → 等 50ms → 第二句上滚 → 再等 50ms → 第三句…」的层次。
-            // 只做纵向位移，没有旋转 / 缩放 / 左右摇摆，也不影响高亮与逐字时间轴。
-            val cascadePx = with(LocalDensity.current) { CASCADE_OFFSET_DP.dp.toPx() }
-            var cascade by remember(vm.wordLyricSsid, i) { mutableFloatStateOf(0f) }
-            var playedGen by remember(vm.wordLyricSsid, i) { mutableIntStateOf(0) }
-            LaunchedEffect(cascadeGen.intValue) {
-                val gen = cascadeGen.intValue
-                // 同一个 gen 只播一次：行滚出可视区再回来时不重播
-                if (gen == 0 || gen == playedGen) return@LaunchedEffect
-                playedGen = gen
-                if (line.breakKind == 1 || line.meta) return@LaunchedEffect
-                val dist = i - cascadeTarget.intValue
-                if (dist < 0 || dist > CASCADE_ROWS) return@LaunchedEffect
-                delay(dist * CASCADE_STEP_MS)
-                androidx.compose.animation.core.animate(
-                    1f, 0f,
-                    animationSpec = androidx.compose.animation.core.tween(
-                        CASCADE_ANIM_MS,
-                        easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                    ),
-                ) { v, _ -> cascade = v }
-            }
+            // 26.12.4：每行的层次位移由滚动相位连续算出，不再用独立 tween
+            // 从 +48dp 硬弹回来。半正弦起止都为 0，全程连续无跳变；
+            // dist 每大 1 就晚 50ms 启动，一层层轻轻上抬再回落。
+            val cascadePx = with(LocalDensity.current) { CASCADE_LIFT_DP.dp.toPx() }
             // 26.12.1 起切句没有任何扭动形变；26.12.2 起也没有高亮脉冲
             Column(
                 Modifier.fillMaxWidth()
-                    .graphicsLayer { translationY = cascade * cascadePx }
+                    .graphicsLayer {
+                        val ms = cascadePhase.longValue
+                        val dist = i - cascadeTarget.intValue
+                        val t = if (ms < 0L || line.breakKind == 1 || line.meta ||
+                            dist < 0 || dist >= CASCADE_ROWS) 0f
+                        else ((ms - dist.toLong() * CASCADE_STEP_MS).toFloat() /
+                            CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
+                        // 负号 = 与列表同向先轻轻上抬，再平滑回落
+                        translationY = -sin(t * kotlin.math.PI.toFloat()) * cascadePx
+                    }
                     .padding(horizontal = 8.dp)
                     // 点击歌词跳到这一行；制作信息行不跳。
                     // 清掉手动滑动抑制窗口：用户主动选行，就该立刻跟到那一行
@@ -1491,6 +1487,67 @@ private fun InterludeDots(
     }
 }
 
+/**
+ * 26.12.4：逐句接力的连续滚动，取代 26.12.3 的 scrollToItem 瞬间跳。
+ *
+ * 总位移拆成 n 段（n = 可视行数，3~6），第 k 段在 k*50ms 启动、
+ * 用 easeInOutCubic 平滑推进自己那一份；每帧把 n 段进度平均成整体进度，
+ * 再用 scrollBy 连续推进 —— 列表始终在连续移动，速度曲线又因为每 50ms
+ * 有一句接力而带层次。onFrame 把相位同步给每一行做轻微上抬。
+ */
+private suspend fun LazyListState.cascadeScrollToItem(
+    index: Int,
+    onFrame: (Long) -> Unit,
+): Long {
+    if (index < 0) return 0L
+    val target = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+    if (target == null) {
+        animateScrollToItem(index)
+        onFrame(-1L)
+        return 0L
+    }
+    val total = target.offset.toFloat()
+    if (abs(total) < 1f) {
+        onFrame(-1L)
+        return 0L
+    }
+    val n = layoutInfo.visibleItemsInfo.size.coerceIn(3, 6)
+    val totalMs = (n - 1).toLong() * CASCADE_STEP_MS + CASCADE_SEG_MS
+    onFrame(0L)
+    val t0 = withFrameNanos { it }
+    var applied = 0f
+    scroll {
+        while (true) {
+            val ms = withFrameNanos { (it - t0) / 1_000_000L }
+            onFrame(ms)
+            var p = 0f
+            for (k in 0 until n) {
+                val t = ((ms - k.toLong() * CASCADE_STEP_MS).toFloat() /
+                    CASCADE_SEG_MS.toFloat()).coerceIn(0f, 1f)
+                p += easeInOutCubic(t) / n
+            }
+            val want = total * p
+            scrollBy(want - applied)
+            applied = want
+            if (ms >= totalMs) {
+                scrollBy(total - applied)
+                break
+            }
+        }
+    }
+    // 收尾：相位归 -1，所有行位移平滑回到 0
+    onFrame(-1L)
+    return totalMs
+}
+
+/** 三次缓入缓出：起步与落位速度都为 0，滚起来不「一顿」 */
+private fun easeInOutCubic(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    if (x < 0.5f) return 4f * x * x * x
+    val u = -2f * x + 2f
+    return 1f - u * u * u / 2f
+}
+
 private fun smoothstep(t: Float): Float {
     val x = t.coerceIn(0f, 1f)
     return x * x * (3f - 2f * x)
@@ -1563,8 +1620,9 @@ private fun DrawScope.drawBand(
  * 滚动式擦亮 —— 「顺」字先只亮左边的丿、再亮川、最后全字亮。时间轴严格线性。
  *
  * 26.11.79：擦亮边界从一条硬裁切边改成两侧各 14% 字宽、10 档的软过渡带，明暗
- * 不再一刀切。26.12.3 起切句不再有任何扭动形变或高亮脉冲，滚动层次由
- * 逐句错峰 50ms 的纵向位移构成；字级时间轴严格线性，仍只有字形明暗，没有叠加层。
+ * 不再一刀切。26.12.4 起切句不再有任何扭动形变或高亮脉冲，滚动层次由
+ * 列表连续滚动 + 逐句错峰 50ms 的柔和位移构成；字级时间轴严格线性，
+ * 仍只有字形明暗，没有叠加层。
  */
 @Composable
 private fun WordLineText(

@@ -2175,12 +2175,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var devLogPath by mutableStateOf(""); private set
     var devLogSizeText by mutableStateOf("0 B"); private set
 
-    fun enableDevMode() { setDevMode(true) }
+    fun enableDevMode() { setDevModeOn(true) }
 
-    fun setDevMode(on: Boolean) {
+    fun setDevModeOn(on: Boolean) {
         devMode = on
         prefs.devMode = on
-        if (!on && devLogEnabled) setDevLogEnabled(false)
+        if (!on && devLogEnabled) setDevLogOn(false)
         else {
             DevLog.setEnabled(app, on && devLogEnabled)
             refreshDevLogInfo()
@@ -2188,7 +2188,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         toast(if (on) "开发者模式已开启，可在设置中管理" else "开发者模式已关闭")
     }
 
-    fun setDevLogEnabled(on: Boolean) {
+    fun setDevLogOn(on: Boolean) {
         val eff = on && devMode
         devLogEnabled = eff
         prefs.devLogToFile = eff

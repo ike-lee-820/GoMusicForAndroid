@@ -3805,7 +3805,7 @@ fun SettingsSheet(vm: MainViewModel) {
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                         .background(go.surface)
-                        .clickable { vm.setDevLogEnabled(!vm.devLogEnabled) }
+                        .clickable { vm.setDevLogOn(!vm.devLogEnabled) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -3816,7 +3816,7 @@ fun SettingsSheet(vm: MainViewModel) {
                     }
                     Switch(
                         checked = vm.devLogEnabled,
-                        onCheckedChange = { vm.setDevLogEnabled(it) },
+                        onCheckedChange = { vm.setDevLogOn(it) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = OnPrimary,
                             checkedTrackColor = go.primary,
@@ -3843,7 +3843,7 @@ fun SettingsSheet(vm: MainViewModel) {
                     HS(8)
                     GoButton("刷新") { vm.refreshDevLogInfo() }
                     HS(8)
-                    GoButton("关闭开发者模式") { vm.setDevMode(false) }
+                    GoButton("关闭开发者模式") { vm.setDevModeOn(false) }
                 }
                 VS(8)
                 Txt(

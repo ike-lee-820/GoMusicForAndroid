@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.parseToJsonElement
 import okhttp3.Request
 
 /** 26.12.18：插入曲库（无版权歌曲）的来源标记与 ssid 前缀 */
@@ -114,7 +113,9 @@ object InsertLib {
 
     private fun parse(raw: String, names: Map<String, String>): List<Entry> {
         if (raw.isBlank()) return emptyList()
-        val root = Http.json.parseToJsonElement(raw)
+        // 项目用的 kotlinx.serialization 版本没有 Json.parseToJsonElement 扩展，
+        // 用 JsonElement 的反序列化入口解析，行为一致且无需额外 import。
+        val root: JsonElement = Http.json.decodeFromString<JsonElement>(raw)
         val arr: List<JsonElement> = when {
             root is JsonArray -> root.toList()
             root is JsonObject -> {

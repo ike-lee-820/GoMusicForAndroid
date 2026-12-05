@@ -275,9 +275,14 @@ class PlaybackService : MediaSessionService() {
         // prioritizeTimeOverSizeThresholds 让它优先凑够时间长度而不是数据量，
         // 弱网下也能尽快开始播放并持续缓冲
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 2_500, 5_000)
+            // 26.12.20：12.3 Mbps 的 192kHz/32-bit float PCM 每秒约 1.5MB。
+            // 旧配置的 targetBufferBytes 由带宽估计推算，初始估计常只有 1~2Mbps，
+            // 60s 缓冲只给十几 MB，高码率源会反复 underrun → 断续 + 炸音。
+            // 固定 96MB 上限（约 62s @12.3Mbps），并放宽时间阈值与起播缓冲。
+            .setBufferDurationsMs(20_000, 90_000, 5_000, 10_000)
+            .setTargetBufferBytes(96 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(30_000, false)
+            .setBackBuffer(60_000, false)
             .build()
 
         // FFmpeg 解码内核：解码器由 RenderersFactory 提供，控制面仍是原来

@@ -1565,6 +1565,10 @@ fun ConfirmDialog(text: String, onDismiss: () -> Unit, onOk: () -> Unit) {
 fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
     val go = LocalGo.current
     val levels = vm.downloadLevels
+    // 26.12.20：索引歌曲每个档位的真实规格以直链为准，静默探测后自动刷新标签
+    androidx.compose.runtime.LaunchedEffect(pick) {
+        vm.probeInsertQualities(pick.songs.map { it.ssid })
+    }
     GoSheet({ vm.closeDownloadPick() }, "下载 · 选择音质") {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -1606,7 +1610,7 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Txt(InsertLib.labelFor(pick.songs, lv), 15,
+                            Txt(vm.insertDownloadLabel(pick.songs, lv), 15,
                                 Modifier.weight(1f), color = go.on)
                             Txt(
                                 "$n/${pick.songs.size} 首可用" +
@@ -2365,6 +2369,8 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
         PIconBtn("quality", "音质", size = PlayerIconSpec.Func, tint = tint) {
             // 打开菜单才探测：探测要十几个请求，切歌时跑它会拖慢起播
             vm.probeQualities()
+            // 26.12.20：索引歌曲的实际音质以直链为准，打开菜单时静默重探
+            vm.curSsid?.let { vm.probeInsertQualities(listOf(it)) }
             open = true
         }
         DropdownMenu(open, { open = false }) {
@@ -2378,7 +2384,7 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
                     text = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Txt(
-                                InsertLib.label(vm.curSsid, lv), 14,
+                                vm.insertLevelLabel(vm.curSsid, lv), 14,
                                 color = when {
                                     !ok -> go.muted.copy(alpha = 0.45f)
                                     sel -> go.primary
@@ -2396,11 +2402,11 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
                     onClick = {
                         open = false
                         when {
-                            !ok -> vm.toast("这首歌没有${InsertLib.label(vm.curSsid, lv)}的音源")
+                            !ok -> vm.toast("这首歌没有${vm.insertLevelLabel(vm.curSsid, lv, false)}的音源")
                             sel -> Unit
                             else -> {
                                 vm.updateQuality(lv)
-                                vm.toast("已切换到${InsertLib.label(vm.curSsid, lv)}")
+                                vm.toast("已切换到${vm.insertLevelLabel(vm.curSsid, lv, false)}")
                             }
                         }
                     },

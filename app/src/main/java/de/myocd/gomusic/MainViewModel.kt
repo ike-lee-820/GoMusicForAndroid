@@ -210,6 +210,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // 26.12.19：插入曲库完全无感 —— 不暴露数量 / 状态 / 地址 / 开关，
     // 只留一个内部防重入标记。歌曲在后台静默进曲库、搜索与详情页。
     private var insertBusy = false
+    // 26.12.20：音质以实际直链为准。key = "$ssid|$档位"，value=null 表示探测失败。
+    // 探测全程静默、无 toast、无提示，用户只看到最终规格文字变化。
+    var insertQuality by mutableStateOf<Map<String, InsertLib.Quality?>>(emptyMap()); private set
+    var insertCurrentQuality by mutableStateOf<InsertLib.Quality?>(null); private set
     var showEq by mutableStateOf(false)
     var eqConfig by mutableStateOf(runCatching { prefs.eqConfig }.getOrDefault(EQ_FLAT))
         private set
@@ -1307,6 +1311,55 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val due = prefs.insertLibRaw.isBlank() ||
             System.currentTimeMillis() - prefs.insertLibAt > 6 * 3600_000L
         if (due) refreshInsertLib()
+    }
+
+    /**
+     * 26.12.20：并发探测这些歌每个档位直链的**真实**音质（Range 读文件头）。
+     * 索引里的 audioQuality 只是占位，实际音质可能变动，标签一律以探测为准。
+     * 失败静默，不弹任何提示；结果写进 Compose state，UI 自动重组。
+     */
+    fun probeInsertQualities(ssids: List<String>) {
+        val ids = ssids.filter { InsertLib.isInsert(it) }.distinct()
+        if (ids.isEmpty() || offline) return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val pairs = ids.flatMap { ssid ->
+                        InsertLib.levels(ssid).map { lv -> ssid to lv }
+                    }
+                    val defs = ArrayList<Pair<String, kotlinx.coroutines.Deferred<InsertLib.Quality?>>>()
+                    for ((ssid, lv) in pairs) {
+                        defs += ("$ssid|$lv") to async { InsertLib.probeQuality(ssid, lv) }
+                    }
+                    val out = LinkedHashMap<String, InsertLib.Quality?>()
+                    for ((k, d) in defs) out[k] = d.await()
+                    out
+                }
+            }
+            insertQuality = insertQuality + res
+            val cid = curSsid
+            if (cid != null && InsertLib.isInsert(cid)) {
+                val real = InsertLib.playUrlWithLevel(cid, curLevel)?.second ?: curLevel
+                val key = "$cid|$real"
+                // 下载弹窗探测的是别的歌，别把当前播放已探到的规格清成 null
+                if (res.containsKey(key)) insertCurrentQuality = res[key]
+            }
+        }
+    }
+
+    /** 播放器音质菜单 / toast 用的实际规格标签 */
+    fun insertLevelLabel(ssid: String?, lv: String, compact: Boolean = true): String {
+        if (ssid == null || !InsertLib.isInsert(ssid)) return nmLevelLabel(lv)
+        val key = "$ssid|$lv"
+        return if (insertQuality.containsKey(key))
+            insertQuality[key]?.label(compact) ?: "实际音质未知"
+        else "检测中…"
+    }
+
+    /** 下载弹窗用的实际规格标签（宽版） */
+    fun insertDownloadLabel(songs: List<Song>, lv: String): String {
+        val ins = songs.firstOrNull { InsertLib.isInsert(it.ssid) } ?: return nmLevelLabel(lv)
+        return insertLevelLabel(ins.ssid, lv, compact = false)
     }
 
     /** 按 albumId / artistId 补出名字与封面，只补缺失的、最多各 20 个 */
@@ -3990,7 +4043,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val qualityDisplay: String get() = when {
         InsertLib.isInsert(curSsid) -> {
             val real = InsertLib.playUrlWithLevel(curSsid!!, curLevel)?.second ?: curLevel
-            InsertLib.label(curSsid, real)
+            val cached = insertQuality["$curSsid|$real"]
+            when {
+                insertCurrentQuality != null -> insertCurrentQuality!!.label(true)
+                insertQuality.containsKey("$curSsid|$real") ->
+                    cached?.label(true) ?: "实际音质未知"
+                else -> "检测中…"
+            }
         }
         nmQualityMode -> nmLevelLabel(curLevel)
         else -> qualityLabel(quality)
@@ -4343,6 +4402,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 songMap[id]?.coverUrl ?: item?.mediaMetadata?.artworkUri?.toString()
             )
             qualities = InsertLib.levels(id)
+            // 26.12.20：切到这首歌时静默探测各档位真实音质（不阻塞起播）
+            insertCurrentQuality = null
+            probeInsertQualities(listOf(id))
             qualitiesAbsent = emptySet()
             lyricJob = viewModelScope.launch {
                 val (lrc, yrc) = withContext(Dispatchers.IO) { InsertLib.lyricTracks(id) }
@@ -5469,6 +5531,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 26.12.18：插入曲库的档位直接来自 playLinks，不用打网易云探测；
             // 全是插入歌曲时立刻列出，不显示「正在查询」。
             if (insLevels.isNotEmpty() && ids.isEmpty()) {
+                // 26.12.20：以实际直链为准，探测每个档位的真实规格
+                probeInsertQualities(insSongs.map { it.ssid })
                 val levels = NM_LEVELS.filter { it in insLevels }
                     .ifEmpty { insLevels }
                 downloadLevelCount = levels.associateWith { lv ->

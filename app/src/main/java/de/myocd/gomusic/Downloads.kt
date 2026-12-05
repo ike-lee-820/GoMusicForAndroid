@@ -323,7 +323,11 @@ object LocalLib {
                 "没有可用在线音频：旧曲库源站已移除，仅网易云歌曲可下载；本地文件请直接播放"
             )
         }
-        val base = safe("${info.artist} - ${info.title} [${qualityLabel(nmReal)}]")
+        // 26.12.20：索引歌曲的档位名只是占位，文件名后缀用直链探测出的真实规格
+        val qLabel = if (inserted)
+            InsertLib.probeUrl(url)?.label(false) ?: qualityLabel(nmReal)
+        else qualityLabel(nmReal)
+        val base = safe("${info.artist} - ${info.title} [${qLabel}]")
 
         // 1. 音频先落私有临时文件：按真实魔数定扩展名，避免无扩展名 CDN 的 flac 存成 .mp3
         val tmpRaw = File(ctx.cacheDir, "dl_${System.nanoTime()}.bin")

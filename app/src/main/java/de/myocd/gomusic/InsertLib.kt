@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
+import java.util.Locale
 
 /** 26.12.19：无感插入曲库（索引歌曲）的来源标记与 ssid 前缀 */
 const val SRC_INSERT = "insert"
@@ -79,6 +80,8 @@ object InsertLib {
     fun load(raw: String, namesJson: String = ""): List<Entry> {
         loadedRaw = raw
         loadedNames = namesJson
+        // 26.12.20：索引刷新后直链可能换成别的音质，探测缓存全部作废
+        clearProbeCache()
         val names = runCatching {
             Http.json.decodeFromString<Map<String, String>>(namesJson.ifBlank { "{}" })
         }.getOrDefault(emptyMap())
@@ -191,15 +194,265 @@ object InsertLib {
         return KNOWN.filter { it in keys } + keys.filter { it !in KNOWN }.sorted()
     }
 
-    /** 音质菜单标签：优先用索引里 audioQuality 给的中文名 */
+    /**
+     * 26.12.20：音质以**实际直链**为准，不再信索引里写死的中文标签。
+     * 索引里的 audioQuality 可能变动 / 与真实文件不符，标签一律来自
+     * [probeQuality] 的探测结果（UI 通过 ViewModel 的 state 读取）。
+     */
     fun label(ssid: String?, q: String): String =
-        ssid?.let { entry(it)?.audioQuality?.get(q)?.takeIf { v -> v.isNotBlank() } }
+        ssid?.let { playUrlWithLevel(it, q)?.first?.let { u -> probeCache[u]?.second?.label(true) } }
             ?: nmLevelLabel(q)
 
-    /** 给下载弹窗用：这批歌里第一个索引条目提供的中文标签 */
+    /** 给下载弹窗用：这批歌里第一个索引条目的实际规格 */
     fun labelFor(songs: List<Song>, q: String): String =
-        songs.firstOrNull { isInsert(it.ssid) }?.let { label(it.ssid, q).takeIf { v -> v != nmLevelLabel(q) } }
+        songs.firstOrNull { isInsert(it.ssid) }
+            ?.let { playUrlWithLevel(it.ssid, q)?.first?.let { u -> probeCache[u]?.second?.label(false) } }
             ?: nmLevelLabel(q)
+
+    // ------------------------------------------------------------ 实际音质探测
+
+    /**
+     * 一次探测的实际音频规格。码率优先用容器里的真实字节率 / 总时长推算，
+     * 不是索引里那个「标准 / 无损 / Hi-Res」的标签。
+     */
+    data class Quality(
+        val format: String,
+        val sampleRateHz: Int,
+        val bits: Int,
+        val channels: Int,
+        val floating: Boolean,
+        val bitrateBps: Long,
+        val sizeBytes: Long,
+    ) {
+        /** compact=true 给播放器音质菜单（窄），false 给下载弹窗（宽） */
+        fun label(compact: Boolean): String {
+            val parts = ArrayList<String>()
+            if (bitrateBps > 0) {
+                parts += if (compact) String.format(Locale.US, "%.1fM", bitrateBps / 1_000_000.0)
+                else String.format(Locale.US, "%.1f Mbps", bitrateBps / 1_000_000.0)
+            }
+            if (sampleRateHz > 0) {
+                parts += if (compact) "${sampleRateHz / 1000}k"
+                else "$sampleRateHz Hz"
+            }
+            parts += if (floating) {
+                if (compact) "${bits}f" else "$bits-bit float PCM"
+            } else if (bits > 0) {
+                if (compact) "${bits}b" else "$bits-bit PCM"
+            } else format
+            if (compact && parts.size >= 3) {
+                // 菜单太窄：只留「码率 · 采样率/位深」，格式名省略
+                return parts[0] + " · " + parts[1] + "/" + parts[2]
+            }
+            return parts.joinToString(" · ")
+        }
+    }
+
+    private const val MAX_PROBE_BYTES = 128 * 1024
+    private const val PROBE_TTL_MS = 60_000L
+    private const val PROBE_UA =
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
+    private val probeCache =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Quality?>>()
+
+    fun clearProbeCache() { probeCache.clear() }
+
+    /** 探测这首歌某个档位直链的真实规格；必须在 IO 线程调用 */
+    fun probeQuality(ssid: String, level: String): Quality? {
+        val url = playUrlWithLevel(ssid, level)?.first ?: return null
+        return probeUrl(url)
+    }
+
+    /** Range 读文件头部（不支持 Range 的服务端返回 200 也照样读前 128KB） */
+    fun probeUrl(url: String): Quality? {
+        val now = System.currentTimeMillis()
+        val hit = probeCache[url]
+        if (hit != null && now - hit.first < PROBE_TTL_MS) return hit.second
+        val q = try {
+            val req = Request.Builder().url(url)
+                .header("Range", "bytes=0-$MAX_PROBE_BYTES")
+                .header("User-Agent", PROBE_UA)
+                .build()
+            Http.client.newCall(req).execute().use { r ->
+                if (!r.isSuccessful && r.code != 206) {
+                    null
+                } else {
+                    val total = r.header("Content-Range")
+                        ?.substringAfterLast('/', "")?.toLongOrNull()
+                        ?: r.body?.contentLength()?.takeIf { it > 0 }
+                        ?: -1L
+                    val buf = ByteArray(MAX_PROBE_BYTES)
+                    var read = 0
+                    r.body?.byteStream()?.use { input ->
+                        while (read < MAX_PROBE_BYTES) {
+                            val n = input.read(buf, read, MAX_PROBE_BYTES - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                    }
+                    parseQuality(if (read == buf.size) buf else buf.copyOf(read),
+                        total, r.header("Content-Type"))
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+        probeCache[url] = now to q
+        return q
+    }
+
+    private fun u16(b: ByteArray, o: Int): Int =
+        (b[o].toInt() and 255) or ((b[o + 1].toInt() and 255) shl 8)
+
+    private fun u32(b: ByteArray, o: Int): Long =
+        (u16(b, o).toLong()) or (u16(b, o + 2).toLong() shl 16)
+
+    private fun ascii(b: ByteArray, o: Int, n: Int): String =
+        buildString { for (i in 0 until n) append((b[o + i].toInt() and 255).toChar()) }
+
+    private fun find(b: ByteArray, needle: String, from: Int = 0): Int {
+        val n = needle.toByteArray(Charsets.US_ASCII)
+        outer@ for (i in from..(b.size - n.size)) {
+            for (j in n.indices) if (b[i + j] != n[j]) continue@outer
+            return i
+        }
+        return -1
+    }
+
+    /** 只解析容器头，不下载整首；解析不出精确规格时至少给格式与大小 */
+    private fun parseQuality(b: ByteArray, total: Long, ct: String?): Quality? {
+        if (b.isEmpty()) return Quality(
+            ct?.substringAfter('/')?.uppercase(Locale.US) ?: "音频",
+            0, 0, 0, false, 0, total,
+        )
+        // ---------- WAV / RIFF（含 IEEE float 与 WAVEFORMATEXTENSIBLE） ----------
+        if (b.size >= 12 && ascii(b, 0, 4) == "RIFF" && ascii(b, 8, 4) == "WAVE") {
+            var o = 12
+            while (o + 8 <= b.size) {
+                val id = ascii(b, o, 4)
+                val sz = u32(b, o + 4).toInt().coerceAtLeast(0)
+                if (id == "fmt " && o + 8 + 16 <= b.size) {
+                    val tag = u16(b, o + 8)
+                    val ch = u16(b, o + 10)
+                    val sr = u32(b, o + 12).toInt()
+                    val byteRate = u32(b, o + 16)
+                    val bits = u16(b, o + 22)
+                    val floating = tag == 3 || (
+                        tag == 0xFFFE && o + 8 + 40 <= b.size &&
+                            u32(b, o + 8 + 24) == 3L // IEEE_FLOAT SubFormat GUID Data1
+                        )
+                    return Quality(
+                        if (floating) "WAV float" else "WAV PCM",
+                        sr, bits, ch, floating, byteRate * 8, total,
+                    )
+                }
+                if (id == "data" || sz <= 0) break
+                o += 8 + sz
+                if (o % 2 != 0) o++ // chunk 对齐
+            }
+            return Quality("WAV", 0, 0, 0, false, 0, total)
+        }
+        // ---------- FLAC STREAMINFO ----------
+        if (b.size >= 42 && ascii(b, 0, 4) == "fLaC") {
+            val type = b[4].toInt() and 0x7F
+            val len = ((b[5].toInt() and 255) shl 16) or
+                ((b[6].toInt() and 255) shl 8) or (b[7].toInt() and 255)
+            if (type == 0 && len >= 34 && b.size >= 42) {
+                // STREAMINFO 数据从文件偏移 8 开始：前 10 字节是块大小/帧大小，
+                // 采样率/声道/位深/总样本数在数据偏移 10 → 文件偏移 18。
+                val sr = ((b[18].toInt() and 255) shl 12) or
+                    ((b[19].toInt() and 255) shl 4) or
+                    ((b[20].toInt() and 255) shr 4)
+                val ch = (((b[20].toInt() and 255) shr 1) and 7) + 1
+                val bits = ((((b[20].toInt() and 255) and 1) shl 4) or
+                    ((b[21].toInt() and 255) shr 4)) + 1
+                val samples = (((b[21].toInt() and 255) and 0x0F).toLong() shl 32) or
+                    (u32(b, 22) and 0xFFFFFFFFL)
+                val dur = if (sr > 0 && samples > 0) samples.toDouble() / sr else 0.0
+                val br = if (dur > 0 && total > 0) ((total * 8).toDouble() / dur).toLong() else 0L
+                return Quality("FLAC", sr, bits, ch, false, br, total)
+            }
+            return Quality("FLAC", 0, 0, 0, false, 0, total)
+        }
+        // ---------- MP3（跳过 ID3v2 后找帧头） ----------
+        var mp3From = 0
+        if (b.size >= 10 && ascii(b, 0, 3) == "ID3") {
+            val sync = ((b[6].toInt() and 0x7F) shl 21) or
+                ((b[7].toInt() and 0x7F) shl 14) or
+                ((b[8].toInt() and 0x7F) shl 7) or (b[9].toInt() and 0x7F)
+            mp3From = 10 + sync
+        }
+        for (i in mp3From until b.size - 4) {
+                if ((b[i].toInt() and 255) != 0xFF ||
+                    (b[i + 1].toInt() and 0xE0) != 0xE0) continue
+                val h = (b[i + 1].toInt() and 255)
+                val verBits = (h shr 3) and 3   // 3=MPEG1, 2=MPEG2, 0=MPEG2.5
+                val layer = (h shr 1) and 3
+                val brIdx = (b[i + 2].toInt() shr 4) and 0xF
+                val srIdx = (b[i + 2].toInt() shr 2) and 3
+                val mode = (b[i + 3].toInt() shr 6) and 3
+                if (layer != 1 || brIdx in 0..0 || brIdx == 15 || srIdx == 3) continue
+                val srTable = when (verBits) {
+                    3 -> intArrayOf(44100, 48000, 32000)
+                    2 -> intArrayOf(22050, 24000, 16000)
+                    else -> intArrayOf(11025, 12000, 8000)
+                }
+                val brTable = if (verBits == 3)
+                    intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+                else
+                    intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+                return Quality(
+                    "MP3", srTable[srIdx], 16, if (mode == 3) 1 else 2,
+                    false, brTable[brIdx] * 1000L, total,
+                )
+            }
+        // ---------- Ogg（Opus / Vorbis identification header） ----------
+        if (b.size >= 28 && ascii(b, 0, 4) == "OggS") {
+            val segs = b[26].toInt() and 255
+            val start = 27 + segs
+            if (start + 8 < b.size) {
+                if (ascii(b, start, 8) == "OpusHead" && start + 16 <= b.size) {
+                    return Quality(
+                        "Opus", u32(b, start + 12).toInt(),
+                        16, b[start + 9].toInt() and 255, false, 0, total,
+                    )
+                }
+                if (b[start].toInt() == 1 && start + 7 < b.size &&
+                    ascii(b, start + 1, 6) == "vorbis" && start + 24 <= b.size) {
+                    return Quality(
+                        "Vorbis", u32(b, start + 12).toInt(),
+                        16, b[start + 11].toInt() and 255, false,
+                        u32(b, start + 20), total,
+                    )
+                }
+            }
+            return Quality("Ogg", 0, 0, 0, false, 0, total)
+        }
+        // ---------- MP4 / M4A：读 mvhd 时长估算平均码率 ----------
+        if (b.size >= 12 && ascii(b, 4, 4) == "ftyp") {
+            val mv = find(b, "mvhd")
+            var br = 0L
+            if (mv >= 0 && mv + 20 <= b.size) {
+                val ts = u32(b, mv + 16)
+                val dur = u32(b, mv + 20)
+                if (ts > 0 && dur > 0 && total > 0)
+                    br = ((total * 8).toDouble() / (dur.toDouble() / ts.toDouble())).toLong()
+            }
+            return Quality("AAC/M4A", 0, 0, 0, false, br, total)
+        }
+        // ---------- 兜底：按 Content-Type / 魔数给个中性格式 ----------
+        val fmt = when {
+            ct?.contains("flac", true) == true -> "FLAC"
+            ct?.contains("wav", true) == true -> "WAV"
+            ct?.contains("mpeg", true) == true || ct?.contains("mp3", true) == true -> "MP3"
+            ct?.contains("mp4", true) == true || ct?.contains("aac", true) == true -> "AAC"
+            ct?.contains("ogg", true) == true -> "Ogg"
+            ct?.contains("octet-stream", true) == true -> "音频流"
+            else -> ct?.substringAfter('/')?.uppercase(Locale.US) ?: "音频"
+        }
+        return Quality(fmt, 0, 0, 0, false, 0, total)
+    }
 
     /** 按请求档位取直链；缺档时先向低档、再向高档找，返回 (url, 实际档位) */
     fun playUrlWithLevel(ssid: String, q: String): Pair<String, String>? {

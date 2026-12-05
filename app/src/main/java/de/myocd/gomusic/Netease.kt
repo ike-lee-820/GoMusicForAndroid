@@ -42,7 +42,7 @@ const val NM_PREFIX = "nm"
 /**
  * 26.12.32：API 基址改为动态线路。
  *
- * 测速完成前是线路⑤，测速完成后由 [RouteManager] 切到最先响应的那条；
+ * 测速完成前是线路②，测速完成后由 [RouteManager] 切到最先响应的那条；
  * 每次拼 URL 时才读，已发出的在途请求不受影响。所有 get / getOnce /
  * lyric / lyricRawNew / 社交 / 录制 都通过它，不需要逐个改调用点。
  */

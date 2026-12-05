@@ -1294,7 +1294,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 // 26.12.32：以前只打单一 cloud.iobit 地址、且复用 15s 的
                 // Http.client —— 这个部署一慢或 403，raw 就是 null，索引
-                // 永远落不了盘。现在用五条线路同路径 + 原地址并发竞速，
+                // 永远落不了盘。现在用两条线路同路径 + 原地址并发竞速，
                 // 任一 2xx 且返回 JSON 立刻胜出，短超时 8 秒。
                 val raw: String? = withContext(Dispatchers.IO) {
                     try { InsertLib.fetchIndex() } catch (e: Exception) { null }
@@ -1485,7 +1485,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         runCatching { Netease.cookie = prefs.nmCookie }
         runCatching { L10n.choose(prefs.appLang) }
         runCatching { InsertLib.ensure(app) }
-        // 26.12.32：启动即确定默认线路⑤并并发测速；每一项独立兜底，
+        // 26.12.32：启动即确定默认线路②并并发测速；每一项独立兜底，
         // 测速本身不阻塞首帧，也不碰 DevLog（走 LogHook 间接层）。
         runCatching { RouteManager.init(app); syncRouteState() }
         runCatching { probeRoutes() }
@@ -2205,12 +2205,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 自动选择最快线路开关 */
     var routeAuto by mutableStateOf(true); private set
     /** 手动指定的线路序号 */
-    var routeManual by mutableStateOf(4); private set
-    /** 五条线路最近一次测速耗时（ms），-1 = 失败 / 未测 */
-    var routeMs by mutableStateOf(List(5) { -1L }); private set
+    var routeManual by mutableStateOf(1); private set
+    /** 各线路最近一次测速耗时（ms），-1 = 失败 / 未测 */
+    var routeMs by mutableStateOf(List(RouteManager.ROUTES.size) { -1L }); private set
     var routeProbing by mutableStateOf(false); private set
     /** 当前生效的线路域名，界面实时显示 */
-    var routeHost by mutableStateOf("ocdmusic.ccwu.cc"); private set
+    var routeHost by mutableStateOf("mapi.myocd.de5.net"); private set
 
     private fun syncRouteState() {
         routeAuto = RouteManager.auto
@@ -2220,12 +2220,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         routeProbing = RouteManager.probing
     }
 
-    /** 启动时测速：竞速不阻塞，测速完成前已经是线路⑤ */
+    /** 启动时测速：竞速不阻塞，测速完成前已经是线路② */
     private fun probeRoutes() {
         viewModelScope.launch(Dispatchers.IO) {
             try { RouteManager.probe() } catch (e: Exception) { }
             withContext(Dispatchers.Main) { syncRouteState() }
-            // 后台把五条线路都测完后，再刷新一次每条耗时
+            // 后台把两条线路都测完后，再刷新一次每条耗时
             delay(8_000L)
             withContext(Dispatchers.Main) { syncRouteState() }
         }
@@ -2242,7 +2242,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         syncRouteState()
     }
 
-    /** 设置页「测试线路」：五条全部跑完再显示每条耗时 */
+    /** 设置页「测试线路」：两条全部跑完再显示每条耗时 */
     fun testRoutes() {
         routeProbing = true
         viewModelScope.launch(Dispatchers.IO) {

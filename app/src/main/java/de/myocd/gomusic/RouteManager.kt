@@ -14,12 +14,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 26.12.32：启动时对五条线路并发测速，最先完成的那条作为本次会话的 API 基址。
- *
- * 用户给的固定顺序：
- *   ① music.proxy.iobit.de5.net  ② mapi.myocd.de5.net
- *   ③ netease-music-virid.vercel.app  ④ api.driveme.zh.kg
- *   ⑤ ocdmusic.ccwu.cc（测速完成前的默认线路）
+ * 26.12.32：启动时对候选线路并发测速，最先完成的那条作为本次会话的 API 基址。
+ * 26.12.33：按用户要求只保留两条 ——
+ *   ① music.proxy.iobit.de5.net  ② mapi.myocd.de5.net（测速完成前的默认线路）
  *
  * 「完成」的定义：在 7.5 秒内拿到任意 HTTP 响应（2xx~4xx 都算服务端活着），
  * 超时 / 连接失败不算。测速是纯竞速，不阻塞启动，也不改任何在途请求：
@@ -30,13 +27,13 @@ object RouteManager {
     val ROUTES: List<String> = listOf(
         "https://music.proxy.iobit.de5.net",
         "https://mapi.myocd.de5.net",
-        "https://netease-music-virid.vercel.app",
-        "https://api.driveme.zh.kg",
-        "https://ocdmusic.ccwu.cc",
     )
 
-    /** 测速完成前固定使用线路⑤ */
-    const val FALLBACK_INDEX = 4
+    /**
+     * 测速完成前固定使用线路② —— 原项目一直用的就是 mapi，
+     * 原来的兜底线路已移除，不能继续拿它当默认值。
+     */
+    const val FALLBACK_INDEX = 1
 
     @Volatile private var chosen: Int = FALLBACK_INDEX
     @Volatile private var manual: Int = FALLBACK_INDEX
@@ -66,7 +63,7 @@ object RouteManager {
         val p = Prefs(ctx)
         auto = p.routeAuto
         manual = p.routeManual.coerceIn(0, ROUTES.lastIndex)
-        // 每次启动都从线路⑤开始，测速结果出来再换，绝不留上一次的慢线路
+        // 每次启动都从线路②开始，测速结果出来再换，绝不留上一次的慢线路
         chosen = FALLBACK_INDEX
         winnerIndex = -1
     }
@@ -160,7 +157,7 @@ object RouteManager {
         }
     }
 
-    /** 设置页「测试线路」：等五条全部跑完，返回每条耗时 */
+    /** 设置页「测试线路」：等两条全部跑完，返回每条耗时 */
     suspend fun testAll(): LongArray = coroutineScope {
         if (!busy.compareAndSet(false, true)) return@coroutineScope lastMs
         probing = true

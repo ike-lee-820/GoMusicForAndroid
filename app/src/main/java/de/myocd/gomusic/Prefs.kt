@@ -524,9 +524,9 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("route_auto", true)
         set(v) { sp.edit().putBoolean("route_auto", v).apply() }
 
-    /** 手动指定的线路序号，默认 4 = 线路⑤ */
+    /** 手动指定的线路序号，默认 1 = 线路② */
     var routeManual: Int
-        get() = sp.getInt("route_manual", 4)
+        get() = sp.getInt("route_manual", 1)
         set(v) { sp.edit().putInt("route_manual", v).apply() }
 
     // ---------- 26.12.26：开发者模式 ----------

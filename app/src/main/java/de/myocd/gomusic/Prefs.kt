@@ -529,6 +529,17 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("route_manual", 1)
         set(v) { sp.edit().putInt("route_manual", v).apply() }
 
+    // ---------- 26.12.38：边听边缓存 ----------
+    /**
+     * 播放时把网络音源边播边写进 [PlayCache]，并由 [PreCache] 主动把
+     * 「整首当前 + 整首下一首」补完。关闭后播放器直接读网络、不写缓存、
+     * 也不预缓存下一首；已缓存的内容保留，清缓存走设置里的「清除缓存」。
+     * 默认 true：保持 26.12.34 起的行为，用户可在设置里关掉省带宽。
+     */
+    var listenCache: Boolean
+        get() = sp.getBoolean("listen_cache_v1", true)
+        set(v) { sp.edit().putBoolean("listen_cache_v1", v).apply() }
+
     // ---------- 26.12.26：开发者模式 ----------
 
     /** 「我的」页连点五次大标题开启；设置里可关闭 */

@@ -77,6 +77,13 @@ object PreCache {
         quality: String,
         level: String?,
     ) {
+        // 26.12.38：设置里关掉「边听边缓存」后，整首预缓存也不跑。
+        // 放在最前面，即便别处漏判也不会偷偷下载整首占带宽。
+        if (!Prefs(ctx).listenCache) {
+            cancel()
+            PlayCache.setKeep(emptySet())
+            return
+        }
         val key = "$curSsid|$nextSsid|$quality|${level.orEmpty()}"
         if (key == lastKey && job?.isActive == true) return
         lastKey = key
@@ -87,6 +94,7 @@ object PreCache {
                 delay(START_DELAY_MS)
                 if (!isActive) return@launch
                 val p = Prefs(app)
+                if (!p.listenCache) return@launch
                 Netease.cookie = p.nmCookie
                 InsertLib.ensure(app)
 

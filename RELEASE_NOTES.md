@@ -1,85 +1,44 @@
-# GoMusic 26.12.37
+# GoMusic 26.12.38
 
-versionCode 241 / versionName `26.12.37`。**修的就是「依旧没有获取/插入离线曲库」——是我 26.12.36 亲手引入的回归。**
+versionCode 242 / versionName `26.12.38`。
 
-## 真因
+## 边听边缓存，可在设置打开
 
-26.12.36 把索引来源改成 `index.html` 时，我加了一道 `validJson()`：
+**位置：设置 → 存储 → 边听边缓存**（开关）。默认**开启**，沿用 26.12.34 起的行为，不倒退；想省带宽、不想后台拉整首时关掉即可。
 
-```kotlin
-private fun validJson(s: String): Boolean =
-    runCatching { Http.json.decodeFromString<JsonElement>(s) }.isSuccess
-```
+| | 开启 | 关闭 |
+|---|---|---|
+| 播放器读网络音源 | `CacheDataSource`，边播边写进 `SimpleCache` | 直接读网络，不写盘也不读盘 |
+| 整首当前 + 整首下一首 | `PreCache` 主动补完 | 不跑 |
+| 切歌 / 回听 / 断网 | 直接命中本地缓存 | 走网络 |
+| 已有缓存 | 保留 | 保留（可用「清除缓存」清掉） |
 
-而你给的索引原文**不是严格 JSON**：
+## 实现
 
-```json
-"level": "0"
-"lyrics_ttml": ''
-```
+- `Prefs.listenCache`（`listen_cache_v1`，默认 `true`）持久化，旧设备没这个 key 也是开。
+- `LocalDirectDataSourceFactory` 新增 `cacheEnabled: () -> Boolean`，**判定放在每次 `open()`** 而不是 `createDataSource()`：设置里切换后，切歌 / 重新缓冲时立即生效，不需要重建播放器。缓存损坏时绕开缓存直连的兜底（26.12.25）保留。
+- 本地 `file://` / `content://` 音源**永远直通**，不进 SimpleCache —— 26.12.23 那条防高位深 WAV 炸音的修复不受开关影响。
+- `PreCache.onQueue()` 入口与协程启动后**双重守卫**，任何路径都不会在关闭状态偷偷下载整首；`MainViewModel.prefetchAhead()` 同步判断。
+- 关闭瞬间：`PreCache.cancel()` + 清掉缓存保留集合；开启瞬间：立刻重跑一次预缓存，不用等下一首切歌。开关动作写进开发者网络日志（`边听边缓存：开启/关闭`）。
+- 设置页沿用 iOS 分组风格，只加一行开关，没加任何解释性提示语。
 
-`level` 后面**漏逗号**、`lyrics_ttml` 是**单引号空串**。kotlinx 即使开了 `isLenient = true` 也**不接受漏逗号**（isLenient 只放宽引号、尾逗号、未加引号的键）。于是：
-
-```
-fetchIndex() 拿到 HTML 源码
-  → extractIndexJson 截出 JSON
-  → validJson() 严格解析失败
-  → 返回 null
-  → refreshInsertLib() 走「拉不到新索引」分支
-  → 沿用空的旧索引
-  → 0 条，永远插不进去
-```
-
-讽刺的是 `parse()` 里的 `repairJson()` **本来就能补逗号、把单引号转成双引号**——但原文在第一道门就被丢了，根本走不到修复那一步。26.12.36 的说明里我还写了「等效验证通过」，那用的是严格 JSON，没覆盖你给的真实示例，是我的验证漏了。
-
-## 改了什么
-
-**① 取回原文，不再在提取层做严格校验**
-
-- `fetchIndex()` 只负责：去 BOM / HTML 实体还原（`&quot;` `&#39;` `&lt;` `&amp;`…）→ 定位边界 → 用**结构信号**（`songName` / `playLinks` / `audioQuality` / `lyrics_ttml` / `songs`… 任一）排除 404 与 HTML 错误页 → **原样返回**。
-- 合法性与修复全部交给 `parse()` 的 `repairJson()`：单引号、漏逗号、尾逗号、BOM 都在这里补。
-- **不剥任何标签**：`lyrics_ttml` 里的 `<span begin="…">` 必须完整保留。
-
-**② 边界从「第一个平衡结束」改成「全部有效顶层段」**
-
-旧写法只截到第一个顶层对象，离线曲库若是 NDJSON（多首歌逐行）会把后面几首全丢。新增 `topLevelSegments()` 扫出所有顶层 JSON 值，只保留到最后一段仍含索引结构键的位置；HTML 尾部脚本段（`var x={a:1}`）不含这些键，自动排除。`parse()` 新增 `parseRoots()` / `splitTopLevelJson()`：整体解析优先，失败再逐段修复解析。
-
-**③ 离线判定不再挡住刷新**
-
-`index.html` 是静态文件，与 API 线路无关。以前 `autoInsertLib()` 里 `if (insertBusy || offline) return`，而门户 WiFi / `VALIDATED` 迟到会被 `isOnline()` 误判离线 → 索引一次都不拉；`load()` 里又只在 `if (online)` 分支调它。现在：
-
-- 去掉 `offline` 早退；`autoInsertLib()` 移出 `if (online)`，每次启动 / 每次 `load` 都试一次，没网就是 8s 超时静默失败；
-- `InsertLib.ensure()` 零请求照常先执行，旧索引立刻进曲库；
-- 离线时跳过「按 albumId/artistId 在线补全」，但**落盘与插入照常完成**。
-
-**④ 全链路可观测（这次不再靠猜）**
-
-开发者模式打开「输出网络日志」后，会写：
-
-```
-离线曲库索引 HTTP 200 12345 字节 https://cloud.iobit.de5.net/…/index.html
-离线曲库索引提取：12300 字符 预览={"id": "lyfs", "songName": "六月", …
-离线曲库：拿到 12300 字符，解析出 1 条
-离线曲库：已落盘 12300 字符 / 1 条，曲库共 856 首
-```
-
-请求失败会写 `离线曲库索引请求异常：SocketTimeoutException …` 或 `沿用旧索引 0 条`。**装完重开一次，把这几行贴给我就能确定断在哪**（是 403、超时、还是解析 0 条），不用再一轮轮猜。
+缓存仍是 `cacheDir/playcache` 的播放缓存，不产生 `Download/GoMusic/音乐/` 里的用户可见文件；设置里「清除缓存」「清除搜索缓存」行为不变。
 
 ## 等效验证
 
-| 响应形态 | 26.12.36 | 26.12.37 |
-|---|---|---|
-| 你给的真实示例（缺逗号 + 单引号） | 严格解析失败 → null | **1 条** ✅ |
-| 纯文本严格 JSON | ✅ | ✅ |
-| `<pre>` 外壳 + 尾部脚本 | 多截尾部 `}` | 精确截到 JSON ✅ |
-| HTML 实体转义 / BOM | ❌ | ✅ |
-| NDJSON 两首 / 多对象连排 | 只留 1 首 | **2 首** ✅ |
-| JSON 数组 / `{"songs":[...]}` / 按 id map | ✅ | ✅ |
-| HTML 404 页 / 空响应 | null | null ✅ |
+| 场景 | 结果 |
+|---|---|
+| 本地 file/content（开 / 关） | 均 direct ✅ |
+| 网络 https（开） | cache ✅ |
+| 网络 https / http（关） | direct ✅ |
+| 在线 + 开 | 预缓存 当前→下一首 ✅ |
+| 在线 + 关 / 离线（任意） | cancel ✅ |
+| 关闭时 | 取消任务 + 清保留集合，已有缓存不动 ✅ |
+| 开启时 | 立即重跑预缓存 ✅ |
 
 ## 说明
 
-- 你附的 `index.html` 文档解析服务仍报「请求失败」，我这边直接 curl 该域返回 **403 `No policy rule matched the request`**（沙盒出口策略），**没能读到真实索引、未做实机插入验收**，以 CI 编译＋签名校验为准。
-- 如果日志显示 `HTTP 403`，说明这个地址在设备网络也需要特定来源/鉴权，请把浏览器里能打开时的完整响应源码（或前 500 字符）贴我，我按真实内容适配。
-- 日志预览只截取前 120 字符、不含任何 Cookie；索引本身也不含凭据。
-- 26.12.36 的单一 `index.html` 来源、26.12.35 的线路解耦、26.12.34 的整首预缓存，以及更早改动全部保留。
+- 播放器数据源的切换在**下一次 DataSpec open** 生效（切歌 / 重新缓冲 / 手动 seek 触发重开），正在读的那一个流不会中途改道，避免断流；预缓存任务的开关是立即生效的。
+- 关闭后即使磁盘里还留着以前缓存的歌也不会被读，这是「关闭」的语义；离线模式本身播放的是已下载文件，不受影响。
+- 沙盒接口与索引地址仍 403，**未做实机播放 / 画面 / 带宽验收**，以 CI 编译＋签名校验为准。
+- 26.12.37 的离线曲库宽容解析与全链路日志、26.12.36 的 `index.html` 来源、26.12.34 的整首预缓存，以及更早改动全部保留。

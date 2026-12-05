@@ -3831,6 +3831,30 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 存储 ----------
             IosSectionTitle("存储")
             VS(8)
+            // 26.12.38：边听边缓存开关。关掉后播放器直连、不写缓存，
+            // 也不再预缓存下一首；已有缓存保留，可用下面「清除」清掉。
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(go.surface)
+                    .clickable { vm.setListenCache(!vm.listenCacheOn) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Txt("边听边缓存", 14, weight = FontWeight.Medium)
+                }
+                Switch(
+                    checked = vm.listenCacheOn,
+                    onCheckedChange = { vm.setListenCache(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = OnPrimary,
+                        checkedTrackColor = go.primary,
+                        uncheckedThumbColor = go.muted,
+                        uncheckedTrackColor = go.surfaceHi,
+                    ),
+                )
+            }
+            VS(8)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .padding(horizontal = 12.dp, vertical = 10.dp),

@@ -372,6 +372,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // ---------- 网易云曲库 ----------
     /** 是否在设置里开启「接入网易云曲库」 */
     var nmOn by mutableStateOf(prefs.nmEnabled); private set
+    /** 26.12.38：设置里「边听边缓存」开关，默认开（沿用 26.12.34 行为） */
+    var listenCacheOn by mutableStateOf(prefs.listenCache); private set
     /** 网易云账号昵称，空 = 未登录（未登录时不使用网易云搜索） */
     var nmUser by mutableStateOf(prefs.nmAccount.ifBlank { null }); private set
     /**
@@ -1534,6 +1536,26 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 26.12.27：MainActivity.onResume 调用，证明这次启动已经活到前台 */
     fun markLaunchAlive() { prefs.devLaunching = false }
+
+    /**
+     * 26.12.38：「边听边缓存」开关。
+     *
+     * 关闭：立即取消整首预缓存、清空保留集合；播放器数据源在下次 open
+     * （切歌 / 重新缓冲）时自动改走直连，不写盘也不读盘。已有缓存保留，
+     * 仍可用「清除缓存」清掉。
+     * 打开：立刻重跑一次预缓存，不用等下一首切歌。
+     */
+    fun setListenCache(on: Boolean) {
+        listenCacheOn = on
+        prefs.listenCache = on
+        NmLog.note(if (on) "边听边缓存：开启" else "边听边缓存：关闭")
+        if (!on) {
+            PreCache.cancel()
+            PlayCache.setKeep(emptySet())
+        } else if (!offline) {
+            runCatching { prefetchAhead() }
+        }
+    }
 
     fun setNmEnabled(on: Boolean) {
         nmOn = on
@@ -4450,7 +4472,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 26.12.34：播放时优先把「整首当前 + 整首下一首」补进播放缓存。
         // 必须放在下面的 ids 判空之前 —— 队列只有一首歌时同样要缓存当前首，
         // 也不能被 1.5 秒预取去重挡住（PreCache 自己按 cur/next 去重）。
-        if (offline) {
+        // 26.12.38：开关关闭时不跑整首预缓存，也不占带宽
+        if (offline || !p.listenCache) {
             PreCache.cancel()
         } else {
             val at = c.currentMediaItemIndex

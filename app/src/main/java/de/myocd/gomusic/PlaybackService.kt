@@ -278,8 +278,11 @@ class PlaybackService : MediaSessionService() {
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         // 26.12.23：本地 file/content 音源直接读，不经过 SimpleCache
+        // 26.12.38：「边听边缓存」开关在每次 open 时判定，设置里切换后
+        // 切歌 / 重新缓冲即生效，不需要重建播放器。
+        val dsPrefs = Prefs(applicationContext)
         val dsFactory = ResolvingDataSource.Factory(
-            LocalDirectDataSourceFactory(upstream, cached), resolver,
+            LocalDirectDataSourceFactory(upstream, cached, { dsPrefs.listenCache }), resolver,
         )
 
         // 加大缓冲：默认的缓冲量偏小，网络一抖就容易停下来转圈。

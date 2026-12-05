@@ -137,6 +137,8 @@ object L10n {
         arrayOf("批量操作", "Bulk Actions", "Actions groupées", "Групповые действия", "Acciones en lote", "إجراءات جماعية"),
         arrayOf("刷新", "Refresh", "Actualiser", "Обновить", "Actualizar", "تحديث"),
         arrayOf("重新扫描", "Rescan", "Réanalyser", "Пересканировать", "Volver a analizar", "إعادة المسح"),
+        arrayOf("开启完整文件访问以扫描全部音频", "Enable full file access to scan all audio", "Autoriser l'accès complet aux fichiers pour analyser tous les audios", "Разрешить полный доступ к файлам для сканирования всей музыки", "Permitir acceso completo a archivos para analizar todo el audio", "تمكين الوصول الكامل إلى الملفات لمسح جميع الصوتيات"),
+        arrayOf("开启", "Enable", "Activer", "Включить", "Activar", "تفعيل"),
         arrayOf("简介", "About", "À propos", "Описание", "Acerca de", "نبذة"),
         arrayOf("关于", "About", "À propos", "Об исполнителе", "Acerca de", "عن"),
         arrayOf("相似歌手", "Similar Artists", "Artistes similaires", "Похожие исполнители", "Artistas similares", "فنانون مشابهون"),

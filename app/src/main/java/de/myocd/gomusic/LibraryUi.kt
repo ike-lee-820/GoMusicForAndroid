@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -60,7 +61,14 @@ import androidx.compose.ui.window.Dialog
 @Composable
 fun LibraryPage(vm: MainViewModel) {
     val go = LocalGo.current
-    LaunchedEffect(Unit) { vm.scanLibrary() }   // 只读缓存，不重新扫描
+    val ctx = LocalContext.current
+    // 26.12.22：进资料库自动引导「所有文件访问权限」，拿到后由
+    // MainActivity 回调 vm.onAllFilesAccessResult() 全盘重扫
+    LaunchedEffect(Unit) {
+        vm.scanLibrary()
+        vm.requestAllFilesAccess()
+    }
+    val needAllFiles = !StorageAccess.allFilesGranted(ctx)
     var showCreate by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var actionSong by remember { mutableStateOf<Song?>(null) }
@@ -109,6 +117,23 @@ fun LibraryPage(vm: MainViewModel) {
             Spacer(Modifier.width(6.dp))
             // 26.12.9：只有这里会全量重扫；进页面 / MediaStore 变化都不再自动刷新
             LibIconButton(Icons.Outlined.Refresh, S("重新扫描")) { vm.scanLibrary(force = true) }
+        }
+
+        // ---------- 26.12.22：所有文件访问权限（缺才显示，30dp 紧凑条） ----------
+        if (needAllFiles) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(go.primary.copy(alpha = 0.10f))
+                    .clickable { vm.requestAllFilesAccess(force = true) }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.Add, null, tint = go.primary, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(8.dp))
+                Txt(S("开启完整文件访问以扫描全部音频"), 12, Modifier.weight(1f), color = go.on)
+                Txt(S("开启"), 12, color = go.primary)
+            }
         }
 
         // ---------- 搜索 ----------

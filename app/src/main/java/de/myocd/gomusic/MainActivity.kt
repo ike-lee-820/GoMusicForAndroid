@@ -36,6 +36,14 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val storagePermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // 26.12.22：资料库全盘扫描的读权限（13+ READ_MEDIA_AUDIO / 6~12 READ_EXTERNAL_STORAGE）
+    private val readAudioPermission =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    // 26.12.22：「所有文件访问权限」由资料库页触发，回到前台后重扫
+    private val allFilesPermission =
+        registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult(),
+        ) { vm.onAllFilesAccessResult() }
     private val phonePermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             vm.onPhonePermissionResult(granted)
@@ -63,6 +71,9 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         // Android 9 及以下写公共下载目录需要存储权限
         if (Build.VERSION.SDK_INT < 29) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        // 26.12.22：启动时就申请音频读权限，否则 MediaStore 查询恒为空、
+        // File API 也读不到公共目录，资料库会一直是空的
+        readAudioPermission.launch(StorageAccess.readPermissions())
         if (savedInstanceState == null) {
             vm.handleLink(intent?.data)
             intent?.let { vm.playExternalAudio(it) }
@@ -85,6 +96,11 @@ class MainActivity : ComponentActivity() {
             // 检查完成后若发现新版本，自动弹一次
             LaunchedEffect(vm.updateInfo, vm.updateChecking) {
                 if (!vm.updateChecking) vm.maybeShowUpdateDialog()
+            }
+            // 26.12.22：资料库页请求「所有文件访问权限」→ 跳系统设置
+            LaunchedEffect(vm.needAllFilesPerm) {
+                if (vm.consumeAllFilesPerm())
+                    allFilesPermission.launch(StorageAccess.allFilesIntent(this@MainActivity))
             }
             // 申请「安装未知应用」权限
             LaunchedEffect(vm.needInstallPerm) {

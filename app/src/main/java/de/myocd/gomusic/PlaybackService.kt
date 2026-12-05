@@ -298,7 +298,7 @@ class PlaybackService : MediaSessionService() {
         SurroundBridge.attach(surroundProcessor)
         SurroundBridge.apply(initialPrefs.surroundOn, initialPrefs.surroundStrength)
         val renderers = buildKernelRenderersFactory(this, eqProcessor, surroundProcessor)
-        val p = ExoPlayer.Builder(this, renderers)
+        val builder = ExoPlayer.Builder(this, renderers)
             .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(dsFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(buildAttrs(), true)
@@ -308,7 +308,9 @@ class PlaybackService : MediaSessionService() {
             // 暂停/播完自动释放，不会白耗电。
             // 用 WAKE_MODE_NETWORK：我们是边播边缓存，缓冲时要能继续联网。
             .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
+        // 26.12.22：高位深音频不走 offload DSP（192kHz/32float 必炸）
+        disableAudioOffload(builder, renderers)
+        val p = builder.build()
         player = p
 
         // 点通知回应用（media3 默认只带 launcher intent，部分 ROM 会跳到空白页）

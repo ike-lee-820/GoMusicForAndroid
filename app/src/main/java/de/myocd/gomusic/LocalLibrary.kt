@@ -11,29 +11,34 @@ import java.io.File
 import kotlinx.serialization.encodeToString
 
 /**
- * 26.12.2：资料库数据层。
+ * 26.12.22：资料库数据层 —— **完全扫描所有文件**。
  *
  * 四路汇总，按「文件名 + 字节数」去重：
- *  ① 系统媒体库全部音频（MediaStore.Audio.Media）
+ *  ① 系统媒体库全部音频（MediaStore.Audio.Media，需要 READ_MEDIA_AUDIO / READ_EXTERNAL_STORAGE）
  *  ② App 下载目录里的全部已下载歌曲
  *  ③ 用户在资料库页手动导入的音频（SAF Uri，持久化授权后存入 Prefs）
- *  ④ 公共目录（Music / Download / Documents / Podcasts / Ringtones）递归找音频文件，
- *     只依赖系统媒体库会漏掉没被 MediaScanner 索引的文件 —— 26.12.2 补上这一路。
+ *  ④ **全盘递归**：从 /storage/emulated/0、/storage 下每一个卷（外置 SD 卡）、
+ *     App 私有内外目录出发，遍历所有子目录，不再限定「6 个公共目录 / 6 层 / 6000 文件」。
+ *     拿到「所有文件访问权限」后 File API 能直接读到未被 MediaScanner 索引的文件。
  *
- * 每首歌优先读文件内置标签（SongTags.read → LocalAudio.songOf → MediaStore 兜底），
- * 空元信息归「未知」。ssid 沿用 `dev:` 前缀，播放器/歌词链路直接复用，
- * 且明确不参与云端歌单上传。
+ * 格式：MP3 / WMA / WAV / APE / FLAC / OGG / AAC 全部识别（另含 m4a / opus /
+ * aiff / dsf / wv / tta 等常见容器）。每首歌优先读文件内置标签
+ * （SongTags.read → LocalAudio.songOf → 直接路径 MediaMetadataRetriever → 文件名），
+ * 空元信息归「未知」。ssid 沿用 `dev:` 前缀，且明确不参与云端歌单上传。
  */
 object LocalLibrary {
 
     const val UNKNOWN = "未知"
 
+    /** 26.12.22：用户点名的 7 种格式全部在内，另兼容常见无损/有损容器 */
     private val AUDIO_EXT = setOf(
-        "mp3", "flac", "ape", "wav", "m4a", "aac", "ogg", "oga", "opus",
-        "wma", "aiff", "aif", "dsf", "dff", "m4b", "amr", "mp4", "3gp",
+        "mp3", "wma", "wav", "ape", "flac", "ogg", "aac",
+        "m4a", "oga", "opus", "aiff", "aif", "aifc", "dsf", "dff",
+        "wv", "tta", "mp2", "mpga", "m4b", "amr", "mp4", "3gp", "mka", "caf", "ac3",
     )
-    private val MAX_SCAN_FILES = 6000
-    private val MAX_SCAN_DEPTH = 6
+    /** 只防病态目录（软链环 / 百万级文件），正常设备远达不到，不截断音频数量 */
+    private const val MAX_WALK_ENTRIES = 400_000
+    private const val MAX_WALK_DEPTH = 64
 
     /** 归一化分组键：空 / 未知 / <unknown> 一律并到「未知」 */
     fun key(v: String?): String {
@@ -55,8 +60,11 @@ object LocalLibrary {
         val out = LinkedHashMap<String, Song>()
         val seen = HashSet<String>()
 
-        fun add(uri: Uri, fallback: Triple<String, String, String>, hint: String? = null, size: Long = 0L) {
-            val song = songOf(ctx, uri, fallback) ?: return
+        fun add(
+            uri: Uri, fallback: Triple<String, String, String>,
+            hint: String? = null, size: Long = 0L, file: File? = null,
+        ) {
+            val song = songOf(ctx, uri, fallback, file) ?: return
             if (song.audioUri.orEmpty() in hidden) return
             val k = dedupKey(ctx, uri, hint, size, song)
             if (!seen.add(k)) return
@@ -130,41 +138,17 @@ object LocalLibrary {
             }
         }
 
-        // ④ 公共目录递归找音频（补上未被 MediaStore 索引的文件）
+        // ④ 26.12.22：完全扫描所有文件 —— 所有存储卷的所有目录，无公共目录白名单
         runCatching {
-            val roots = listOf(
-                Environment.DIRECTORY_MUSIC,
-                Environment.DIRECTORY_DOWNLOADS,
-                Environment.DIRECTORY_DOCUMENTS,
-                Environment.DIRECTORY_PODCASTS,
-                Environment.DIRECTORY_RINGTONES,
-                Environment.DIRECTORY_ALARMS,
-            ).mapNotNull { d -> runCatching {
-                Environment.getExternalStoragePublicDirectory(d)
-            }.getOrNull() }
-                .filter { it.exists() && it.isDirectory }
-            var count = 0
-            for (root in roots) {
-                val it = root.walkTopDown().maxDepth(MAX_SCAN_DEPTH).iterator()
-                while (it.hasNext() && count < MAX_SCAN_FILES) {
-                    val f = it.next()
-                    if (!f.isFile || !isAudioName(f.name)) continue
-                    count++
-                    add(Uri.fromFile(f), Triple(f.name.substringBeforeLast('.'), "", ""),
-                        f.name, f.length())
-                }
-            }
-            // App 私有外部目录（下载封面/音频也在这里）
-            runCatching {
-                ctx.getExternalFilesDir(null)?.let { root ->
-                    root.walkTopDown().maxDepth(4).filter { it.isFile && isAudioName(it.name) }
-                        .take(1000).forEach { f ->
-                            add(Uri.fromFile(f),
-                                Triple(f.name.substringBeforeLast('.'), "", ""), f.name, f.length())
-                        }
-                }
+            for (f in scanAllFiles(ctx)) {
+                add(
+                    Uri.fromFile(f),
+                    Triple(f.name.substringBeforeLast('.'), "", ""),
+                    f.name, f.length(), f,
+                )
             }
         }
+
         return out.values.toList()
     }
 
@@ -172,6 +156,88 @@ object LocalLibrary {
         val d = n.lastIndexOf('.')
         return d >= 0 && d < n.lastIndex && n.substring(d + 1).lowercase() in AUDIO_EXT
     }
+
+    /**
+     * 26.12.22：所有可访问的存储根。/storage 下每一个卷都扫（外置 SD 卡通常是
+     * /storage/XXXX-XXXX），不只扫 Environment.getExternalStoragePublicDirectory
+     * 那 6 个固定目录。逐目录 try/catch，某一卷没权限不影响其它卷。
+     */
+    private fun scanRoots(ctx: Context): List<File> {
+        val out = LinkedHashSet<File>()
+        fun put(f: File?) {
+            if (f == null) return
+            runCatching { if (f.exists()) out.add(f.canonicalFile) }
+        }
+        put(Environment.getExternalStorageDirectory())
+        put(File("/sdcard"))
+        runCatching {
+            File("/storage").listFiles()?.forEach { v ->
+                if (v.isDirectory && v.name != "emulated" && v.name != "self") put(v)
+            }
+        }
+        runCatching { ctx.getExternalFilesDirs(null)?.forEach { put(it) } }
+        put(ctx.getExternalFilesDir(null))
+        put(ctx.filesDir)
+        put(ctx.cacheDir)
+        return out.filter { it.isDirectory || isAudioName(it.name) }
+    }
+
+    /** 递归列出所有卷里的全部音频文件，无 6 层深度 / 6000 文件上限 */
+    private fun scanAllFiles(ctx: Context): List<File> {
+        val result = ArrayList<File>()
+        val visited = HashSet<String>()
+        var entries = 0
+        fun walk(dir: File, depth: Int) {
+            if (depth > MAX_WALK_DEPTH || entries > MAX_WALK_ENTRIES) return
+            val key = runCatching { dir.canonicalPath }.getOrNull() ?: return
+            if (!visited.add(key)) return
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+            for (f in children) {
+                entries++
+                if (entries > MAX_WALK_ENTRIES) return
+                when {
+                    f.isDirectory -> walk(f, depth + 1)
+                    isAudioName(f.name) -> result.add(f)
+                }
+            }
+        }
+        for (root in scanRoots(ctx)) {
+            if (root.isDirectory) walk(root, 0)
+            else if (isAudioName(root.name)) result.add(root)
+        }
+        return result
+    }
+
+    /**
+     * 直接路径读元信息：file:// Uri 在部分 ROM 上过不了 MediaMetadataRetriever，
+     * WMA / APE / AAC / OGG 这些容器也常解不出内嵌标签。用 setDataSource(path)
+     * 兜底，保证七种格式至少拿到标题 / 歌手 / 专辑 / 封面，实在没有再用文件名。
+     */
+    private data class FileMeta(
+        val title: String, val artist: String, val album: String, val cover: ByteArray?,
+    )
+
+    private fun directMeta(f: File): FileMeta? = runCatching {
+        val r = android.media.MediaMetadataRetriever()
+        try {
+            r.setDataSource(f.absolutePath)
+            val artist = r.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST,
+            )?.takeIf { it.isNotBlank() && !it.equals("<unknown>", true) }
+                ?: r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    .orEmpty()
+            FileMeta(
+                r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    .orEmpty(),
+                artist,
+                r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                    .orEmpty(),
+                r.embeddedPicture,
+            )
+        } finally {
+            runCatching { r.release() }
+        }
+    }.getOrNull()
 
     /** content Uri 与 file Uri 指向同一文件时用「文件名 + 大小」并掉 */
     private fun dedupKey(
@@ -190,19 +256,34 @@ object LocalLibrary {
         return "$name|$bytes"
     }
 
-    /** 单首歌：文件内置标签 → 系统解析 → MediaStore 兜底 */
-    private fun songOf(ctx: Context, uri: Uri, fallback: Triple<String, String, String>): Song? {
+    /** 单首歌：文件内置标签 → 系统解析 → 直接路径元数据 → 文件名兜底 */
+    private fun songOf(
+        ctx: Context, uri: Uri, fallback: Triple<String, String, String>, file: File? = null,
+    ): Song? {
         val base = runCatching { LocalAudio.songOf(ctx, uri) }.getOrNull()
         val ref = uri.toString()
         val tag = runCatching { SongTags.read(ctx, ref) }.getOrNull()
+        // 全盘扫描可能上千首，别对每首都再开一次 MediaMetadataRetriever：
+        // 只有容器标签 / 系统解析都缺时才走直接路径兜底
+        val direct = if (file != null && (base == null || tag == null)) directMeta(file) else null
         val ssid = base?.ssid ?: ("dev:" + ref.hashCode().toUInt().toString(16))
-        val title = firstNonBlank(tag?.title, base?.title, fallback.first, uri.lastPathSegment)
-        val artist = key(firstNonBlank(tag?.artist, base?.artist, fallback.second, ""))
-        val album = key(firstNonBlank(tag?.album, base?.album, fallback.third, ""))
+        val title = firstNonBlank(
+            tag?.title, base?.title, direct?.title, fallback.first, uri.lastPathSegment,
+        )
+        val artist = key(firstNonBlank(
+            tag?.artist, base?.artist, direct?.artist, fallback.second, "",
+        ))
+        val album = key(firstNonBlank(
+            tag?.album, base?.album, direct?.album, fallback.third, "",
+        ))
         if (title.isBlank() && artist == UNKNOWN && album == UNKNOWN) return null
         val cover = tag?.let { t ->
             t.cover?.let { bytes -> SongTags.ensureCover(ctx, ssid, bytes, t.coverMime) }
-        } ?: base?.coverUrl ?: fallbackCover(ctx, uri, ssid)
+        } ?: base?.coverUrl
+            ?: direct?.cover?.let { bytes ->
+                SongTags.ensureCover(ctx, ssid, bytes, SongTags.imageMime(bytes))
+            }
+            ?: fallbackCover(ctx, uri, ssid)
         return Song(
             ssid = ssid,
             title = title.ifBlank { UNKNOWN },

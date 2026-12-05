@@ -2330,6 +2330,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var librarySelected by mutableStateOf<Set<String>>(emptySet()); private set
     /** 最近一次全量扫描完成时间（界面显示缓存时间） */
     var libraryLastScan by mutableLongStateOf(0L); private set
+    /** 26.12.22：请求「所有文件访问权限」的一次性信号，由 MainActivity 跳系统设置 */
+    var needAllFilesPerm by mutableStateOf(false); private set
+    private var allFilesAsked = false
+    @Volatile private var lastCanScanAll = false
 
     /**
      * 26.12.9：启动时「读缓存 → 全量扫描一次 → 写缓存」。
@@ -2340,6 +2344,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     fun loadLibraryAtStart() {
         viewModelScope.launch {
+            libraryBusy = true
+            lastCanScanAll = StorageAccess.canScanAll(app)
             val cached = withContext(Dispatchers.IO) {
                 LocalLibrary.readCache(app) ?: emptyList()
             }
@@ -2354,6 +2360,39 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             libraryLastScan = System.currentTimeMillis()
             val ids = scanned.mapTo(HashSet()) { it.ssid }
             librarySelected = librarySelected.intersect(ids)
+            libraryBusy = false
+        }
+    }
+
+    /** 资料库页：缺「所有文件访问权限」时，本会话自动引导一次系统设置 */
+    fun requestAllFilesAccess(force: Boolean = false) {
+        if (StorageAccess.allFilesGranted(app)) return
+        if (allFilesAsked && !force) return
+        allFilesAsked = true
+        needAllFilesPerm = true
+    }
+
+    fun consumeAllFilesPerm(): Boolean {
+        if (!needAllFilesPerm) return false
+        needAllFilesPerm = false
+        return true
+    }
+
+    /** 从系统设置回来：拿到权限立刻全盘重扫，把之前漏掉的文件补进缓存 */
+    fun onAllFilesAccessResult() {
+        allFilesAsked = false
+        if (StorageAccess.canScanAll(app)) scanLibrary(force = true)
+        lastCanScanAll = StorageAccess.canScanAll(app)
+    }
+
+    /** 回前台：普通读权限从「无」变「有」时（首次授权）也补一次全盘扫描 */
+    fun checkStoragePermissionGain() {
+        val ok = StorageAccess.canScanAll(app)
+        if (ok && !lastCanScanAll) {
+            lastCanScanAll = true
+            scanLibrary(force = true)
+        } else {
+            lastCanScanAll = ok
         }
     }
 
@@ -4771,6 +4810,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 设置页来回切换时反复打全量请求。
      */
     fun onAppForeground() {
+        checkStoragePermissionGain()
         if (!canSyncCloud() || offline) return
         val now = System.currentTimeMillis()
         if (now - lastForegroundAt < 30_000L) return

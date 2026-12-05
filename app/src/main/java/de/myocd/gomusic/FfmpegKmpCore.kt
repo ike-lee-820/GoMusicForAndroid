@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 
@@ -59,9 +60,11 @@ fun buildKernelRenderersFactory(
     )
     // DefaultRenderersFactory 没有公开的 setAudioProcessors，音效链要通过
     // AudioSink 注入；1.4.1 的 buildAudioSink 是三参数版本。
-    // 26.12.21：撤销 26.12.20 的 16-bit 转换闸门 —— 24/32-bit（含 32-bit
-    // float）一律**原样直出、不降位深、不降幅/不限幅**。均衡器与环绕本身
-    // 只处理 16-bit，遇到高位深会自动返回 NOT_SET 旁路，不会动一个字节。
+    // 26.12.22：链首挂 PcmDirectAudioProcessor —— 24/32-bit（含 32-bit float）
+    // **原样直出、不降位深、不降幅**，只清掉 NaN/Inf 这类无效样本；16-bit
+    // 自动旁路，均衡器与环绕照常。它输出格式与输入完全一致，让 sink 不再
+    // 走内部 float→16bit 的整数 wrap 转换（>0 dBFS 样本溢出即爆裂声）。
+    val direct = PcmDirectAudioProcessor()
     val f = object : DefaultRenderersFactory(ctx) {
         @Suppress("DEPRECATION")
         protected override fun buildAudioSink(
@@ -69,19 +72,50 @@ fun buildKernelRenderersFactory(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean,
         ): AudioSink = DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(enableFloatOutput)
+            // 显式打开浮点输出：高位深原样交给系统 AudioTrack
+            .setEnableFloatOutput(true)
             .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf<AudioProcessor>(eq, surround))
+            .setAudioProcessors(arrayOf<AudioProcessor>(direct, eq, surround))
             .build()
     }
-    // 允许解码器把 32-bit float 原样交给音频输出：不让 media3 内部那条
-    // float→16-bit 转换（不 clamp，>0 dBFS 样本会整数溢出 wrap 成爆裂声）
-    // 介入。float 直出时由系统 AudioTrack 处理超范围样本，不会产生整数
-    // wrap；24/32-bit 整型同样不做任何位深/电平处理。
     f.setEnableAudioFloatOutput(true)
     f.setExtensionRendererMode(
         if (ffmpeg) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
         else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON,
     )
     return f
+}
+
+/**
+ * 26.12.22：禁用音频 offload。offload 把 PCM 直接交给设备 DSP，对
+ * 192kHz / 32-bit float / 24-32bit int 这类非标准规格支持极差，是
+ * 「高位深一播就炸音」最常见的来源；普通音质走非 offload 路径没有损失。
+ *
+ * 不同 media3 版本暴露的开关不同，用反射探测两条候选，编译期零依赖，
+ * 命中哪条用哪条，都不存在就跳过（由上面的直通闸门兜住）。
+ */
+@UnstableApi
+fun disableAudioOffload(builder: ExoPlayer.Builder, renderers: DefaultRenderersFactory) {
+    runCatching {
+        renderers.javaClass
+            .getMethod("setEnableAudioOffload", java.lang.Boolean.TYPE)
+            .invoke(renderers, false)
+    }
+    runCatching {
+        for (name in listOf(
+            "androidx.media3.exoplayer.audio.AudioOffloadPreferences",
+            "androidx.media3.common.AudioOffloadPreferences",
+        )) {
+            val c = runCatching { Class.forName(name) }.getOrNull() ?: continue
+            val bc = runCatching { Class.forName("$name\$Builder") }.getOrNull() ?: continue
+            val disabled = runCatching {
+                c.getField("AUDIO_OFFLOAD_MODE_DISABLED").getInt(null)
+            }.getOrDefault(0)
+            val b = bc.getDeclaredConstructor().newInstance()
+            bc.getMethod("setAudioOffloadMode", java.lang.Integer.TYPE).invoke(b, disabled)
+            val pref = bc.getMethod("build").invoke(b)
+            builder.javaClass.getMethod("setAudioOffloadPreferences", c).invoke(builder, pref)
+            break
+        }
+    }
 }

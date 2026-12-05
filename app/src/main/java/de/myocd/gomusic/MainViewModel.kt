@@ -6088,7 +6088,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         ).firstOrNull { it.isNotBlank() }
     }.getOrNull()
 
-    private fun fileOf(ref: String?): File? {
+    private fun fileOf(ref: String?): java.io.File? {
         if (ref.isNullOrBlank()) return null
         return runCatching {
             val u = Uri.parse(ref)

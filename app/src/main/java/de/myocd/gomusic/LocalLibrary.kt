@@ -22,7 +22,8 @@ import kotlinx.serialization.encodeToString
  *     拿到「所有文件访问权限」后 File API 能直接读到未被 MediaScanner 索引的文件。
  *
  * 格式：MP3 / WMA / WAV / APE / FLAC / OGG / AAC 全部识别（另含 m4a / opus /
- * aiff / dsf / wv / tta 等常见容器）。每首歌优先读文件内置标签
+ * aiff / dsf / wv / tta 等常见容器）。26.12.39：扩展名判定统一到 [AudioTypes]，
+ * mp4 / 3gp / mkv / avi 等视频容器不再被当成音频扫进来。每首歌优先读文件内置标签
  * （SongTags.read → LocalAudio.songOf → 直接路径 MediaMetadataRetriever → 文件名），
  * 空元信息归「未知」。ssid 沿用 `dev:` 前缀，且明确不参与云端歌单上传。
  */
@@ -30,12 +31,6 @@ object LocalLibrary {
 
     const val UNKNOWN = "未知"
 
-    /** 26.12.22：用户点名的 7 种格式全部在内，另兼容常见无损/有损容器 */
-    private val AUDIO_EXT = setOf(
-        "mp3", "wma", "wav", "ape", "flac", "ogg", "aac",
-        "m4a", "oga", "opus", "aiff", "aif", "aifc", "dsf", "dff",
-        "wv", "tta", "mp2", "mpga", "m4b", "amr", "mp4", "3gp", "mka", "caf", "ac3",
-    )
     /** 只防病态目录（软链环 / 百万级文件），正常设备远达不到，不截断音频数量 */
     private const val MAX_WALK_ENTRIES = 400_000
     private const val MAX_WALK_DEPTH = 64
@@ -64,6 +59,9 @@ object LocalLibrary {
             uri: Uri, fallback: Triple<String, String, String>,
             hint: String? = null, size: Long = 0L, file: File? = null,
         ) {
+            // 26.12.39：四路汇总的统一闸门。视频容器即使被 MediaStore 误索引、
+            // 或被用户从文件选择器选中，也不会进资料库。
+            if (AudioTypes.isVideoRef(uri.toString(), hint)) return
             val song = songOf(ctx, uri, fallback, file) ?: return
             if (song.audioUri.orEmpty() in hidden) return
             val k = dedupKey(ctx, uri, hint, size, song)
@@ -83,6 +81,7 @@ object LocalLibrary {
                 MediaStore.Audio.Media.ALBUM,
                 MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.MIME_TYPE,
             )
             ctx.contentResolver.query(
                 collection, projection, null, null,
@@ -94,12 +93,21 @@ object LocalLibrary {
                 val ixAlbum = c.getColumnIndex(MediaStore.Audio.Media.ALBUM)
                 val ixName = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                 val ixSize = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val ixMime = c.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
                 while (c.moveToNext()) {
                     val id = c.getLong(ixId)
                     val uri = ContentUris.withAppendedId(collection, id)
                     val name = if (ixName >= 0) c.getString(ixName).orEmpty() else ""
                     val size = if (ixSize >= 0) c.getLong(ixSize) else 0L
-                    if (name.isNotBlank() && !isAudioName(name)) continue
+                    val mime = if (ixMime >= 0) c.getString(ixMime).orEmpty() else ""
+                    // 26.12.39：部分 ROM 会把 mp4 视频索引进 Audio.Media。
+                    // MIME 明确是 video/ 直接跳过；显示名（或文件扩展名）
+                    // 不是音频白名单的也跳过，没有显示名时才交给后面的闸门。
+                    if (mime.startsWith("video/", true)) continue
+                    // 有扩展名才按白名单判；部分 ROM 的 DISPLAY_NAME 不带扩展名，
+                    // 这时交给 MIME + 下面的统一闸门，别把正常音频误删。
+                    if (name.isNotBlank() && AudioTypes.hasExt(name) &&
+                        !AudioTypes.isAudioName(name)) continue
                     add(
                         uri,
                         Triple(
@@ -134,6 +142,10 @@ object LocalLibrary {
                         if (i >= 0 && c.moveToFirst()) c.getString(i) else null
                     }
                 }.getOrNull().orEmpty()
+                // 26.12.39：以前这里不过滤，用户选到视频 / 历史里存了视频 Uri
+                // 就会一直留在资料库。有显示名时按音频白名单，认不出的交给闸门。
+                if (name.isNotBlank() && AudioTypes.hasExt(name) &&
+                    !AudioTypes.isAudioName(name)) return@forEach
                 add(uri, Triple(name.substringBeforeLast('.'), "", ""), name)
             }
         }
@@ -152,10 +164,7 @@ object LocalLibrary {
         return out.values.toList()
     }
 
-    private fun isAudioName(n: String): Boolean {
-        val d = n.lastIndexOf('.')
-        return d >= 0 && d < n.lastIndex && n.substring(d + 1).lowercase() in AUDIO_EXT
-    }
+    private fun isAudioName(n: String): Boolean = AudioTypes.isAudioName(n)
 
     /**
      * 26.12.22：所有可访问的存储根。/storage 下每一个卷都扫（外置 SD 卡通常是
@@ -317,15 +326,26 @@ object LocalLibrary {
         v.firstOrNull { !it.isNullOrBlank() && !it.equals("<unknown>", true) }?.trim().orEmpty()
 
     // ---------------------------------------------------------------- 26.12.9 缓存
-    private const val CACHE_FILE = "library_cache_v1.json"
+    /**
+     * 26.12.39：升 v2 —— 26.12.9 起的 v1 缓存里可能存过视频条目。
+     * 与 [readCache] 的过滤双保险：旧文件直接不读，启动全量扫描
+     * （本来每次启动都会跑）重建一份干净的缓存，不留任何残留。
+     */
+    private const val CACHE_FILE = "library_cache_v2.json"
 
     private fun cacheFile(ctx: Context): File = File(ctx.filesDir, CACHE_FILE)
 
-    /** 启动时读缓存立刻出列表；返回 null 表示还没有缓存，需要全量扫描 */
+    /**
+     * 启动时读缓存立刻出列表；返回 null 表示还没有缓存，需要全量扫描。
+     * 26.12.39：旧版本缓存里可能已经存了视频条目，回读时先滤掉，
+     * 不用等后台全量扫描写完就能看到干净的列表（扫描后还会再写回一次）。
+     */
     fun readCache(ctx: Context): List<Song>? = runCatching {
         val f = cacheFile(ctx)
         if (!f.isFile) null
-        else Http.json.decodeFromString<List<Song>>(f.readText()).takeIf { it.isNotEmpty() }
+        else Http.json.decodeFromString<List<Song>>(f.readText())
+            .filterNot { AudioTypes.isVideoRef(it.audioUri) }
+            .takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     /** 原子写：先写 .tmp 再 rename，避免写到一半被杀留下坏 JSON */
@@ -339,7 +359,10 @@ object LocalLibrary {
     /** 下载完成 / 手动导入时插入单曲，走与全量扫描完全相同的文件标签解析 */
     fun songOfUri(
         ctx: Context, uri: Uri, fallback: Triple<String, String, String>,
-    ): Song? = runCatching { songOf(ctx, uri, fallback) }.getOrNull()
+    ): Song? {
+        if (AudioTypes.isVideoRef(uri.toString())) return null
+        return runCatching { songOf(ctx, uri, fallback) }.getOrNull()
+    }
 
     /** 尽力删除本地音频文件（公共目录在 Android 11+ 可能无直接删除权限） */
     fun deleteAudioFile(ctx: Context, ref: String?): Boolean {

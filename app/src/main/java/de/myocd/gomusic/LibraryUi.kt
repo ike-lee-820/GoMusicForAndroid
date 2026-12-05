@@ -111,7 +111,8 @@ fun LibraryPage(vm: MainViewModel) {
             }
             LibIconButton(Icons.Outlined.Add, S("导入音频")) {
                 importLauncher.launch(
-                    arrayOf("audio/*", "application/ogg", "application/x-flac", "application/octet-stream"),
+                    // 26.12.39：去掉 application/octet-stream，文件选择器不再把视频列进来
+                    arrayOf("audio/*", "application/ogg", "application/x-flac"),
                 )
             }
             Spacer(Modifier.width(6.dp))
@@ -207,7 +208,7 @@ fun LibraryPage(vm: MainViewModel) {
                     Txt(if (vm.libraryBusy) S("正在加载") else S("没有音频"), 14, color = go.muted)
                     Spacer(Modifier.height(10.dp))
                     LibMini(S("导入本地音频")) {
-                        importLauncher.launch(arrayOf("audio/*", "application/octet-stream"))
+                        importLauncher.launch(arrayOf("audio/*", "application/ogg", "application/x-flac"))
                     }
                     Spacer(Modifier.height(8.dp))
                     LibMini(S("重新扫描")) { vm.scanLibrary(force = true) }

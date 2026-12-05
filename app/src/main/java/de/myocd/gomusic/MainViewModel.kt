@@ -2692,7 +2692,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 下载完成 / 手动导入：把新歌直接插进缓存，不重扫全盘 */
     private fun insertLibrarySongs(list: List<Song>) {
         val hidden = prefs.libraryHidden
-        val add = list.filter { !it.audioUri.isNullOrBlank() && it.audioUri !in hidden }
+        val add = list.filter {
+            !it.audioUri.isNullOrBlank() && it.audioUri !in hidden &&
+                !AudioTypes.isVideoRef(it.audioUri)
+        }
         if (add.isEmpty()) return
         val merged = (librarySongs + add).distinctBy { it.audioUri ?: it.ssid }
         librarySongs = merged
@@ -2701,7 +2704,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 下载成功后插入资料库：与全量扫描一样读文件内置标签 */
     private fun insertDownloadedSong(rec: DownloadRecord) {
-        if (rec.audio.isBlank()) return
+        if (rec.audio.isBlank() || AudioTypes.isVideoRef(rec.audio)) return
         viewModelScope.launch {
             val song = withContext(Dispatchers.IO) {
                 runCatching {
@@ -2752,8 +2755,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 资料库「导入本地音频」：持久化授权后**只插入这几首**，不重扫全盘 */
     fun importLocalAudio(uris: List<android.net.Uri>) {
         if (uris.isEmpty()) return
+        // 26.12.39：SAF 里带了 application/octet-stream，视频也能被选中。
+        // 先按显示名过滤，只持久化 / 只插入真正的音频；认不出扩展名的 Uri
+        // 仍放行（content:// 数字 id），避免误伤系统音频。
+        val picked = uris.filter { u ->
+            val n = runCatching {
+                app.contentResolver.query(u, null, null, null, null)?.use { c ->
+                    val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+                }
+            }.getOrNull().orEmpty()
+            n.isBlank() || !AudioTypes.hasExt(n) || AudioTypes.isAudioName(n)
+        }
+        if (picked.isEmpty()) { toast("已导入 0 个音频"); return }
         val keep = prefs.libraryUris.toMutableSet()
-        uris.forEach { u ->
+        picked.forEach { u ->
             runCatching {
                 app.contentResolver.takePersistableUriPermission(
                     u, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -2764,7 +2780,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         prefs.libraryUris = keep
         viewModelScope.launch {
             val songs = withContext(Dispatchers.IO) {
-                uris.mapNotNull { u ->
+                picked.mapNotNull { u ->
                     val name = runCatching {
                         app.contentResolver.query(u, null, null, null, null)?.use { c ->
                             val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)

@@ -27,10 +27,6 @@ const val SRC_DEVICE = "device"
 object LocalAudio {
     const val SSID_PREFIX = "dev:"
 
-    private val AUDIO_EXT = setOf(
-        "mp3", "flac", "ape", "wav", "m4a", "aac", "ogg", "oga", "opus",
-        "wma", "aiff", "aif", "dsf", "dff", "mp4", "m4b", "amr", "mid", "midi",
-    )
     private val LRC_TAG = Regex("""\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]""")
 
     fun isDevice(id: String?): Boolean = id?.startsWith(SSID_PREFIX) == true
@@ -46,11 +42,7 @@ object LocalAudio {
         return SSID_PREFIX + md.take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
-    private fun isAudioName(u: Uri): Boolean {
-        val n = u.lastPathSegment ?: return false
-        val d = n.lastIndexOf('.')
-        return d in 0 until n.lastIndex && n.substring(d + 1).lowercase() in AUDIO_EXT
-    }
+    private fun isAudioName(u: Uri): Boolean = AudioTypes.isAudioName(u.lastPathSegment)
 
     /** 从系统 Intent 里取出所有音频 Uri（单曲 / 多曲 / 打开方式） */
     fun urisFrom(intent: Intent): List<Uri> {
@@ -63,10 +55,12 @@ object LocalAudio {
         }
         val audioMime = intent.type?.startsWith("audio/", ignoreCase = true) == true
         return out.filter { u ->
-            audioMime || isAudioName(u) ||
-                // ACTION_VIEW 的 content:// 常常不带 MIME 也没有扩展名，交给解码器判断
-                (intent.action == Intent.ACTION_VIEW && intent.type == null &&
-                    (u.scheme == "content" || u.scheme == "file"))
+            // 26.12.39：视频即使被标成音频 MIME 或用「打开方式」送进来也拒绝
+            !AudioTypes.isVideoRef(u.toString()) &&
+                (audioMime || isAudioName(u) ||
+                    // ACTION_VIEW 的 content:// 常常不带 MIME 也没有扩展名，交给解码器判断
+                    (intent.action == Intent.ACTION_VIEW && intent.type == null &&
+                        (u.scheme == "content" || u.scheme == "file")))
         }
     }
 

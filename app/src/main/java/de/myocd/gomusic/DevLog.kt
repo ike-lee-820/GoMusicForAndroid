@@ -273,8 +273,13 @@ object DevLog {
         "(?im)^([ \t]*(?:$SECRET_NAMES)[ \t]*[:=][ \t]*)(.+)$"
     )
     /** URL 原文：`...?cookie=xxx&timestamp=...` */
+    // 26.12.30：前导只能是 ? 或 &（分号是 cookie 值内部的分隔符，不是查询分隔符）。
+    // 之前把 ; 也当前导，响应体里 `;MUSIC_R_T=...` 被误判成 URL 参数，
+    // 一路吃到行尾，把整段 JSON 响应截断成不合法文本。现在配合下面的分行
+    // scrub，本正则只作用于含 :// 的 URL 行，终止到下一个 & 即可，
+    // 这样 cookie 值里未编码的空格 / 分号也能整串盖住。
     private val SECRET_URL = Regex(
-        "(?i)([?&;](?:$SECRET_NAMES)=)([^&\n\r]+)"
+        "(?i)([?&](?:$SECRET_NAMES)=)([^&\n\r]+)"
     )
     /** 响应体 JSON：`"cookie":"xxx"` / `"token": "xxx"` */
     private val SECRET_JSON = Regex(
@@ -288,10 +293,21 @@ object DevLog {
 
     /** 写盘前统一过一遍，w() / sync() / header() 三条路径全覆盖 */
     private fun scrub(text: String): String {
-        var t = SECRET_LINE.replace(text) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
-        t = SECRET_URL.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
-        t = SECRET_JSON.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) + m.groupValues[3] }
-        return t
+        // 26.12.30：分行处理，URL 正则**只**作用于含 :// 的行（真正的 URL 行），
+        // 响应体 JSON 行先由 SECRET_JSON 整段替换，两者互不干扰。
+        val endsNl = text.endsWith("\n")
+        val core = if (endsNl) text.dropLast(1) else text
+        val out = core.lines().joinToString("\n") { line ->
+            var t = SECRET_JSON.replace(line) { m ->
+                m.groupValues[1] + mask(m.groupValues[2]) + m.groupValues[3]
+            }
+            t = SECRET_LINE.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
+            if (t.contains("://")) {
+                t = SECRET_URL.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
+            }
+            t
+        }
+        return if (endsNl) out + "\n" else out
     }
 
     private fun raw(text: String) {

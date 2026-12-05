@@ -1099,6 +1099,10 @@ object Netease {
         vararg params: Pair<String, String>,
         allowErrorBody: Boolean = false,
         client: OkHttpClient = urlClient,
+        /** 26.12.30：只给这一次请求用的 cookie，绝不改全局 [cookie] */
+        cookieOverride: String? = null,
+        /** 26.12.30：匿名注册等接口必须完全不带 cookie，带了会返回 400 */
+        omitCookie: Boolean = false,
     ): JsonObject? {
         val sb = StringBuilder(NM_BASE).append(path).append('?')
         params.forEach { sb.append(it.first).append('=').append(enc(it.second)).append('&') }
@@ -1106,7 +1110,10 @@ object Netease {
         if (params.none { it.first.equals("randomCNIP", ignoreCase = true) }) {
             sb.append("randomCNIP=true&")
         }
-        if (cookie.isNotBlank()) sb.append("cookie=").append(encCookie(cookie)).append('&')
+        if (!omitCookie) {
+            val ck = cookieOverride ?: cookie
+            if (ck.isNotBlank()) sb.append("cookie=").append(encCookie(ck)).append('&')
+        }
         sb.append("timestamp=").append(System.currentTimeMillis())
         val url = sb.toString()
         return try {
@@ -1162,7 +1169,12 @@ object Netease {
      * 试一个档位：档内两个参数变体并发，档与档之间串行。
      * 只有「这一档确实失败」才返回 Miss，由调用方更换上一音质。
      */
-    private fun tryLevel(id: Long, lv: String, client: OkHttpClient = urlClient): LevelResult {
+    private fun tryLevel(
+        id: Long,
+        lv: String,
+        client: OkHttpClient = urlClient,
+        cookieOverride: String? = null,
+    ): LevelResult {
         val variants = listOf(
             listOf("id" to id.toString(), "level" to lv),
             listOf("id" to id.toString(), "level" to lv, "realIP" to FALLBACK_CN_IP),
@@ -1173,6 +1185,7 @@ object Netease {
                     getOnce(
                         "/song/url/v1", *ps.toTypedArray(),
                         allowErrorBody = true, client = client,
+                        cookieOverride = cookieOverride,
                     )
                 }
             }.awaitAll()
@@ -1198,6 +1211,14 @@ object Netease {
             val real = got?.takeIf { it in NM_LEVELS } ?: lv
             return LevelResult.Hit(UrlHit(real, u))
         }
+        // 26.12.30：把 v1 为什么没命中直接写进日志，不再靠猜
+        val diag = rs.joinToString(" | ") { r ->
+            val first = (r["data"] as? JsonElement)?.jsonArray?.firstOrNull() as? JsonObject
+            val u = first?.str("url")
+            "code=${r.code()} url=${if (u.isNullOrBlank()) "空" else "有"} " +
+                "msg=${r.str("message", "msg").orEmpty().take(48)}"
+        }
+        NmLog.note("音质 $lv 未命中 ${if (diag.isBlank()) "（无有效响应）" else diag}")
         return if (sawEmptyOk) LevelResult.Miss else LevelResult.Unknown
     }
 
@@ -1293,22 +1314,20 @@ object Netease {
         NmLog.note("登录态下取不到地址，尝试游客 cookie 再试一次")
         val anon = runCatching { anonCookie() }.getOrNull()
         if (!anon.isNullOrBlank()) {
-            val saved = cookie
-            cookie = anon
-            try {
-                for (lv in chain) {
-                    if (System.currentTimeMillis() > deadline) break
-                    when (val r = tryLevel(id, lv, client)) {
-                        is LevelResult.Hit -> {
-                            NmLog.note("游客 cookie 拿到地址（${r.hit.lv}）：${r.hit.url}")
-                            return r.hit.url to r.hit.lv
-                        }
-                        LevelResult.Blocked -> break
-                        LevelResult.Miss, LevelResult.Unknown -> Unit
+            // 26.12.30：以前这里写 `cookie = anon` / `cookie = saved`，而 [cookie]
+            // 是全局可变状态 —— 两首歌同时走兜底会把登录态踩成游客态，之后
+            // 所有 v1 取地址与写歌单都带错凭证（全档无地址 + 401 无权限）。
+            // 现在只把游客 cookie 作为单次请求参数传入，全局状态零改动。
+            for (lv in chain) {
+                if (System.currentTimeMillis() > deadline) break
+                when (val r = tryLevel(id, lv, client, cookieOverride = anon)) {
+                    is LevelResult.Hit -> {
+                        NmLog.note("游客 cookie 拿到地址（${r.hit.lv}）：${r.hit.url}")
+                        return r.hit.url to r.hit.lv
                     }
+                    LevelResult.Blocked -> break
+                    LevelResult.Miss, LevelResult.Unknown -> Unit
                 }
-            } finally {
-                cookie = saved
             }
         }
         NmLog.note("所有档位与兜底方式都没有拿到播放地址 id=$id")
@@ -1316,7 +1335,8 @@ object Netease {
     }
 
     /** 游客 cookie 缓存：一次会话里重复取只会拖慢取地址，缓存 10 分钟 */
-    private var anonCache: Pair<String, Long>? = null
+    @Volatile private var anonCache: Pair<String, Long>? = null
+    private val anonLock = Any()
 
     /**
      * 游客 cookie：未登录状态下部分接口会报「需要验证」，用它规避。
@@ -1328,11 +1348,20 @@ object Netease {
         anonCache?.let { (ck, t) ->
             if (System.currentTimeMillis() - t < 10 * 60 * 1000L) return ck
         }
-        val r = getOnce("/register/anonimous") ?: return null
-        val ck = r.str("cookie")?.takeIf { it.contains("=") } ?: findCookie(r)
-        NmLog.note("游客 cookie：${if (ck.isNullOrBlank()) "未拿到" else "已拿到"}")
-        if (!ck.isNullOrBlank()) anonCache = ck to System.currentTimeMillis()
-        return ck
+        // 26.12.30：/register/anonimous 必须**完全不带 cookie**，之前 getOnce
+        // 无条件拼上 1306 字符登录态，服务端回 {"code":400}。同步块保证并发只发一次。
+        return synchronized(anonLock) {
+            anonCache?.let { (ck, t) ->
+                if (System.currentTimeMillis() - t < 10 * 60 * 1000L) return@synchronized ck
+            }
+            val r = getOnce("/register/anonimous", omitCookie = true)
+                ?: return@synchronized null
+            val raw = r.str("cookie")?.takeIf { it.contains("=") } ?: findCookie(r)
+            val ck = raw?.let { normalizeCookie(it) }?.takeIf { it.isNotBlank() }
+            NmLog.note("游客 cookie：${if (ck.isNullOrBlank()) "未拿到" else "已拿到（长度 ${ck.length}）"}")
+            if (!ck.isNullOrBlank()) anonCache = ck to System.currentTimeMillis()
+            ck
+        }
     }
 
     /** realIP 兜底用的国内 IP（网易对境外 IP 会返回 460 cheating） */
@@ -2259,7 +2288,7 @@ object Netease {
      * 走同步专用客户端（不抢播放链路）、失败再退半批重投。
      */
     fun playlistAddBatch(pid: Long, trackIds: List<Long>): Int {
-        if (pid <= 0L) return 0
+        if (pid <= 0L || !playlistWritable(pid)) return 0
         val ids = trackIds.distinct().filter { it > 0L }
         if (ids.isEmpty()) return 0
         var ok = 0
@@ -2274,6 +2303,7 @@ object Netease {
             }.getOrNull()
             if (r != null && r.code() == 200) ok += batch.size
             else if (batch.size > 1) {
+                if (r != null) markWriteDenied(pid, r.code())
                 // 整批失败时拆半再试，尽量把能加的都加进去
                 batch.chunked((batch.size + 1) / 2).forEach { half ->
                     val r2 = runCatching {
@@ -2387,13 +2417,14 @@ object Netease {
 
     /** 从网易云歌单删歌（/playlist/tracks?op=del） */
     fun playlistDel(pid: Long, trackIds: List<Long>): Boolean {
-        if (pid <= 0L || trackIds.isEmpty()) return false
+        if (pid <= 0L || trackIds.isEmpty() || !playlistWritable(pid)) return false
         val r = get(
             "/playlist/tracks",
             "op" to "del", "pid" to pid.toString(), "tracks" to trackIds.joinToString(","),
         )
         val ok = r.code() == 200
         NmLog.note("歌单删歌 pid=$pid ids=${trackIds.size} -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
+        if (!ok) markWriteDenied(pid, r.code())
         return ok
     }
 
@@ -2464,6 +2495,22 @@ object Netease {
         return r.code() == 200
     }
 
+    /**
+     * 26.12.30：服务端明确拒绝写操作的云端歌单，本次会话不再反复重试。
+     * 日志里 /song/order/update 返回 401「无权限操作歌单」（多半是订阅歌单
+     * 没带 creator.userId、被判成可写），强同步每次进 App 都会再打一遍。
+     */
+    private val writeDeniedPids = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    fun playlistWritable(pid: Long): Boolean = pid > 0L && !writeDeniedPids.contains(pid)
+
+    private fun markWriteDenied(pid: Long, code: Int) {
+        if (code == 401 || code == 403 || code == 301) {
+            writeDeniedPids.add(pid)
+            NmLog.note("云端歌单 pid=$pid 不可写（code=$code），本次会话跳过后续写操作")
+        }
+    }
+
     /** 调整云端「歌单列表」顺序：ids 为全部云端歌单 id 的目标顺序 */
     fun playlistOrder(ids: List<Long>): Boolean {
         val clean = ids.filter { it > 0L }
@@ -2477,7 +2524,7 @@ object Netease {
     /** 调整云端歌单内「歌曲」顺序：ids 为该歌单全部歌曲 id 的目标顺序 */
     fun songOrder(pid: Long, ids: List<Long>): Boolean {
         val clean = ids.filter { it > 0L }
-        if (pid <= 0L || clean.isEmpty()) return false
+        if (pid <= 0L || clean.isEmpty() || !playlistWritable(pid)) return false
         val r = get(
             "/song/order/update",
             "pid" to pid.toString(),
@@ -2485,6 +2532,7 @@ object Netease {
         )
         val ok = r.code() == 200
         NmLog.note("云端歌曲排序 pid=$pid ${clean.size} 首 -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
+        if (!ok) markWriteDenied(pid, r.code())
         return ok
     }
 

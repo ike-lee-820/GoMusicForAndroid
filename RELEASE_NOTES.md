@@ -1,63 +1,69 @@
-# GoMusic 26.12.29
+# GoMusic 26.12.30
 
-versionCode 233 / versionName `26.12.29`。**这一版只根据你贴的真实网络日志改，不再猜。**
+versionCode 234 / versionName `26.12.30`。这版**完全按你贴的日志改**，找到了「所有在线歌曲无法播放」的真正原因。
 
-## 先说一个好消息
+## 日志里三条证据，指向同一个根因
 
-你贴的堆栈里有这一行：
-
-```
-at de.myocd.gomusic.DevLog.log(DevLog.kt:397)
-at de.myocd.gomusic.DevLog$Sink.intercept(DevLog.kt:138)
-```
-
-说明 **26.12.28 已经能正常启动、日志开关能开、拦截器在工作**——「打开瞬间闪退」这次确实好了。这条日志是播放时发的，不是启动崩溃。
-
-## 这条日志说了什么
+**① 同一毫秒两条「已设置 cookie」**
 
 ```
-GET /song/url/match?id=64465&unblock=true&randomCNIP=true&cookie=...&timestamp=...
-<<< ERROR  java.net.SocketTimeoutException: timeout
-<<< 耗时 3710 ms
+19:34:05.948 已设置 cookie，包含键：MUSIC_R_T,MUSIC_A_T,__csrf,MUSIC_SNS,MUSIC_A,os（长度 1036）
+19:34:05.949 已设置 cookie，包含键：MUSIC_A_T,MUSIC_R_U,__csrf,MUSIC_R_T,MUSIC_SNS,MUSIC_U,...（长度 1306）
 ```
 
-`/song/url/match` 是**解灰兜底最后一步**：只有 `/song/url/v1` 全部音质档位都没拿到地址，才会走到它。所以这条日志真正在说：
+1036 是**游客 cookie**，1306 是**登录 cookie**。`resolveAudioUrl` 的最后兜底以前是这么写的：
 
-1. 这首歌（64465）的 v1 全档位未命中 —— 这是「在线歌曲播不了」的上游原因；
-2. 最后一步 match 解灰要带登录 cookie 去匹配第三方音源、服务端还要二次回源，**天然比 v1 慢**；
-3. 但它复用了取地址专用的 `urlClient`，`callTimeout = 4s` —— 于是 3710ms 必然超时，兜底等于永远失败。再叠加 `resolveAudioUrl` 的 6 秒总截止，后面的逐档降档、游客 cookie 重试也常被提前砍掉。
+```kotlin
+val saved = cookie
+cookie = anon          // 全局改成游客
+try { ...取地址... } finally { cookie = saved }
+```
+
+`Netease.cookie` 是全局可变状态。64517 与 64496 两首歌几乎同时走兜底：A 改成游客、B 保存的 `saved` 可能已经是游客、A 的 finally 再写回自己的 `saved`……**最终全局登录态会被踩成游客态或半游客态**。之后每一次 `/song/url/v1`、`/song/order/update` 都带错凭证 → 日志里的「所有档位与兜底方式都没有拿到播放地址」和 `401 无权限操作歌单` 同时出现，不是两个独立 bug。
+
+**② `/register/anonimous` 带着登录 cookie 去请求**
+
+```
+[#53] GET /register/anonimous?...&cookie=[已脱敏 len=1350 ...]  →  {"code":400}
+```
+
+匿名注册接口必须**完全不带 cookie**。但 `getOnce()` 无条件把 1306 字符登录 cookie 拼进 URL，服务端直接回 400；所以游客兜底时好时坏，日志里一次 200、一次 400。
+
+**③ `/song/order/update` 401 每次强同步重复打**
+
+```
+{"code":401,"message":"无权限操作歌单"}
+```
+
+多半是订阅歌单没返回 `creator.userId`、被判成可写。写一次被拒后，强同步每次进 App 都再打一遍，既刷屏又掩盖真问题。
 
 ## 改了什么
 
-**① 解灰兜底不再被 4 秒掐死**
-- 新增 `matchClient`：connect 3s / read 10s / call 12s、独立调度池与连接池，只给 `/song/url/match` 用，不和取地址抢连接。
-- 取地址总预算 **6s → 12s**；单次 v1 仍是 4s 短超时，不受影响。
-- match 开始 / 返回但无地址 / 失败三条加进日志，下次一眼能看出卡在哪。
+**① 游客 cookie 彻底局部化（核心）**
+- `getOnce()` 新增 `cookieOverride` / `omitCookie`，`tryLevel` 透传；
+- 游客兜底改成 `tryLevel(id, lv, client, cookieOverride = anon)`，**删掉 `cookie = anon` / `cookie = saved` / finally** —— 全局登录态一个字节都不动，并发安全；
+- `anonCookie()` 用 `omitCookie = true` 请求，响应里的 `Max-Age / Expires / Path` 走 `normalizeCookie` 清洗，同步块保证并发只发一次。
 
-**② 日志里的登录凭据脱敏（重要）**
+**② 写接口 401/403 熔断**
+- `playlistWritable(pid)` + `markWriteDenied()`；`songOrder` / `playlistAddBatch` / `playlistDel` 入口统一检查，收到 401/403/301 记入本次会话黑名单；
+- 强同步的 force 补传 / 排序，以及 `reconcilePlaylistToCloud` 都加了 `playlistWritable` 与原有 `cloudReadOnly` 双保险。
 
-你把 `MUSIC_U`、`__csrf` 整份 Cookie 贴出来了，而 26.12.28 的日志会把它们明文写进 `Download/gomusic/log/gomusic-network.log`。现在写盘前统一 scrub：
+**③ 下次不用再猜**
+- `tryLevel` 每档未命中都写 `音质 xxx 未命中 code=… url=空/有 msg=…`；登录态失效、460 风控、`200 但 url:null` 一眼可判。
 
-- 覆盖 `cookie=` URL 参数（编码 / 解码两种形态）、Query 参数块、请求头 `Cookie` / `Authorization` / `Set-Cookie`、响应体 JSON 里的 `cookie` / `token` 字段；
-- 值替换成 `[已脱敏 len=257 fp=a13d737b]` —— **保留参数名、个数、长度、顺序和不可逆指纹**，排查该有的信息一个不少，但值不可复原、不能拿去登录；
-- 其余 URL、参数、响应正文**全文照旧保留**，单文件不限大小不轮转也不变。
+**④ 日志脱敏修一处误伤**
+- `;` 不再被当作 URL 参数前导，URL 正则**只作用于含 `://` 的行**；响应体 JSON 先整段替换，仍是完整合法文本（之前 `;MUSIC_R_T=...` 被吃到行尾，把 body 截断）。等效验证覆盖 URL 编码/解码、Query 块、请求头、响应体，凭据零残留、`json.loads` 通过、尾换行保留。
 
-等效验证跑了 6 组：URL 编码/解码、Query 块、请求头、响应体、普通歌词响应；凭据零残留，非敏感字段原样。
+## 请你验证两件事
 
-## 两件需要你做的事
+1. **装完先重开一次 App 再播在线歌**。全局 cookie 不再被游客态污染，v1 应该能正常拿到地址。
+2. **如果还是不行**，现在日志里会有 `音质 xxx 未命中 code=… url=… msg=…`，把从 `[NOTE] 开始取播放地址 id=…` 到 match 之前那几段贴给我，直接就能判是登录态、风控还是变灰。
 
-**1. 这份 Cookie 已经公开，请让它失效。** 在 App 里退出登录再重新登录（会换掉 `MUSIC_U`）；最稳妥是改一次网易云密码。旧日志文件和这段对话里的那份都当已泄露处理。26.12.29 之后生成的日志不会再有明文凭据，但**之前那份**建议手动删：`Download/gomusic/log/gomusic-network.log`。
-
-**2. 还差一段日志才能定位 v1 为什么全空。** 这条只是最后一步，我需要从
-
-```
-[NOTE] 开始取播放地址 id=64465 起始档位=...
-```
-
-开始、到这条 match 之前的那几段 `/song/url/v1` 请求（尤其是 `<<< RESPONSE` 里的 Status 和 Body `code` / `message` / `data[0].url`）。常见就这么几种：登录态失效返回 301/401、460 cheating 风控、`code:200` 但 `url:null`（歌曲变灰/无版权）、或超长 cookie 被服务端截断。看到响应正文就能直接判，不用再猜。
+另外再提醒一次：上一轮那份 `MUSIC_U` 已经公开过，**建议退出登录重新登录一次**（会换掉凭证）；本版不再改全局 cookie，重登后也不会被兜底覆盖。
 
 ## 说明
 
-- 沙盒对 `mapi.myocd.de5.net` 仍 403，**未做实机联网/播放验收**，以 CI 编译＋签名校验为准。
-- 这一版**没有**改动 v1 的请求形态（cookie 仍在 query、`unblock` / `randomCNIP` 仍在）—— 没有证据前不动它，避免把能播的歌也弄坏。
-- 26.12.28 的编译期隔离（LogHook / BootCrash / 启动全兜底）、26.12.27 及更早改动全部保留。
+- 沙盒对 `mapi.myocd.de5.net` 仍 403，**未做实机播放/同步验收**，以 CI 编译＋签名校验为准。
+- 你附的 3 个 Cloudflare NEL 上报链接和 4 个接口链接在解析服务里都请求失败，不影响本次判断；日志正文已经足够。
+- 这版**没动** v1 的请求形态（cookie 仍在 query、`unblock` / `randomCNIP` 仍在），只修凭证被污染这件事。
+- 26.12.29 的脱敏 / match 12s 客户端、26.12.28 的编译期隔离与更早改动全部保留。

@@ -5192,7 +5192,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         )
                         // 本地有、云端没有的歌强制补传（收藏歌单云端不允许写）
                         val missing = localIds.filter { it !in cloudIds }
-                        if (!g.readOnly && songs != null && missing.isNotEmpty()) {
+                        if (!g.readOnly && Netease.playlistWritable(g.nmId) && songs != null && missing.isNotEmpty()) {
                             val ok = runCatching { Netease.playlistAddBatch(g.nmId, missing) }
                                 .getOrDefault(0)
                             if (ok > 0) { pushed += ok; pushedPl++ }
@@ -5200,7 +5200,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         // 曲目集合变了就顺带把顺序对齐：/song/order/update 要的是
                         // 整张歌单的目标顺序，只有全部曲目都能映射到网易云 id 时才发，
                         // 否则传半份会把云端其它歌挤掉。
-                        if (force && !g.readOnly && songs != null) {
+                        if (force && !g.readOnly && Netease.playlistWritable(g.nmId) && songs != null) {
                             val (ordered, missed) = resolveUploadIds(merged, songIndex)
                             if (missed == 0 && ordered.size >= 2) {
                                 runCatching { Netease.songOrder(g.nmId, ordered) }
@@ -5578,6 +5578,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (cur.nmId <= 0L) { uploadLocalPlaylist(id); return }
         if (cur.cloudReadOnly) return
         val pid = cur.nmId
+        // 26.12.30：服务端已明确 401/403 的 pid 本次会话不再重试写接口
+        if (!Netease.playlistWritable(pid)) return
         val localSsids = cur.songs
         viewModelScope.launch(Dispatchers.IO) {
             Netease.cookie = prefs.nmCookie

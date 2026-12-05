@@ -203,10 +203,22 @@ class PlaybackService : MediaSessionService() {
                 // 拿到的是同一个 uri，ExoPlayer 认为没变化，音质切了却不换音源
                 val q = spec.uri.getQueryParameter("q")?.takeIf { it.isNotBlank() } ?: p.quality
                 val nl = spec.uri.getQueryParameter("nl")?.takeIf { it.isNotBlank() } ?: p.nmLevel
-                val wantQuality = if (neteaseIdOf(ssid) != null && nl.isNotBlank()) nl else q
+                // 26.12.18：插入曲库歌曲切档位时也走 nl（updateQuality 写在 nl 上）
+                InsertLib.ensure(applicationContext)
+                val wantQuality = if (
+                    (neteaseIdOf(ssid) != null || InsertLib.isInsert(ssid)) && nl.isNotBlank()
+                ) nl else q
                 val local = LocalLib.audioUri(applicationContext, ssid, wantQuality)
+                val ins = if (InsertLib.isInsert(ssid))
+                    InsertLib.playUrlWithLevel(ssid, wantQuality) else null
                 if (local != null) {
                     spec.withUri(local)
+                } else if (ins != null) {
+                    val safe = if (ins.first.startsWith("http://"))
+                        "https://" + ins.first.removePrefix("http://") else ins.first
+                    NmLog.note("解析到插入曲库音源：${ins.second} -> $safe")
+                    PlayCache.noteUrl(safe)
+                    spec.withUri(Uri.parse(safe))
                 } else {
                     val nid = neteaseIdOf(ssid)
                     val url = try {

@@ -1606,7 +1606,8 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Txt(nmLevelLabel(lv), 15, Modifier.weight(1f), color = go.on)
+                            Txt(InsertLib.labelFor(pick.songs, lv), 15,
+                                Modifier.weight(1f), color = go.on)
                             Txt(
                                 "$n/${pick.songs.size} 首可用" +
                                     if (done > 0) " · 已下载 $done 首" else "",
@@ -2367,14 +2368,17 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
             open = true
         }
         DropdownMenu(open, { open = false }) {
-            NM_LEVELS.forEach { lv ->
+            // 26.12.18：插入曲库只列 playLinks 真正提供的档位，标签用索引里的中文名
+            val menuLevels = if (InsertLib.isInsert(vm.curSsid))
+                InsertLib.levels(vm.curSsid!!).ifEmpty { NM_LEVELS } else NM_LEVELS
+            menuLevels.forEach { lv ->
                 val ok = lv !in absent
                 val sel = lv == cur
                 DropdownMenuItem(
                     text = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Txt(
-                                nmLevelLabel(lv), 14,
+                                InsertLib.label(vm.curSsid, lv), 14,
                                 color = when {
                                     !ok -> go.muted.copy(alpha = 0.45f)
                                     sel -> go.primary
@@ -2392,11 +2396,11 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
                     onClick = {
                         open = false
                         when {
-                            !ok -> vm.toast("这首歌没有${nmLevelLabel(lv)}的音源")
+                            !ok -> vm.toast("这首歌没有${InsertLib.label(vm.curSsid, lv)}的音源")
                             sel -> Unit
                             else -> {
                                 vm.updateQuality(lv)
-                                vm.toast("已切换到${nmLevelLabel(lv)}")
+                                vm.toast("已切换到${InsertLib.label(vm.curSsid, lv)}")
                             }
                         }
                     },
@@ -3435,6 +3439,44 @@ fun SettingsSheet(vm: MainViewModel) {
                     Txt("录制列表", 14, weight = FontWeight.Medium)
                 }
                 Txt("查看", 13, color = go.primary)
+            }
+            VS(16)
+
+            // ---------- 插入曲库（26.12.18） ----------
+            IosSectionTitle("插入曲库")
+            VS(8)
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Txt(
+                        if (vm.insertCount > 0) "已插入 ${vm.insertCount} 首"
+                        else "尚未插入歌曲",
+                        14, weight = FontWeight.Medium,
+                    )
+                    if (vm.insertMsg.isNotBlank()) {
+                        VS(2)
+                        Txt(vm.insertMsg, 11, color = go.muted)
+                    }
+                }
+                HS(8)
+                GoButton(if (vm.insertBusy) "获取中…" else "刷新") { vm.refreshInsertLib() }
+            }
+            VS(8)
+            androidx.compose.material3.OutlinedTextField(
+                value = vm.insertUrlText,
+                onValueChange = { vm.onInsertUrlChange(it) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = androidx.compose.ui.text.TextStyle(
+                    fontSize = 12.sp, color = go.on,
+                ),
+            )
+            VS(8)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GoButton("清空") { vm.clearInsertLib() }
             }
             VS(16)
 

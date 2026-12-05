@@ -154,6 +154,29 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("last_queue_index", 0)
         set(v) { sp.edit().putInt("last_queue_index", v).apply() }
 
+    // -------------------------------------------------------------------
+    // 26.12.18：插入曲库（无版权歌曲，索引自带播放直链 / TTML 歌词）
+    // -------------------------------------------------------------------
+    /** 服务端 index.json 原文，原样持久化：离线 / 服务重启仍能列出歌曲与歌词 */
+    var insertLibRaw: String
+        get() = sp.getString("insert_lib_raw", "") ?: ""
+        set(v) { sp.edit().putString("insert_lib_raw", v).apply() }
+
+    /** 索引地址，设置里可改 */
+    var insertLibUrl: String
+        get() = sp.getString("insert_lib_url", InsertLib.DEFAULT_URL) ?: InsertLib.DEFAULT_URL
+        set(v) { sp.edit().putString("insert_lib_url", v).apply() }
+
+    /** 按 albumId / artistId 在线补出来的专辑名 / 歌手名 / 封面缓存 */
+    var insertLibNames: String
+        get() = sp.getString("insert_lib_names", "{}") ?: "{}"
+        set(v) { sp.edit().putString("insert_lib_names", v).apply() }
+
+    /** 上次成功刷新的时间戳 */
+    var insertLibAt: Long
+        get() = sp.getLong("insert_lib_at", 0L)
+        set(v) { sp.edit().putLong("insert_lib_at", v).apply() }
+
     /** 快照里的播放位置（毫秒） */
     var lastQueuePos: Long
         get() = sp.getLong("last_queue_pos", 0L)

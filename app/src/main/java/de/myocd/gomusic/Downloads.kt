@@ -289,11 +289,13 @@ object LocalLib {
         onProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): DownloadRecord {
         val nmId = neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
+        val inserted = InsertLib.isInsert(song.ssid)
         var resolvedId = nmId ?: 0L
-        if (resolvedId <= 0L) {
+        // 插入曲库歌曲自带直链和 TTML，不要按歌名去网易云搜一个不相干的 id
+        if (!inserted && resolvedId <= 0L) {
             resolvedId = runCatching { Netease.resolveSongId(song.title, song.artist) }.getOrDefault(0L)
         }
-        val online = if (resolvedId > 0L)
+        val online = if (!inserted && resolvedId > 0L)
             runCatching { Netease.onlineSong(resolvedId) }.getOrNull() else null
         val info = if (online != null) song.copy(
             title = song.title.ifBlank { online.title },
@@ -303,13 +305,21 @@ object LocalLib {
         ) else song
 
         var nmReal = quality
-        val url = if (nmId != null) {
-            val hit = Netease.audioWithLevel(nmId, quality)
-                ?: throw IOException("网易云没有可用音源")
-            nmReal = hit.second
-            hit.first
-        } else {
-            throw IOException(
+        val url = when {
+            // 26.12.18：插入曲库按所选档位取 playLinks，缺档自动降到实际档位
+            inserted -> {
+                val hit = InsertLib.playUrlWithLevel(song.ssid, quality)
+                    ?: throw IOException("插入曲库没有可用音源")
+                nmReal = hit.second
+                hit.first
+            }
+            nmId != null -> {
+                val hit = Netease.audioWithLevel(nmId, quality)
+                    ?: throw IOException("网易云没有可用音源")
+                nmReal = hit.second
+                hit.first
+            }
+            else -> throw IOException(
                 "没有可用在线音频：旧曲库源站已移除，仅网易云歌曲可下载；本地文件请直接播放"
             )
         }
@@ -340,7 +350,12 @@ object LocalLib {
             var yromalrcRaw = ""
             var tlyricRaw = ""
             var romalrcRaw = ""
-            if (resolvedId > 0L) {
+            if (inserted) {
+                // 26.12.18：TTML → LRC + 逐字 YRC，一起写进单文件标签
+                val (lrc, yrc) = InsertLib.lyricTracks(song.ssid)
+                lrcRaw = lrc
+                yrcRaw = yrc
+            } else if (resolvedId > 0L) {
                 val raw = runCatching { Netease.lyricRawAll(resolvedId) }.getOrNull()
                 if (raw != null) {
                     yrcRaw = raw.yrc

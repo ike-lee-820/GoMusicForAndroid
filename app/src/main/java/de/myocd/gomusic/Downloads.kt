@@ -291,7 +291,7 @@ object LocalLib {
         val nmId = neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
         val inserted = InsertLib.isInsert(song.ssid)
         var resolvedId = nmId ?: 0L
-        // 插入曲库歌曲自带直链和 TTML，不要按歌名去网易云搜一个不相干的 id
+        // 索引歌曲自带直链和 TTML，不要按歌名去网易云搜一个不相干的 id
         if (!inserted && resolvedId <= 0L) {
             resolvedId = runCatching { Netease.resolveSongId(song.title, song.artist) }.getOrDefault(0L)
         }
@@ -309,7 +309,7 @@ object LocalLib {
             // 26.12.18：插入曲库按所选档位取 playLinks，缺档自动降到实际档位
             inserted -> {
                 val hit = InsertLib.playUrlWithLevel(song.ssid, quality)
-                    ?: throw IOException("插入曲库没有可用音源")
+                    ?: throw IOException("没有可用音源")
                 nmReal = hit.second
                 hit.first
             }

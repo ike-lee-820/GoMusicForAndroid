@@ -3442,44 +3442,6 @@ fun SettingsSheet(vm: MainViewModel) {
             }
             VS(16)
 
-            // ---------- 插入曲库（26.12.18） ----------
-            IosSectionTitle("插入曲库")
-            VS(8)
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Txt(
-                        if (vm.insertCount > 0) "已插入 ${vm.insertCount} 首"
-                        else "尚未插入歌曲",
-                        14, weight = FontWeight.Medium,
-                    )
-                    if (vm.insertMsg.isNotBlank()) {
-                        VS(2)
-                        Txt(vm.insertMsg, 11, color = go.muted)
-                    }
-                }
-                HS(8)
-                GoButton(if (vm.insertBusy) "获取中…" else "刷新") { vm.refreshInsertLib() }
-            }
-            VS(8)
-            androidx.compose.material3.OutlinedTextField(
-                value = vm.insertUrlText,
-                onValueChange = { vm.onInsertUrlChange(it) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                textStyle = androidx.compose.ui.text.TextStyle(
-                    fontSize = 12.sp, color = go.on,
-                ),
-            )
-            VS(8)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                GoButton("清空") { vm.clearInsertLib() }
-            }
-            VS(16)
-
             // ---------- 后台播放 ----------
             IosSectionTitle("后台播放")
             VS(8)

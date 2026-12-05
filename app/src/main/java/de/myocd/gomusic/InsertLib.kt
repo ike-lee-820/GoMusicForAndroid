@@ -9,7 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
 
-/** 26.12.18：插入曲库（无版权歌曲）的来源标记与 ssid 前缀 */
+/** 26.12.19：无感插入曲库（索引歌曲）的来源标记与 ssid 前缀 */
 const val SRC_INSERT = "insert"
 const val INSERT_PREFIX = "ins_"
 
@@ -196,7 +196,7 @@ object InsertLib {
         ssid?.let { entry(it)?.audioQuality?.get(q)?.takeIf { v -> v.isNotBlank() } }
             ?: nmLevelLabel(q)
 
-    /** 给下载弹窗用：这批歌里第一个插入曲库条目提供的标签 */
+    /** 给下载弹窗用：这批歌里第一个索引条目提供的中文标签 */
     fun labelFor(songs: List<Song>, q: String): String =
         songs.firstOrNull { isInsert(it.ssid) }?.let { label(it.ssid, q).takeIf { v -> v != nmLevelLabel(q) } }
             ?: nmLevelLabel(q)

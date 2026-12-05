@@ -155,17 +155,12 @@ class Prefs(ctx: Context) {
         set(v) { sp.edit().putInt("last_queue_index", v).apply() }
 
     // -------------------------------------------------------------------
-    // 26.12.18：插入曲库（无版权歌曲，索引自带播放直链 / TTML 歌词）
+    // 26.12.19：无感插入曲库的持久化数据（无任何设置入口）
     // -------------------------------------------------------------------
     /** 服务端 index.json 原文，原样持久化：离线 / 服务重启仍能列出歌曲与歌词 */
     var insertLibRaw: String
         get() = sp.getString("insert_lib_raw", "") ?: ""
         set(v) { sp.edit().putString("insert_lib_raw", v).apply() }
-
-    /** 索引地址，设置里可改 */
-    var insertLibUrl: String
-        get() = sp.getString("insert_lib_url", InsertLib.DEFAULT_URL) ?: InsertLib.DEFAULT_URL
-        set(v) { sp.edit().putString("insert_lib_url", v).apply() }
 
     /** 按 albumId / artistId 在线补出来的专辑名 / 歌手名 / 封面缓存 */
     var insertLibNames: String

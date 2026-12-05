@@ -207,12 +207,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var showQueue by mutableStateOf(false)
     var showSettings by mutableStateOf(false)
     var showDownloads by mutableStateOf(false)
-    // 26.12.18：插入曲库（无版权歌曲，索引自带直链 / TTML 歌词）
-    var insertBusy by mutableStateOf(false); private set
-    var insertCount by mutableStateOf(0); private set
-    var insertMsg by mutableStateOf(""); private set
-    var insertUrlText by mutableStateOf(prefs.insertLibUrl); private set
-    var insertAt by mutableStateOf(prefs.insertLibAt); private set
+    // 26.12.19：插入曲库完全无感 —— 不暴露数量 / 状态 / 地址 / 开关，
+    // 只留一个内部防重入标记。歌曲在后台静默进曲库、搜索与详情页。
+    private var insertBusy = false
     var showEq by mutableStateOf(false)
     var eqConfig by mutableStateOf(runCatching { prefs.eqConfig }.getOrDefault(EQ_FLAT))
         private set
@@ -1249,25 +1246,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 设置 / 顶部离线条手动刷新：网络恢复即退出离线模式 */
     fun reconnect() = refreshOffline()
 
-    // ================= 26.12.18：插入曲库（无版权歌曲） =================
-    fun onInsertUrlChange(v: String) { insertUrlText = v }
-
+    // ================= 26.12.19：无感插入曲库（无任何 UI 入口） =================
     /**
-     * 从 index.json 拉取索引并插入曲库。原文持久化，重启 / 离线仍能列出歌曲、
-     * 读 TTML 歌词。刷新完立刻重建曲库、清搜索缓存与详情页缓存，
-     * 这样搜索结果与该 albumId / artistId 详情页马上能看到新歌。
+     * 静默拉取索引并插入曲库。失败、空索引、解析失败全部**不提示**，
+     * 也不改任何可见状态；索引原文持久化，重启 / 离线仍能列出歌曲与歌词。
      */
-    fun refreshInsertLib(quiet: Boolean = false) {
+    private fun refreshInsertLib() {
         if (insertBusy) return
-        val url = insertUrlText.trim().takeIf { it.startsWith("http", true) }
-            ?: InsertLib.DEFAULT_URL
         insertBusy = true
-        insertMsg = "正在获取索引…"
-        prefs.insertLibUrl = url
         viewModelScope.launch {
             val raw = withContext(Dispatchers.IO) {
                 runCatching {
-                    val req = okhttp3.Request.Builder().url(url)
+                    val req = okhttp3.Request.Builder()
+                        .url(InsertLib.DEFAULT_URL)
                         .header(
                             "User-Agent",
                             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
@@ -1281,8 +1272,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             if (raw.isNullOrBlank()) {
                 insertBusy = false
-                insertMsg = if (quiet) "索引暂不可用" else "获取失败，索引未改动"
-                if (!quiet) toast("插入曲库索引获取失败，请检查地址或网络")
                 return@launch
             }
             val entries = withContext(Dispatchers.IO) {
@@ -1292,12 +1281,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 // 解析不出有效条目时保留旧索引，别把已经插好的歌清掉
                 InsertLib.load(prefs.insertLibRaw, prefs.insertLibNames)
                 insertBusy = false
-                insertMsg = "索引里没有可插入的歌曲"
-                if (!quiet) toast("索引里没有可插入的歌曲（需要 songName + playLinks）")
                 return@launch
             }
-            // 示例只给了 albumId / artistId 没给名字；按 id 补一次专辑名 /
-            // 歌手名 / 封面，本地专辑 / 歌手页才不是空名字。结果缓存进 Prefs。
+            // 索引只给了 albumId / artistId 时按 id 补名字与封面
             val extra = resolveInsertNames(entries)
             if (extra.isNotEmpty()) {
                 val merged = InsertLib.applyNames(extra)
@@ -1305,15 +1291,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             prefs.insertLibRaw = raw
             prefs.insertLibAt = System.currentTimeMillis()
-            insertAt = prefs.insertLibAt
-            insertCount = InsertLib.count()
-            insertMsg = "已插入 ${insertCount} 首"
             val rebuilt = withContext(Dispatchers.IO) { buildLocalLibrary() }
             songs = rebuilt
-            clearSearchCache(notify = false)
-            clearNmPageCache()
+            // 只让缓存失效，**不动当前屏幕上的搜索结果 / 在途请求**：
+            // 用户下次输入或回车自然会用上新曲库，全程没有跳变与提示。
+            synchronized(aggregateCache) { aggregateCache.clear() }
+            nmPageCache.clear()
             insertBusy = false
-            if (!quiet) toast("已插入曲库 ${insertCount} 首")
         }
     }
 
@@ -1322,7 +1306,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (insertBusy || offline) return
         val due = prefs.insertLibRaw.isBlank() ||
             System.currentTimeMillis() - prefs.insertLibAt > 6 * 3600_000L
-        if (due) refreshInsertLib(quiet = true)
+        if (due) refreshInsertLib()
     }
 
     /** 按 albumId / artistId 补出名字与封面，只补缺失的、最多各 20 个 */
@@ -1360,25 +1344,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         out.toMap()
     }
 
-    /** 清空插入曲库：保留索引地址，歌曲 / 名字缓存全部移除 */
-    fun clearInsertLib() {
-        prefs.insertLibRaw = ""
-        prefs.insertLibNames = "{}"
-        prefs.insertLibAt = 0L
-        InsertLib.load("", "{}")
-        insertCount = 0
-        insertAt = 0L
-        insertMsg = "已清空"
-        viewModelScope.launch {
-            val rebuilt = withContext(Dispatchers.IO) { buildLocalLibrary() }
-            songs = rebuilt
-            clearSearchCache(notify = false)
-            clearNmPageCache()
-        }
-        toast("已清空插入曲库")
-    }
-
-
 
     // ================= 网易云曲库 =================
     init {
@@ -1386,8 +1351,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         L10n.choose(prefs.appLang)
         // 26.12.18：插入曲库索引持久化在 Prefs，启动即恢复（服务被回收重建时同理）
         InsertLib.ensure(app)
-        insertCount = InsertLib.count()
-        insertAt = prefs.insertLibAt
     }
 
     fun setNmEnabled(on: Boolean) {
@@ -1984,9 +1947,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    /** 26.12.18：插入曲库刷新后清掉详情页缓存，让合并结果立刻生效 */
-    fun clearNmPageCache() { nmPageCache.clear() }
 
     /** 离开网易云歌曲页时清理状态（返回由 TopBar 统一出栈） */
     fun clearNmPage() {
@@ -5515,7 +5475,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     insSongs.count { lv in InsertLib.levels(it.ssid) }
                 }
                 downloadLevels = levels
-                downloadLevelsNote = "插入曲库提供的 ${levels.size} 个音质档位"
+                downloadLevelsNote = "已确认 ${levels.size} 个实际可用档位"
                 return@launch
             }
             val probes = withContext(Dispatchers.IO) {
@@ -5527,7 +5487,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (downloadPick !== pick) return@launch  // 用户关了或重开了弹窗
             val count = NM_LEVELS.associateWith { lv -> probes.count { lv in it.ok } }
                 .toMutableMap()
-            // 混合选中时把插入曲库提供的档位一并列出
+            // 混合选中时把这批直链歌曲提供的档位一并列出
             insLevels.forEach { lv -> count[lv] = (count[lv] ?: 0) + insSongs.size }
             val unknown = NM_LEVELS.count { lv -> probes.any { lv in it.unknown } }
             val blocked = probes.any { it.blocked }
@@ -5537,7 +5497,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             downloadProbeUnknown = unknown
             downloadProbeBlocked = blocked
             downloadLevelsNote = when {
-                ids.isEmpty() && insLevels.isEmpty() -> "选中的歌曲没有网易云 id，无法查询在线音质"
+                ids.isEmpty() && insLevels.isEmpty() -> "没有可查询的在线音质档位"
                 levels.isEmpty() && blocked -> "账号可能触发风控或需要登录，请重新查询或登录后重试"
                 levels.isEmpty() -> "未确认到可用档位（$unknown 个档位未探出），请重新查询"
                 probes.size > 1 && levels.any { (count[it] ?: 0) < probes.size } ->

@@ -216,7 +216,7 @@ class PlaybackService : MediaSessionService() {
                 } else if (ins != null) {
                     val safe = if (ins.first.startsWith("http://"))
                         "https://" + ins.first.removePrefix("http://") else ins.first
-                    NmLog.note("解析到插入曲库音源：${ins.second} -> $safe")
+                    NmLog.note("解析到音源：${ins.second} -> $safe")
                     PlayCache.noteUrl(safe)
                     spec.withUri(Uri.parse(safe))
                 } else {

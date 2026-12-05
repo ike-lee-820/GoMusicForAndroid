@@ -75,26 +75,40 @@ object DevLog {
 
     // ------------------------------------------------------------ 生命周期
 
-    /** 由 MainActivity / PlaybackService 启动时调用；读取持久化开关 */
+    /**
+     * 26.12.27：**不再由 Activity / Service 在 onCreate 调用**。
+     * 26.12.26 把 NmLog.init 接到了这里，而 DevLog.init → Prefs → Http.json
+     * → Http.client.devLogged() → DevLog.interceptor，形成一条启动期初始化环；
+     * Http 一创建就强制加载 DevLog 类（类里含 MediaStore.Downloads 等
+     * API 29+ 符号），部分设备/ART 在类初始化阶段直接抛
+     * ExceptionInInitializerError —— 这就是「打开瞬间闪退」。
+     * 现在只有 MainViewModel 确认「开发者模式 + 日志开关」都开着才调，
+     * 且整段 runCatching，任何异常都吞掉，绝不影响启动。
+     */
     fun init(ctx: Context) {
-        appCtx = ctx.applicationContext
-        computePath()
-        if (initialized) return
-        initialized = true
-        val p = Prefs(ctx)
-        setEnabledInternal(p.devMode && p.devLogToFile, writeHeader = true)
+        runCatching {
+            appCtx = ctx.applicationContext
+            computePath()
+            if (initialized) return@runCatching
+            initialized = true
+            val p = Prefs(ctx)
+            setEnabledInternal(p.devMode && p.devLogToFile, writeHeader = true)
+        }
     }
 
     /** 设置页开关：由 MainViewModel 调用（Prefs 已提前写好） */
     fun setEnabled(ctx: Context, enabled: Boolean) {
-        appCtx = ctx.applicationContext
-        computePath()
-        setEnabledInternal(enabled, writeHeader = enabled)
+        runCatching {
+            appCtx = ctx.applicationContext
+            computePath()
+            setEnabledInternal(enabled, writeHeader = enabled)
+        }
     }
 
     private fun setEnabledInternal(enabled: Boolean, writeHeader: Boolean) {
         if (!enabled) {
             on = false
+            NmLog.logOn = false
             queue.clear()
             synchronized(lock) {
                 runCatching { out?.flush(); out?.close() }
@@ -102,22 +116,28 @@ object DevLog {
             }
             return
         }
-        val ctx = appCtx ?: return
+        val ctx = appCtx ?: run { NmLog.logOn = false; return }
         synchronized(lock) {
             if (out == null) runCatching { open(ctx) }
         }
         on = out != null
+        NmLog.logOn = on
         if (!on) return
         ensureWriter()
         if (writeHeader) w(header())
     }
 
     private fun computePath() {
-        val dir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            REL_DIR,
-        )
-        pathText = File(dir, FILE_NAME).absolutePath
+        runCatching {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                REL_DIR,
+            )
+            pathText = File(dir, FILE_NAME).absolutePath
+        }.onFailure {
+            if (pathText.isBlank()) pathText =
+                "/storage/emulated/0/Download/$REL_DIR/$FILE_NAME"
+        }
     }
 
     private fun open(ctx: Context) {
@@ -302,9 +322,12 @@ object DevLog {
 
     // ------------------------------------------------------------ OkHttp 拦截器
 
-    /** 挂在**所有** OkHttpClient 上；未开启时零开销直接放行 */
-    val interceptor: Interceptor = Interceptor { chain ->
-        if (!on) return@Interceptor chain.proceed(chain.request())
+    /**
+     * 26.12.27：从 val interceptor 改成普通函数，配合下面的**惰性** devLogged。
+     * 这样 object Http 初始化时只创建一个 lambda，不会加载 DevLog 类。
+     */
+    fun log(chain: Interceptor.Chain): Response {
+        if (!on) return chain.proceed(chain.request())
         val id = seq.incrementAndGet()
         val req = chain.request()
         val t0 = System.nanoTime()
@@ -369,7 +392,7 @@ object DevLog {
             }
             sb.append("<<< 耗时 ").append((System.nanoTime() - t0) / 1_000_000).append(" ms\n")
                 .append("========================================================================\n")
-            w(sb.toString())
+            runCatching { w(sb.toString()) }
             throw e
         }
 
@@ -404,8 +427,8 @@ object DevLog {
         }
         sb.append("<<< END [#").append(id).append("]\n")
             .append("========================================================================\n")
-        w(sb.toString())
-        resp
+        runCatching { w(sb.toString()) }
+        return resp
     }
 
     // ------------------------------------------------------------ 崩溃（可选）
@@ -427,6 +450,18 @@ object DevLog {
     }
 }
 
-/** 给所有 OkHttpClient.Builder 统一挂上开发者日志拦截器（未开启时零开销） */
+/**
+ * 26.12.27：给所有 OkHttpClient.Builder 挂**惰性**拦截器。
+ *
+ * 26.12.26 版这里写的是 `addInterceptor(DevLog.interceptor)` —— 构造
+ * Http.client 时就会读取 DevLog 的字段，**强制在启动期加载 DevLog 类**。
+ * 现在只在每次请求真正执行时才判断开关；未开启时连 DevLog 类都不加载，
+ * 启动链路完全不碰开发者日志。
+ */
 fun OkHttpClient.Builder.devLogged(): OkHttpClient.Builder =
-    addInterceptor(DevLog.interceptor)
+    addInterceptor { chain ->
+        // 即便 DevLog 类初始化在个别设备上失败，也只是「不记日志」，
+        // 绝不能让一次普通网络请求把 App 带崩
+        val on = runCatching { DevLog.isOn() }.getOrDefault(false)
+        if (on) DevLog.log(chain) else chain.proceed(chain.request())
+    }

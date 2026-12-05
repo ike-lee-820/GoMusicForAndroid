@@ -149,6 +149,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // 从系统电池优化设置页返回后，重新读一次白名单状态
         vm.refreshBatteryExempt()
+        // 26.12.27：活到前台 → 清掉启动崩溃标记
+        vm.markLaunchAlive()
     }
 
     override fun onNewIntent(intent: Intent) {

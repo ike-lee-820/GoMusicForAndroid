@@ -3830,7 +3830,7 @@ fun SettingsSheet(vm: MainViewModel) {
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                         .background(go.surface).padding(12.dp),
                 ) {
-                    Txt("目录：${DevLog.dirText()}", 12, color = go.muted)
+                    Txt("目录：${vm.devLogPath.substringBeforeLast('/')}", 12, color = go.muted)
                     Txt("文件：${vm.devLogPath}", 12, color = go.muted)
                     Txt("大小：${vm.devLogSizeText}（单个文件不设上限、不轮转）",
                         12, color = go.muted)

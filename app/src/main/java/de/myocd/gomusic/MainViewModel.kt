@@ -1483,10 +1483,32 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         L10n.choose(prefs.appLang)
         // 26.12.18：插入曲库索引持久化在 Prefs，启动即恢复（服务被回收重建时同理）
         InsertLib.ensure(app)
-        // 26.12.26：开发者模式日志开关按 Prefs 恢复（默认全关，不写文件不启线程）
-        DevLog.init(app)
+        // 26.12.27：启动路径**绝不**加载 DevLog（26.12.26 在这里无条件 init，
+        // 与 Http.client.devLogged() 形成启动期初始化环，部分设备直接闪退）。
+        // 只有「开发者模式 + 日志开关」都开时才按需初始化，且 runCatching 兜底。
+        // 同时做崩溃自愈：上次开着日志却没活到 onResume → 自动关掉日志开关，
+        // 开发者模式本身保留，用户可随时重新打开（不会出现永远打不开 App）。
+        if (prefs.devMode && prefs.devLogToFile) {
+            if (prefs.devLaunching) {
+                prefs.devLogToFile = false
+                prefs.devLaunching = false
+            } else {
+                prefs.devLaunching = true
+                runCatching { DevLog.init(app) }
+            }
+        } else {
+            prefs.devLaunching = false
+        }
+        // 8 秒兜底：即使 onResume 因异常没走到，也别留着误判标记
+        viewModelScope.launch {
+            delay(8_000L)
+            prefs.devLaunching = false
+        }
         refreshDevLogInfo()
     }
+
+    /** 26.12.27：MainActivity.onResume 调用，证明这次启动已经活到前台 */
+    fun markLaunchAlive() { prefs.devLaunching = false }
 
     fun setNmEnabled(on: Boolean) {
         nmOn = on
@@ -2182,7 +2204,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         prefs.devMode = on
         if (!on && devLogEnabled) setDevLogOn(false)
         else {
-            DevLog.setEnabled(app, on && devLogEnabled)
+            runCatching { DevLog.setEnabled(app, on && devLogEnabled) }
+            NmLog.logOn = on && devLogEnabled
             refreshDevLogInfo()
         }
         toast(if (on) "开发者模式已开启，可在设置中管理" else "开发者模式已关闭")
@@ -2192,21 +2215,28 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val eff = on && devMode
         devLogEnabled = eff
         prefs.devLogToFile = eff
-        DevLog.setEnabled(app, eff)
+        runCatching { DevLog.setEnabled(app, eff) }
+        NmLog.logOn = eff
         refreshDevLogInfo()
-        toast(if (eff) "已开始记录网络日志：${DevLog.dirText()}"
+        toast(if (eff) "已开始记录网络日志：/storage/emulated/0/Download/gomusic/log"
         else "已停止记录网络日志，文件已保留")
     }
 
     fun clearDevLog() {
-        DevLog.clear(app)
+        runCatching { DevLog.clear(app) }
         refreshDevLogInfo()
         toast("日志已清空")
     }
 
     fun refreshDevLogInfo() {
-        devLogPath = DevLog.path().ifBlank { DevLog.dirText() }
-        devLogSizeText = DevLog.sizeText()
+        // 26.12.27：读 prefs 而非 devLogEnabled —— 这个方法会在 init 里调用，
+        // 而那个 state 属性声明在类体后面，此时尚未初始化，读了会直接崩。
+        // && 短路：默认状态完全不触碰 DevLog 类。
+        val active = prefs.devMode && prefs.devLogToFile
+        devLogPath = if (active && DevLog.isOn()) {
+            DevLog.path().ifBlank { DevLog.dirText() }
+        } else "/storage/emulated/0/Download/gomusic/log/gomusic-network.log"
+        devLogSizeText = if (active && DevLog.isOn()) DevLog.sizeText() else "0 B"
     }
 
     /** 重新读一次电池优化状态（设置页打开、从系统设置返回时调） */

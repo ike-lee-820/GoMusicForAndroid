@@ -513,6 +513,15 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("dev_log_to_file_v1", false)
         set(v) { sp.edit().putBoolean("dev_log_to_file_v1", v).apply() }
 
+    /**
+     * 26.12.27 启动自愈：开着日志时置 true，MainActivity.onResume
+     * 或启动 8 秒后置 false。若下次冷启动仍为 true，说明上次没活到
+     * onResume（启动崩溃），自动把 devLogToFile 关掉，保证这次能打开。
+     */
+    var devLaunching: Boolean
+        get() = sp.getBoolean("dev_launching_v1", false)
+        set(v) { sp.edit().putBoolean("dev_launching_v1", v).apply() }
+
     // ---------- 26.11.87：歌单原始封面（用于「复原封面」） ----------
 
     /** 歌单 id -> 更换封面之前的原始封面 URL / 本地 uri */

@@ -1,42 +1,37 @@
-# GoMusic 26.12.26
+# GoMusic 26.12.27
 
-新增**开发者模式**与可选的网络日志。versionCode 230 / versionName `26.12.26`。基线 26.12.25。
+修 26.12.26 的**「打开瞬间闪退」**。versionCode 231 / versionName `26.12.27`。
 
-## 开启与管理
+## 根因
 
-- **开启**：「我的」页 **2 秒内连点五次「我的」大标题**（滑动时间窗，慢点不会累积；触发后计数清零，连点六次只触发一次）。
-- **管理 / 关闭**：设置页出现「开发者模式」分区 —— 「输出网络日志」开关、目录 / 文件 / 大小 / 状态、清空日志、刷新、**关闭开发者模式**（关闭后分区隐藏，日志自动停止，需重新连点才能再开）。
-- **默认完全无感**：开发者模式或日志开关任一未开启时，不创建文件、不启动写线程、所有 `OkHttp` 拦截器直接 `chain.proceed` 放行；`NmLog` 上百个调用点仍是 no-op。开关状态持久化在 Prefs，重启自动恢复。
+26.12.26 把开发者日志接进了启动链路，形成一条初始化环：
 
-## 日志输出
+```
+MainActivity.onCreate
+  → NmLog.init(ctx)            （26.12.26 前是 no-op，现在指向 DevLog）
+  → DevLog.init(ctx)
+  → Prefs(ctx) → Http.json
+  → object Http 初始化 → OkHttpClient.Builder.devLogged()
+  → DevLog.interceptor        （直接读 DevLog 字段）
+```
 
-`Download/gomusic/log/gomusic-network.log` —— 固定**一个文件持续追加**，**不设大小上限、不轮转、不按写入字节数停止**（旧版 26.11.87 之前的 4MB 上限与 600 字响应摘要都已取消）。
+`object Http` 一旦创建就**强制加载 `DevLog` 类**，而 `DevLog` 里含 `MediaStore.Downloads` 等 API 29+ 才有的符号；部分设备 / ART 在类初始化阶段解析失败会直接抛 `ExceptionInInitializerError`，表现就是一点图标就退出。`CrashHandler.install` 又在 `onCreate` 里再次把 DevLog 拉进来。
 
-- 有「所有文件访问权限」或 Android 9 及以下：直接 `FileOutputStream(append=true)`；
-- Android 10+ 分区存储：`MediaStore.Downloads`，`RELATIVE_PATH=Download/gomusic/log`，查同名文件后以 `"wa"` 追加；新建时立刻结束 `IS_PENDING`，进程被杀文件仍可见、仍可继续追加；
-- 异步单写线程 + 无界队列批量落盘，网络回调只做一次入队，不阻塞请求；崩溃栈用同步写兜底。
+第二个明确回归：`NmLog.res(url, code, t)` 的 `t` 是 `r.body?.string()` 的**整份响应体**。26.12.25 的空壳函数体什么都不做；26.12.26 改成字符串拼接后，**即使日志默认关闭**，每个请求也会复制一遍完整响应体 —— 首页并发多个接口时内存与 GC 压力陡增。
 
-## 记录什么
+## 修复
 
-所有应用自建的 `OkHttpClient` 都挂了同一个拦截器：`Http.client`（主接口）、网易云的 `searchClient / syncClient / urlClient / prefetchClient / lyricClient`、`Updater`、`LocalCastServer`、`DlnaCast`、`RecorderScreen` 的临时客户端；`Http.downloadClient`、`Netease.searchClient`、`Translate` 等 `newBuilder()` 派生客户端自动继承。每条记录：
+1. **启动路径零触碰 DevLog**：`NmLog.init` / `NmLog.installCrashHandler` / `NmLog.path` / `CrashHandler.install` 全部恢复为真正 no-op。`MainActivity.onCreate` 与 `PlaybackService.onCreate` 的 4 个调用不再加载 DevLog，也不再安装全局未捕获异常处理器（26.11.87 的系统默认行为恢复）。
+2. **惰性拦截器**：`devLogged()` 从 `addInterceptor(DevLog.interceptor)` 改为 `addInterceptor { chain -> if (DevLog.isOn()) DevLog.log(chain) else chain.proceed(...) }`。`object Http` 构造时只创建一个 lambda，**不加载 DevLog 类**；`DevLog` 类初始化失败、日志写入异常都用 `runCatching` 降级成「不记日志」，绝不影响一次普通网络请求。
+3. **NmLog 短路**：新增 `@Volatile var logOn`（由 DevLog 开关同步），`req / res / err / note / caught / crash` 6 个方法首行 `if (!logOn) return` —— 关闭时连参数都不拼、连 DevLog 类都不加载。
+4. **按需初始化 + 顺序安全**：`MainViewModel.init` 只有「开发者模式 + 日志开关」都开着才 `runCatching { DevLog.init(app) }`；`refreshDevLogInfo()` 改读 `prefs`（原本读的是声明在类体后面的 state 属性，在 init 里访问会崩）且用 `&&` 短路，默认状态完全不触碰 DevLog。设置页也去掉了对 DevLog 的直接引用。
+5. **崩溃自愈**：开着日志时写 `devLaunching=true`，`MainActivity.onResume` 或启动 8 秒后清除。若上次开着日志却没活到前台（启动崩溃），下次冷启动自动把 `devLogToFile` 关掉 —— **开发者模式本身保留**，用户可随时重新打开，不会出现「开了日志就永远打不开 App」。
 
-- 序号、精确到毫秒的时间、请求方法、**完整 URL**；
-- **每个 Query 参数逐项列出**（含多值参数）；
-- 全部请求头；请求体：`FormBody` 逐项 `name = value`，JSON / 文本请求体全文，超大或非文本标注跳过；
-- 耗时 ms、响应码 / message / 协议、全部响应头；
-- **响应正文全文**（`peekBody(Long.MAX_VALUE)`，不消耗响应流、不截断），并写明字符数 / 类型 / 长度；
-- 失败时记录异常类型、message 与调用栈前 20 帧。
+## 保留
 
-额外覆盖：`NmLog` 原有 `note / req / res / err / crash / caught` 全部写进同一文件；播放器 `DefaultHttpDataSource` 的媒体直链（含网易云 id、音质、请求头）、应用内 WebView 的页面 URL 与每个资源请求 URL / 方法 / 头也都记录。
+26.12.26 的「我的」页连点五次开启、设置里管理/关闭/清空、单文件不限大小不轮转、全部 URL / Query 参数 / 请求头 / 请求体 / 耗时 / 响应头 / 响应正文全文、9 个 OkHttp 客户端覆盖、播放器媒体 URL 与 WebView 资源 URL、日志凭据提示全部保留。26.12.25 及更早改动同样保留。
 
-**取舍**：音频、封面、APK 等二进制流只记 URL、类型与长度，不把几十 MB 字节写进文本日志、也不缓存进内存 —— 否则播放一首歌就会把响应体全读进堆里，反而拖垮播放器。文本单条设有 32MB / 8MB 的防 OOM 安全阀，**与日志文件大小无关**（普通接口 JSON 远小于此）。Coil 图片加载器内部的网络请求不走应用自建的 OkHttp 客户端，不在本日志范围内。
+## 说明
 
-日志含完整 URL、参数、Cookie 与响应正文，**可能包含凭据**，设置页有明确提示，请勿外传。
-
-## 说明与保留
-
-- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。开发者日志写入公共 Download 目录依赖系统存储权限；未授予「所有文件访问权限」时走 MediaStore，若系统拒绝写入，开关会保持关闭状态且不会报错崩溃。
-- 开发者模式开启且记录日志时，文本响应需要 `peekBody` 读完整正文，会比平时多一点内存与耗时；建议排查完问题后关掉开关。
-- 26.12.25（搜索禁本地结果、插入曲库可靠加载与专辑信息、修所有在线歌曲无法播放）及 26.12.24 / 26.12.23 / 26.12.22 等全部更早改动保留，插入曲库仍完全无感、高位深直出不降幅、网易云音质标签原样。
-
-等效验证 10 组：连点 5 次时间窗（快/慢/连点 6 次）、设置分区 8 项、模式与日志开关状态机（关闭模式自动停日志）、默认零写入零线程、单文件不限大小无轮转、日志字段 14 项、9 个 OkHttp 客户端全覆盖 + 非 OkHttp 链路、`NmLog` 9 个方法转发、早期改动未动、16 个文件括号平衡。
+- 你附的文档解析服务仍报「请求失败」，沙盒直连索引 403、本地 Gradle 分发 403 —— **未做实机画面 / 听感验收**，以 CI 编译＋签名校验为准。若你的设备上仍闪退，请提供 logcat 中 `FATAL EXCEPTION` 那一段（可在「开发者模式」关闭状态下用 `adb logcat -b crash` 取），我按栈精确修。
+- 开启日志后首次网络请求才会加载 DevLog 类；即便这一步在个别设备失败，也只是不写日志，网络与播放照常。

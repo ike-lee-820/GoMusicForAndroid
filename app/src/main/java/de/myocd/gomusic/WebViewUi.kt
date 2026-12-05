@@ -59,6 +59,11 @@ private fun injectCookies(cm: CookieManager, url: String, cookie: String) {
         "st.music.163.com", ".st.music.163.com",
         "163.com", ".163.com",
         "mapi.myocd.de5.net", ".myocd.de5.net",
+        // 26.12.32：五条候选线路都要能带上登录态
+        "music.proxy.iobit.de5.net", ".iobit.de5.net",
+        "vercel.app", ".vercel.app",
+        "driveme.zh.kg", ".zh.kg",
+        "ocdmusic.ccwu.cc", ".ccwu.cc",
         "reg.163.com", ".reg.163.com",
     )
     val attrs = setOf("path", "domain", "expires", "max-age", "secure", "httponly", "samesite")

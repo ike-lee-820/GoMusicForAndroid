@@ -391,6 +391,23 @@ class Prefs(ctx: Context) {
         }.getOrDefault(emptySet())
         set(v) { sp.edit().putString("nm_deleted_pids", json.encodeToString(v.toList())).apply() }
 
+    /**
+     * 26.12.32：删除歌单时云端没删成功的 pid 排队重放。
+     *
+     * 以前删除失败只在 nmDeletedPids 里「屏蔽」，下次同步不再重新下载，
+     * 但云端那份始终还在 —— 用户看到的「删除依旧没有同步」就是这个。
+     * 每次启动 / 强同步 / 恢复联网时按本地为准重放，成功才出队。
+     */
+    var nmPendingDeletePids: Set<String>
+        get() = runCatching {
+            json.decodeFromString<List<String>>(
+                sp.getString("nm_pending_delete_pids", "[]")!!
+            ).toSet()
+        }.getOrDefault(emptySet())
+        set(v) {
+            sp.edit().putString("nm_pending_delete_pids", json.encodeToString(v.toList())).apply()
+        }
+
     /** 合并指纹：云端歌单更新时间+曲目数 与 本地喜欢集合的组合，没变就跳过自动合并 */
     var nmLikeStamp: String
         get() = sp.getString("nm_like_stamp", "").orEmpty()
@@ -500,6 +517,17 @@ class Prefs(ctx: Context) {
         ).apply()
     }
 
+
+    // ---------- 26.12.32：线路自动选择 ----------
+    /** 自动选择最快线路；关闭后使用 routeManual */
+    var routeAuto: Boolean
+        get() = sp.getBoolean("route_auto", true)
+        set(v) { sp.edit().putBoolean("route_auto", v).apply() }
+
+    /** 手动指定的线路序号，默认 4 = 线路⑤ */
+    var routeManual: Int
+        get() = sp.getInt("route_manual", 4)
+        set(v) { sp.edit().putInt("route_manual", v).apply() }
 
     // ---------- 26.12.26：开发者模式 ----------
 

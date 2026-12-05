@@ -3497,6 +3497,62 @@ fun SettingsSheet(vm: MainViewModel) {
             }
             VS(16)
 
+            // ---------- 26.12.32：线路自动选择 ----------
+            IosSectionTitle("线路")
+            VS(8)
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(go.surface)
+                    .clickable { vm.chooseRouteAuto(!vm.routeAuto) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Txt("自动选择最快线路", 14, weight = FontWeight.Medium)
+                    Txt(
+                        vm.routeHost + if (vm.routeProbing) " · 测速中" else "",
+                        12, color = go.muted,
+                    )
+                }
+                Switch(
+                    checked = vm.routeAuto,
+                    onCheckedChange = { vm.chooseRouteAuto(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = OnPrimary,
+                        checkedTrackColor = go.primary,
+                        uncheckedThumbColor = go.muted,
+                        uncheckedTrackColor = go.surfaceHi,
+                    ),
+                )
+            }
+            VS(8)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RouteManager.ROUTES.forEachIndexed { i, u ->
+                    val host = u.removePrefix("https://").removePrefix("http://").trimEnd('/')
+                    val sel = !vm.routeAuto && vm.routeManual == i
+                    val ms = vm.routeMs.getOrElse(i) { -1L }
+                    val tail = when {
+                        vm.routeProbing -> " · …"
+                        ms >= 0L -> " · ${ms}ms"
+                        else -> ""
+                    }
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(if (sel) go.primary else go.surface)
+                            .clickable { vm.chooseRouteManual(i) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Txt("${i + 1}. $host$tail", 12, color = if (sel) OnPrimary else go.on)
+                    }
+                }
+            }
+            VS(8)
+            GoButton("测试线路") { vm.testRoutes() }
+            VS(16)
+
             // ---------- 网易云曲库 ----------
             IosSectionTitle("网易云曲库")
             VS(8)

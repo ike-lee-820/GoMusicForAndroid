@@ -1,6 +1,11 @@
 package de.myocd.gomusic
 
 import android.content.Context
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -9,6 +14,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /** 26.12.19：无感插入曲库（索引歌曲）的来源标记与 ssid 前缀 */
 const val SRC_INSERT = "insert"
@@ -74,6 +80,58 @@ object InsertLib {
     fun isInsert(ssid: String?): Boolean = ssid?.startsWith(INSERT_PREFIX) == true
 
     /** 从 Prefs 读原文并解析；raw / 名字缓存都没变时不重复解析 */
+    /**
+     * 26.12.32：索引地址并发竞速。
+     *
+     * 原来只打单一 cloud.iobit 地址、复用 15 秒的通用客户端，这个部署
+     * 一慢或 403 就永远拿不到 raw，插入曲库一直是空的。现在把同一路径
+     * 挂到五条候选线路上一起发，任一 2xx 且返回 JSON 立刻胜出，
+     * 整体 9 秒硬截止；全部失败返回 null，由调用方继续用已落盘的旧索引。
+     */
+    private val INDEX_UA =
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
+
+    private val INDEX_PATH = "/d/d3f17c4d2faae5d4c0f154baca43f075b/index.json"
+
+    private val indexClient by lazy {
+        Http.client.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun candidateUrls(): List<String> =
+        (listOf(DEFAULT_URL) + RouteManager.ROUTES.map { it.trimEnd('/') + INDEX_PATH })
+            .distinct()
+
+    suspend fun fetchIndex(): String? = coroutineScope {
+        val first = CompletableDeferred<String>()
+        val jobs = candidateUrls().map { u ->
+            async(Dispatchers.IO) {
+                try {
+                    val req = Request.Builder().url(u).header("User-Agent", INDEX_UA).build()
+                    indexClient.newCall(req).execute().use { r ->
+                        val body = r.body?.string().orEmpty()
+                        val t = body.trimStart()
+                        val looksJson = t.isNotEmpty() &&
+                            (t[0] == '{' || t[0] == '[') &&
+                            !t.startsWith("<!") && !t.startsWith("<html", true)
+                        if (r.isSuccessful && looksJson && !first.isCompleted) {
+                            first.complete(body)
+                        }
+                    }
+                } catch (e: Exception) {
+                    // 单条线路失败不影响其余，静默
+                }
+            }
+        }
+        val got = withTimeoutOrNull(9_000L) { first.await() }
+        jobs.forEach { runCatching { it.cancel() } }
+        got
+    }
+
     fun ensure(ctx: Context) {
         val p = Prefs(ctx)
         val raw = p.insertLibRaw
@@ -90,7 +148,10 @@ object InsertLib {
         val names = runCatching {
             Http.json.decodeFromString<Map<String, String>>(namesJson.ifBlank { "{}" })
         }.getOrDefault(emptyMap())
-        items = runCatching { parse(raw, names) }.getOrDefault(emptyList())
+        // 26.12.32：解析**异常**时保留上一次已插好的条目，不要把曲库清空。
+        // parse 正常返回空列表仍然生效（索引确实没有歌曲时允许清空）。
+        val parsed = runCatching { parse(raw, names) }.getOrNull()
+        items = parsed ?: items
         // 26.12.23：重启后同样要把上次在线补全的专辑/歌手 id 与名称还原
         items = items.map { e -> applyMeta(e, metaOf(names, e.id)) }
         return items

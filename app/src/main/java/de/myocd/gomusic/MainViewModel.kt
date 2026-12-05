@@ -1228,8 +1228,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (online) {
                 // 26.11.66：进入应用即静默同步网易云歌单（登录过才跑，一次会话只跑一次）
                 autoSyncNmPlaylists()
-                // 26.12.18：索引为空或超过 6 小时，静默插一次曲库
                 autoInsertLib()
+                replayPendingDeletes()
+                // 恢复联网后重新测一次线路，避免继续用断网前的慢线路
+                runCatching { probeRoutes() }
             }
         }
     }
@@ -1290,20 +1292,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 而且刚解析出来的歌曲一次都没插进曲库。现在顺序反过来：
             // 解析成功立刻落盘 + 重建曲库，补全失败也不影响插入。
             try {
-                val raw = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val req = okhttp3.Request.Builder()
-                            .url(InsertLib.DEFAULT_URL)
-                            .header(
-                                "User-Agent",
-                                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-                                    "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36",
-                            ).build()
-                        Http.client.newCall(req).execute().use { r ->
-                            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
-                            r.body?.string().orEmpty()
-                        }
-                    }.getOrNull()
+                // 26.12.32：以前只打单一 cloud.iobit 地址、且复用 15s 的
+                // Http.client —— 这个部署一慢或 403，raw 就是 null，索引
+                // 永远落不了盘。现在用五条线路同路径 + 原地址并发竞速，
+                // 任一 2xx 且返回 JSON 立刻胜出，短超时 8 秒。
+                val raw: String? = withContext(Dispatchers.IO) {
+                    try { InsertLib.fetchIndex() } catch (e: Exception) { null }
                 }
                 if (raw.isNullOrBlank()) {
                     // 拉不到新索引：用已持久化的那份，保证插入曲库照样在
@@ -1338,7 +1332,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 // 全失败 —— 这就是「所有在线歌曲无法播放」）。改成按**去重后**
                 // 的 albumId / artistId 各查一次，只补专辑名 / 专辑封面 /
                 // 歌手名；查过的写标记，下次启动零请求。
-                val (extra, done) = resolveInsertIdMeta(InsertLib.entries())
+                // 26.12.32：所有请求都慢时补全不能无限拖着协程
+                val meta = withTimeoutOrNull(12_000L) {
+                    resolveInsertIdMeta(InsertLib.entries())
+                }
+                val (extra, done) = meta
+                    ?: (emptyMap<String, String>() to emptySet<String>())
                 if (extra.isNotEmpty() || done.isNotEmpty()) {
                     val merged = InsertLib.applyNames(extra, done)
                     prefs.insertLibNames = Http.json.encodeToString(merged)
@@ -1359,11 +1358,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 仍按「索引为空 / 超过 6 小时」节流，不会因为启动就打一堆接口。
      */
     private fun autoInsertLib() {
+        // 旧索引先解析进内存，零网络请求就能把插入歌曲放进曲库
         InsertLib.ensure(app)
         if (insertBusy || offline) return
-        val due = prefs.insertLibRaw.isBlank() ||
-            System.currentTimeMillis() - prefs.insertLibAt > 6 * 3600_000L
-        if (due) refreshInsertLib()
+        // 26.12.32：按用户要求「每次启动都要加载」。以前用 6 小时节流，
+        // 第一次拉取失败后 raw 为空，接下来六小时都不会重试，插入曲库
+        // 就一直是空的。刷新失败的代价只是几个后台短超时请求，静默无感。
+        refreshInsertLib()
     }
 
     /**
@@ -1484,6 +1485,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         runCatching { Netease.cookie = prefs.nmCookie }
         runCatching { L10n.choose(prefs.appLang) }
         runCatching { InsertLib.ensure(app) }
+        // 26.12.32：启动即确定默认线路⑤并并发测速；每一项独立兜底，
+        // 测速本身不阻塞首帧，也不碰 DevLog（走 LogHook 间接层）。
+        runCatching { RouteManager.init(app); syncRouteState() }
+        runCatching { probeRoutes() }
+        // 26.12.32：以前 autoInsertLib() 只在「网络状态变化」回调里调用 ——
+        // 启动时若网络早已连上、没有变化事件，索引一次都不会拉。
+        // 加上历史里从没成功落过盘，就表现为「依旧没有插入歌曲」。
+        // 现在每次启动都先 ensure 旧索引（零请求立刻进曲库），再静默刷新。
+        runCatching { autoInsertLib() }
+        runCatching { replayPendingDeletes() }
         runCatching {
             // 自愈：上次开着日志却没活到 onResume → 关掉日志开关，
             // 开发者模式保留，用户随时可重新打开。
@@ -2188,6 +2199,57 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 这个开关只能在系统设置里由用户手动改，应用无法自己打开。
      */
     var batteryExempt by mutableStateOf(true); private set
+
+    // ---------- 26.12.32：线路自动选择 ----------
+
+    /** 自动选择最快线路开关 */
+    var routeAuto by mutableStateOf(true); private set
+    /** 手动指定的线路序号 */
+    var routeManual by mutableStateOf(4); private set
+    /** 五条线路最近一次测速耗时（ms），-1 = 失败 / 未测 */
+    var routeMs by mutableStateOf(List(5) { -1L }); private set
+    var routeProbing by mutableStateOf(false); private set
+    /** 当前生效的线路域名，界面实时显示 */
+    var routeHost by mutableStateOf("ocdmusic.ccwu.cc"); private set
+
+    private fun syncRouteState() {
+        routeAuto = RouteManager.auto
+        routeManual = Prefs(app).routeManual.coerceIn(0, RouteManager.ROUTES.lastIndex)
+        routeHost = RouteManager.host()
+        routeMs = RouteManager.lastMs.toList()
+        routeProbing = RouteManager.probing
+    }
+
+    /** 启动时测速：竞速不阻塞，测速完成前已经是线路⑤ */
+    private fun probeRoutes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try { RouteManager.probe() } catch (e: Exception) { }
+            withContext(Dispatchers.Main) { syncRouteState() }
+            // 后台把五条线路都测完后，再刷新一次每条耗时
+            delay(8_000L)
+            withContext(Dispatchers.Main) { syncRouteState() }
+        }
+    }
+
+    fun chooseRouteAuto(on: Boolean) {
+        RouteManager.setAuto(app, on)
+        syncRouteState()
+        if (on) probeRoutes()
+    }
+
+    fun chooseRouteManual(i: Int) {
+        RouteManager.setManual(app, i)
+        syncRouteState()
+    }
+
+    /** 设置页「测试线路」：五条全部跑完再显示每条耗时 */
+    fun testRoutes() {
+        routeProbing = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try { RouteManager.testAll() } catch (e: Exception) { }
+            withContext(Dispatchers.Main) { syncRouteState() }
+        }
+    }
 
     // ---------- 26.12.26：开发者模式 ----------
 
@@ -4988,6 +5050,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     fun onAppForeground() {
         checkStoragePermissionGain()
+        runCatching { probeRoutes() }
+        runCatching { autoInsertLib() }
+        runCatching { replayPendingDeletes() }
         if (!canSyncCloud() || offline) return
         val now = System.currentTimeMillis()
         if (now - lastForegroundAt < 30_000L) return
@@ -5515,31 +5580,66 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun deletePlaylist(id: String) {
         val p = playlists.firstOrNull { it.id == id } ?: return
         savePl(playlists.filter { it.id != id })
-        if (p.nmId > 0L) {
+        // 「我喜欢的音乐」是特殊歌单，已合并进「我的喜欢」，不允许删除 / 取消订阅
+        val isLikedSpecial = p.cloudBase == "我喜欢的音乐" ||
+            p.name.removeSuffix(CLOUD_TAG) == "我喜欢的音乐"
+        if (p.nmId > 0L && !isLikedSpecial) {
             prefs.nmDeletedPids = prefs.nmDeletedPids + p.nmId.toString()
+            // 26.12.32：**无论当前能不能联网/登录都入队**。以前删除只在
+            // canSyncCloud() 为真时发一次，失败后仅靠 nmDeletedPids 屏蔽，
+            // 云端那份一直还在 —— 这就是「歌单的删除依旧没有同步」。
+            prefs.nmPendingDeletePids = prefs.nmPendingDeletePids + p.nmId.toString()
         }
-        if (p.nmId > 0L && canSyncCloud()) {
-            // 「我喜欢的音乐」是特殊歌单，已合并进「我的喜欢」，不允许删除 / 取消订阅
-            val isLikedSpecial = p.cloudBase == "我喜欢的音乐" ||
-                p.name.removeSuffix(CLOUD_TAG) == "我喜欢的音乐"
-            if (!isLikedSpecial) {
-                viewModelScope.launch(Dispatchers.IO) {
-                    Netease.cookie = prefs.nmCookie
-                    val ok = if (p.cloudReadOnly) {
-                        runCatching { Netease.playlistUnsubscribe(p.nmId) }.getOrDefault(false)
-                    } else {
-                        runCatching { Netease.playlistDelete(p.nmId) }.getOrDefault(false)
-                    }
-                    withContext(Dispatchers.Main) {
-                        if (!ok) toast(
-                            if (p.cloudReadOnly) "云端取消收藏未成功（本地已删）"
-                            else "云端歌单删除未成功（本地已删）"
-                        )
-                    }
+        if (p.nmId > 0L && !isLikedSpecial && canSyncCloud()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = deleteCloudPlaylist(p.nmId)
+                if (ok) {
+                    prefs.nmPendingDeletePids =
+                        prefs.nmPendingDeletePids - p.nmId.toString()
+                } else {
+                    withContext(Dispatchers.Main) { toast("云端歌单删除未成功（本地已删，将自动重试）") }
                 }
             }
         }
         syncPlaylistOrder()
+    }
+
+    /**
+     * 26.12.32：删除云端歌单走**双路任一成功**。
+     *
+     * 旧逻辑按 cloudReadOnly 二选一：订阅歌单只 unsubscribe、自建只 delete。
+     * 但 /user/playlist 的 creator.userId 在部分部署缺失，所有歌单都会被
+     * 判成 readOnly，于是自建歌单永远只发 unsubscribe，服务端回
+     * `401 无权限操作歌单`，云端那份纹丝不动。现在两条都试，谁成功算谁。
+     */
+    private fun deleteCloudPlaylist(pid: Long): Boolean {
+        if (pid <= 0L) return false
+        Netease.cookie = prefs.nmCookie
+        val a = runCatching { Netease.playlistDelete(pid) }.getOrDefault(false)
+        if (a) {
+            NmLog.note("删除歌单 pid=$pid -> /playlist/delete 成功")
+            return true
+        }
+        val b = runCatching { Netease.playlistUnsubscribe(pid) }.getOrDefault(false)
+        NmLog.note("删除歌单 pid=$pid -> delete=$a unsubscribe=$b")
+        return b
+    }
+
+    /** 每次启动 / 回前台 / 恢复联网时，把没删成功的云端歌单再删一次 */
+    private fun replayPendingDeletes() {
+        val ids = prefs.nmPendingDeletePids
+            .mapNotNull { it.toLongOrNull() }
+            .filter { it > 0L }
+        if (ids.isEmpty() || !canSyncCloud() || offline) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = HashSet<Long>()
+            ids.forEach { pid ->
+                if (runCatching { deleteCloudPlaylist(pid) }.getOrDefault(false)) ok += pid
+            }
+            prefs.nmPendingDeletePids = prefs.nmPendingDeletePids
+                .filterNot { (it.toLongOrNull() ?: 0L) in ok }.toSet()
+            if (ok.isNotEmpty()) NmLog.note("待删歌单重放成功 ${ok.size}/${ids.size}")
+        }
     }
 
     fun movePl(id: String, from: Int, to: Int) {

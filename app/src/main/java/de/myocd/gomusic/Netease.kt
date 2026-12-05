@@ -39,7 +39,14 @@ const val SRC_NETEASE = "netease"
 const val NM_PREFIX = "nm"
 
 /** 网易云 API 站 */
-const val NM_BASE = "https://mapi.myocd.de5.net"
+/**
+ * 26.12.32：API 基址改为动态线路。
+ *
+ * 测速完成前是线路⑤，测速完成后由 [RouteManager] 切到最先响应的那条；
+ * 每次拼 URL 时才读，已发出的在途请求不受影响。所有 get / getOnce /
+ * lyric / lyricRawNew / 社交 / 录制 都通过它，不需要逐个改调用点。
+ */
+val NM_BASE: String get() = RouteManager.base()
 
 fun isNetease(ssid: String?): Boolean = ssid?.startsWith(NM_PREFIX) == true
 fun neteaseIdOf(ssid: String?): Long? =

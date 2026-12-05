@@ -1017,17 +1017,27 @@ object Netease {
         .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
         .build()
 
-    /** 取播放地址专用客户端：短超时。取地址要快，失败就换下一种，不能干等 */
+    /**
+     * 取播放地址专用客户端。
+     *
+     * 26.12.31：4s callTimeout / 3s readTimeout 对这个部署是**结构性错误**。
+     * 实测同一服务的 /register/anonimous 1665ms、/song/order/update 1944ms、
+     * /simi/artist 1596ms（cfWorker dur 969~1429ms），v1 还要带 1350 字符
+     * cookie 再回源网易取地址，普遍 2 秒以上；再叠 2 变体 × 4 档 × 2 首歌
+     * = 16 个请求挤在 maxRequestsPerHost=8 排队，排队时间也计入 callTimeout，
+     * 于是日志里每条 v1 都在 4003/4005/4012ms 被 IOException: Canceled 掐死，
+     * 服务端一次真实响应都没收到。这里给足余量，并放开同 host 并发减少排队。
+     */
     private val urlClient: OkHttpClient = OkHttpClient.Builder()
         .devLogged()
-        // 26.11.69：一档拿不到就尽快换下一档，别让一次 HTTP 抖动拖住整首歌
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .callTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 8
+                maxRequests = 24
+                maxRequestsPerHost = 16
             }
         )
         .build()
@@ -1065,9 +1075,10 @@ object Netease {
      */
     private val prefetchClient: OkHttpClient = OkHttpClient.Builder()
         .devLogged()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .callTimeout(4, TimeUnit.SECONDS)
+        // 26.12.31：与 urlClient 同一口径，预取不该比播放解析更容易超时
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .dispatcher(Dispatcher().apply {
             maxRequests = 12
             maxRequestsPerHost = 6
@@ -1134,7 +1145,18 @@ object Netease {
                 }
             }
         } catch (e: Exception) {
-            NmLog.note("单次请求失败：$path -> ${e.message}")
+            // 26.12.31：以前一律记 "timeout"，分不清是本地闸门还是服务端拒绝。
+            // Canceled = callTimeout 触发 call.cancel()（服务端未返回）；
+            // SocketTimeout = readTimeout。两者都不是「这首歌没有音源」。
+            val msg = e.message.orEmpty()
+            val why = when {
+                msg.contains("Canceled", true) ->
+                    "本地 callTimeout 取消（服务端未返回，非业务结果）"
+                e is java.net.SocketTimeoutException || msg.contains("timeout", true) ->
+                    "本地 readTimeout（服务端未在读超时内返回）"
+                else -> msg
+            }
+            NmLog.note("单次请求失败：$path -> $why")
             null
         }
     }
@@ -1175,24 +1197,39 @@ object Netease {
         client: OkHttpClient = urlClient,
         cookieOverride: String? = null,
     ): LevelResult {
-        val variants = listOf(
-            listOf("id" to id.toString(), "level" to lv),
-            listOf("id" to id.toString(), "level" to lv, "realIP" to FALLBACK_CN_IP),
-        )
+        // 26.12.31：两个变体并发，但职责不同（请求数不变，不再重复打 realIP）：
+        //  A 带登录 cookie —— 争取 lossless / hires 等需要登录态的高音质；
+        //  B 完全不带 cookie 的短 URL —— 对应你实测的那三条 `cookie=` 空地址。
+        //    1306 字符 cookie 编码后 1350，拼进 query 让 v1 明显变慢；
+        //    免登录通道本来就能拿 standard / exhigh，且不受长参数拖累。
+        // 两条谁先返回用谁，按 chain 顺序选档的逻辑不变。
         val responses = runBlocking(Dispatchers.IO) {
-            variants.map { ps ->
-                async {
-                    getOnce(
-                        "/song/url/v1", *ps.toTypedArray(),
-                        allowErrorBody = true, client = client,
-                        cookieOverride = cookieOverride,
-                    )
-                }
-            }.awaitAll()
+            val base = listOf("id" to id.toString(), "level" to lv)
+            val withCookie = async {
+                getOnce(
+                    "/song/url/v1", *base.toTypedArray(),
+                    allowErrorBody = true, client = client,
+                    cookieOverride = cookieOverride,
+                )
+            }
+            val noCookie = async {
+                getOnce(
+                    "/song/url/v1",
+                    *((base + ("realIP" to FALLBACK_CN_IP)).toTypedArray()),
+                    allowErrorBody = true, client = client,
+                    omitCookie = true,
+                )
+            }
+            listOf(withCookie.await(), noCookie.await())
         }
         val rs = responses.filterNotNull()
-        if (rs.any { isBlocking(it) }) {
-            NmLog.note("音质 $lv 命中风控/需登录，停止逐档降档（code=${rs.first { isBlocking(it) }.code()}）")
+        // 26.12.31：短变体免登录返回 301「需要登录」是**预期行为**，
+        // 以前 `rs.any { isBlocking }` 会因为这一条直接终止整条降档链，
+        // 哪怕带 cookie 的长变体已经拿到地址。只有所有有效响应都命中
+        // 真风控（460 / -462 / 10004…）才停。
+        val blocking = rs.filter { isBlocking(it) && it.code() != 301 }
+        if (rs.isNotEmpty() && blocking.isNotEmpty() && blocking.size == rs.size) {
+            NmLog.note("音质 $lv 命中风控/需登录，停止逐档降档（code=${blocking.first().code()}）")
             return LevelResult.Blocked
         }
         // 一个正常 200 且 url 为空 = 这一档确实没有；全都是失败 / 非 200 =
@@ -1218,7 +1255,8 @@ object Netease {
             "code=${r.code()} url=${if (u.isNullOrBlank()) "空" else "有"} " +
                 "msg=${r.str("message", "msg").orEmpty().take(48)}"
         }
-        NmLog.note("音质 $lv 未命中 ${if (diag.isBlank()) "（无有效响应）" else diag}")
+        val lost = responses.size - rs.size
+        NmLog.note("音质 $lv 未命中 ${if (diag.isBlank()) "（${lost}/${responses.size} 个请求无响应，通常为本地超时）" else diag}（无响应 $lost/${responses.size}）")
         return if (sawEmptyOk) LevelResult.Miss else LevelResult.Unknown
     }
 
@@ -1245,11 +1283,11 @@ object Netease {
             ?: nmLevelKey(quality).takeIf { it in NM_LEVELS }
             ?: nmLevelOfQuality(quality)
         val chain = descendingLevels(start)
-        // 26.12.29：总预算 6 → 12 秒。原来并发探测 4 档（每档最多两个变体）
-        // 只要有一次慢，6 秒就耗光，后面的逐档降档 / match 解灰 / 游客 cookie
-        // 三条兜底全部被 deadline 提前砍掉。单次取地址仍是 4 秒短超时，
-        // 只有解灰 match 走独立的 12 秒客户端。
-        val deadline = System.currentTimeMillis() + 12_000L
+        // 26.12.31：总预算 12 → 20 秒。单次调用上限已放宽到 10 秒，
+        // 若仍留 12 秒，一轮并发探测就能吃光预算，match 解灰 / 游客兜底
+        // 又被提前砍掉。正常路径 probe 是一轮并发 RTT（约 2~3 秒）即返回，
+        // 20 秒只是异常情况下的上限，不等于每首歌都要等 20 秒。
+        val deadline = System.currentTimeMillis() + 20_000L
         NmLog.note("开始取播放地址 id=$id 起始档位=$start 降档链=${chain.joinToString("→")}")
 
         // 26.11.69：档与档之间不再严格串行。
@@ -1284,7 +1322,7 @@ object Netease {
         val rest = chain.filterNot { it in probe }
         for (lv in rest) {
             if (System.currentTimeMillis() > deadline) {
-                NmLog.note("取地址超过 12 秒，停止逐档降档 id=$id")
+                NmLog.note("取地址超过 20 秒，停止逐档降档 id=$id")
                 return null
             }
             when (val r = tryLevel(id, lv, client)) {

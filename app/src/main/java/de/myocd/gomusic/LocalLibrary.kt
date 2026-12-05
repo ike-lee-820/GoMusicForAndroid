@@ -260,13 +260,17 @@ object LocalLibrary {
     private fun songOf(
         ctx: Context, uri: Uri, fallback: Triple<String, String, String>, file: File? = null,
     ): Song? {
-        val base = runCatching { LocalAudio.songOf(ctx, uri) }.getOrNull()
+        // 26.12.24：扫描上千首时不重复读容器歌词标签（播放时按需读一次并缓存）；
+        // 且 ssid 必须与 LocalAudio 的稳定 id 一致，否则 devlyric 缓存永远对不上。
+        val base = runCatching {
+            LocalAudio.songOf(ctx, uri, file, withLyrics = false)
+        }.getOrNull()
         val ref = uri.toString()
         val tag = runCatching { SongTags.read(ctx, ref) }.getOrNull()
         // 全盘扫描可能上千首，别对每首都再开一次 MediaMetadataRetriever：
         // 只有容器标签 / 系统解析都缺时才走直接路径兜底
         val direct = if (file != null && (base == null || tag == null)) directMeta(file) else null
-        val ssid = base?.ssid ?: ("dev:" + ref.hashCode().toUInt().toString(16))
+        val ssid = base?.ssid ?: LocalAudio.stableSsid(uri)
         val title = firstNonBlank(
             tag?.title, base?.title, direct?.title, fallback.first, uri.lastPathSegment,
         )

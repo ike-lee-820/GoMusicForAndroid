@@ -16,24 +16,70 @@ import java.nio.charset.Charset
  * WRITER / AUTHOR / GENRE / COMPOSER 里找时间戳，实际几乎永远落空。
  * 这里只读文件头尾字节自行解标签，不引第三方库、不联网、不整文件解码。
  */
-data class TagLyric(val source: String, val text: String, val timed: Boolean, val rank: Int)
+/**
+ * 26.12.24：多带两个字段 —— [track] 标明这是主歌词 / 逐字 / 罗马音 / 译文，
+ * [rawText] 保留归一化之前的容器原文（YRC 逐字时间轴不能被 toLrc 抹掉）。
+ */
+data class TagLyric(
+    val source: String,
+    val text: String,
+    val timed: Boolean,
+    val rank: Int,
+    val track: Int = TagLyrics.TRACK_LRC,
+    val rawText: String = text,
+)
 
 object TagLyrics {
-    private const val HEAD_LIMIT = 1_500_000
-    private const val TAIL_LIMIT = 512_000
-    private val LRC = Regex("""\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]""")
+    const val TRACK_NONE = -1
+    const val TRACK_LRC = 0
+    const val TRACK_YRC = 1
+    const val TRACK_ROMAN = 2
+    const val TRACK_TRANS = 3
+
+    // 26.12.24：ID3v2 里动辄几 MB 的前置封面会把 USLT / SYLT 挤到 1.5MB 之外，
+    // 旧窗口直接把内嵌 LRC 截断；APEv2 在文件尾同理。放宽到 8MB / 2MB。
+    private const val HEAD_LIMIT = 8 * 1024 * 1024
+    private const val TAIL_LIMIT = 2 * 1024 * 1024
+    private val LRC = Regex("""\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]""")
+
+    /** 26.12.24：容器里的歌词 key 千奇百怪，统一归一化后判断是哪一轨。
+     *  覆盖：LYRICS / UNSYNCEDLYRICS / SYNCEDLYRICS / LRC / USLT / SYLT /
+     *  ©lyr / WM/Lyrics(WMA) / LYRICS:ENG / LYRICS-JPN / GOMUSIC_LRC /
+     *  ----:com.apple.iTunes:LYRICS / YRC / YROMALRC / ROMALRC / YTLRC / TLYRIC。
+     */
+    fun lyricTrack(rawKey: String): Int {
+        var k = rawKey.trim().uppercase()
+        if (k.startsWith("----:")) k = k.substringAfterLast(':').trim()
+        k = k.removePrefix("WM/").removePrefix("WM ").removePrefix("©")
+            .replace(Regex("""[_.\-]+"""), " ")
+            .replace(Regex("""\s+"""), " ").trim()
+        val base = k.substringBefore(':').trim()
+        return when {
+            base.contains("YROMALRC") || base.contains("YROMA") ||
+                base == "ROMALRC" || base == "ROMA LRC" ||
+                base.contains("ROMAJI") || base == "ROMAN" -> TRACK_ROMAN
+            base.contains("YTLRC") || base == "TLYRIC" ||
+                base.contains("TRANSLAT") || base == "TRANS" -> TRACK_TRANS
+            base == "YRC" || base.contains("YRC") -> TRACK_YRC
+            base.contains("LYRIC") || base.contains("LRC") || base == "LYR" ||
+                base == "USLT" || base == "ULT" || base == "SYLT" ||
+                base == "SLT" -> TRACK_LRC
+            else -> TRACK_NONE
+        }
+    }
+
     private val LYRIC_KEYS = setOf(
         "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "LYRICS", "LRC",
         "SYNCEDLYRICS", "SYNCED LYRICS", "USLT", "©LYR",
-        // 26.12.10：本 App 单文件 FLAC 写的标准 LRC 与逐字原文。
-        // 以前不认这两项，第三方工具把 yrc JSON 写进 LYRICS 时又会被当成
-        // 纯文本补时间轴，于是满屏 JSON；现在统一收进来交给 LyricNormalize。
-        "GOMUSIC_LRC", "YRC",
+        "GOMUSIC_LRC", "YRC", "YROMALRC", "ROMALRC", "YTLRC", "TLYRIC",
+        "WM/LYRICS", "WM/LYRICS_SYNCHRONISED",
     )
 
     /** 候选按优先级排序；无时间戳的纯文本补上时间轴，交给现有 parseLrc 滚动 */
-    fun candidates(ctx: Context, uri: Uri, durationMs: Long): List<TagLyric> {
-        val parts = readParts(ctx, uri) ?: return emptyList()
+    fun candidates(
+        ctx: Context, uri: Uri, durationMs: Long, file: File? = null,
+    ): List<TagLyric> {
+        val parts = readParts(ctx, uri, file) ?: return emptyList()
         val out = ArrayList<TagLyric>()
         out += id3v2At(parts.head, 0)
         val chunk = indexOf(parts.head, "ID3 ".toByteArray(), 0, 256 * 1024)
@@ -43,6 +89,7 @@ object TagLyrics {
         out += mp4(parts.head)
         out += mp4(parts.tail)
         out += ape(parts.tail)
+        out += asf(parts.head, parts.tail)
         // 26.12.10：所有候选先归一化 —— yrc / JSON 解析成 LRC，制作信息行
         // 与识别不出的结构化数据直接丢弃；绝不给一段 JSON 补时间轴。
         return out.mapNotNull { c ->
@@ -50,6 +97,7 @@ object TagLyrics {
             if (n.isBlank()) return@mapNotNull null
             val timed = c.timed || LRC.containsMatchIn(n)
             val rank = when {
+                c.track != TRACK_LRC -> 9 + c.track   // 多语言轨排在主歌词之后
                 c.source.endsWith("/GOMUSIC_LRC") -> 0
                 c.source.contains("SYNC") -> 1
                 c.source.endsWith("/YRC") -> 5
@@ -63,39 +111,100 @@ object TagLyrics {
         }.sortedBy { it.rank }
     }
 
-    fun best(ctx: Context, uri: Uri, durationMs: Long): TagLyric? =
-        candidates(ctx, uri, durationMs).firstOrNull()
+    fun best(
+        ctx: Context, uri: Uri, durationMs: Long = 0L, file: File? = null,
+    ): TagLyric? = candidates(ctx, uri, durationMs, file).firstOrNull()
+
+    /** 26.12.24：一个容器里的六轨全部收齐，给本地音乐构造逐字 / 罗马音模型 */
+    fun all(
+        ctx: Context, uri: Uri, durationMs: Long = 0L, file: File? = null,
+    ): LyricRaw {
+        var lrc = ""
+        var yrc = ""
+        var romalrc = ""
+        var tlyric = ""
+        for (c in candidates(ctx, uri, durationMs, file)) {
+            when (c.track) {
+                TRACK_LRC -> if (lrc.isBlank()) lrc = c.text
+                TRACK_YRC -> if (yrc.isBlank()) yrc = c.rawText
+                // 用 candidates 已归一化 / 补过时间轴的文本；直接用 rawText
+                // 可能是无时间戳纯文本，attach() 会一条都贴不上。
+                TRACK_ROMAN -> if (romalrc.isBlank()) romalrc = c.text
+                TRACK_TRANS -> if (tlyric.isBlank()) tlyric = c.text
+            }
+        }
+        // 只有逐字 / 多语言轨、没有行级 LRC 时，用归一化后的逐字原文补一份
+        if (lrc.isBlank() && yrc.isNotBlank())
+            lrc = LyricNormalize.normalize(yrc)
+        return LyricRaw(
+            yrc = yrc, lrc = lrc, romalrc = romalrc, tlyric = tlyric,
+        )
+    }
+
+    /** 26.12.24：统一入口 —— 给「没有下载记录」的资料库本地歌曲用 */
+    fun read(
+        ctx: Context, audioRef: String?, file: File? = null, durationMs: Long = 0L,
+    ): LyricRaw {
+        if (audioRef.isNullOrBlank() && file == null) return LyricRaw()
+        val uri = audioRef?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            ?: file?.let { Uri.fromFile(it) } ?: return LyricRaw()
+        return all(ctx, uri, durationMs, file)
+    }
 
     // ------------------------------------------------------------ 读取头尾
     private class Parts(val head: ByteArray, val tail: ByteArray)
 
-    private fun readParts(ctx: Context, uri: Uri): Parts? {
+    private fun readParts(ctx: Context, uri: Uri, file: File? = null): Parts? {
+        val f = file?.takeIf { it.isFile }
+            ?: runCatching {
+                uri.path?.let(::File)?.takeIf { it.isFile && (uri.scheme == null || uri.scheme == "file") }
+            }.getOrNull()
+        if (f != null) return readFile(f)
+        // content:// 优先 AssetFileDescriptor（可随机读头尾）；部分 provider 不实现，
+        // 退回 openInputStream 顺序读，最多 10MB，照样能拆出头尾。
         return try {
-            val path = if (uri.scheme == "file") uri.path else null
-            val f = path?.let { File(it) }?.takeIf { it.isFile }
-            if (f != null) {
-                val ch = FileInputStream(f).channel
-                val total = f.length()
-                val head = readAt(ch, 0L, minOf(total, HEAD_LIMIT.toLong()).toInt())
-                val tn = if (total > HEAD_LIMIT.toLong()) minOf(total - HEAD_LIMIT.toLong(), TAIL_LIMIT.toLong()).toInt() else 0
-                val tail = if (tn > 0) readAt(ch, total - tn.toLong(), tn) else ByteArray(0)
-                ch.close()
-                Parts(head, tail)
-            } else {
-                val afd = ctx.contentResolver.openAssetFileDescriptor(uri, "r") ?: return null
+            val afd = runCatching { ctx.contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
+            if (afd != null) {
                 val ch = FileInputStream(afd.fileDescriptor).channel
                 val base = afd.startOffset
                 val total = if (afd.length >= 0) afd.length else maxOf(0L, ch.size() - base)
                 val head = readAt(ch, base, minOf(total, HEAD_LIMIT.toLong()).toInt())
-                val tn = if (total > HEAD_LIMIT.toLong()) minOf(total - HEAD_LIMIT.toLong(), TAIL_LIMIT.toLong()).toInt() else 0
+                val tn = if (total > HEAD_LIMIT.toLong())
+                    minOf(total - HEAD_LIMIT.toLong(), TAIL_LIMIT.toLong()).toInt() else 0
                 val tail = if (tn > 0) readAt(ch, base + total - tn.toLong(), tn) else ByteArray(0)
                 afd.close()
                 Parts(head, tail)
+            } else {
+                val all = ctx.contentResolver.openInputStream(uri)?.use { i ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val tmp = ByteArray(64 * 1024)
+                    var left = 10 * 1024 * 1024
+                    while (left > 0) {
+                        val n = i.read(tmp, 0, minOf(tmp.size, left))
+                        if (n < 0) break
+                        buf.write(tmp, 0, n); left -= n
+                    }
+                    buf.toByteArray()
+                } ?: return null
+                val hn = minOf(all.size, HEAD_LIMIT)
+                val to = minOf(all.size, HEAD_LIMIT + TAIL_LIMIT)
+                Parts(all.copyOfRange(0, hn), all.copyOfRange(hn, to))
             }
         } catch (e: Exception) {
             null
         }
     }
+
+    private fun readFile(f: File): Parts? = try {
+        FileInputStream(f).channel.use { ch ->
+            val total = f.length()
+            val head = readAt(ch, 0L, minOf(total, HEAD_LIMIT.toLong()).toInt())
+            val tn = if (total > HEAD_LIMIT.toLong())
+                minOf(total - HEAD_LIMIT.toLong(), TAIL_LIMIT.toLong()).toInt() else 0
+            val tail = if (tn > 0) readAt(ch, total - tn.toLong(), tn) else ByteArray(0)
+            Parts(head, tail)
+        }
+    } catch (e: Exception) { null }
 
     private fun readAt(ch: FileChannel, off: Long, n: Int): ByteArray {
         if (n <= 0) return ByteArray(0)
@@ -146,13 +255,21 @@ object TagLyrics {
             if (flags and 0x80 != 0) frame = deUnsync(frame)
             when (id) {
                 "USLT", "ULT" -> parseUslt(frame)?.let {
-                    out += TagLyric("ID3v2 $id", it, LRC.containsMatchIn(it), 2)
+                    out += TagLyric("ID3v2 $id", it, LRC.containsMatchIn(it), 2,
+                        TRACK_LRC, it)
                 }
                 "SYLT", "SLT" -> parseSylt(frame)?.let {
-                    out += TagLyric("ID3v2 $id", it, true, 0)
+                    out += TagLyric("ID3v2 $id", it, true, 0, TRACK_LRC, it)
                 }
                 "TXXX" -> parseTxxx(frame)?.let {
-                    out += TagLyric("ID3v2 TXXX", it, LRC.containsMatchIn(it), 4)
+                    val tr = when {
+                        it.second.contains("YRC") -> TRACK_YRC
+                        it.second.contains("ROMA") -> TRACK_ROMAN
+                        it.second.contains("TRANS") || it.second.contains("TLYRIC") -> TRACK_TRANS
+                        else -> TRACK_LRC
+                    }
+                    out += TagLyric("ID3v2 TXXX/${it.second}", it.first,
+                        LRC.containsMatchIn(it.first), 4, tr, it.first)
                 }
             }
             pos = de
@@ -168,16 +285,18 @@ object TagLyrics {
         return decode(f.copyOfRange(st, f.size), enc).trim().takeIf { it.isNotBlank() }
     }
 
-    private fun parseTxxx(f: ByteArray): String? {
+    private fun parseTxxx(f: ByteArray): Pair<String, String>? {
         if (f.size < 3) return null
         val enc = b(f, 0)
         val st = skipDesc(f, 1, enc)
         if (st >= f.size) return null
         val de = st - if (enc == 1 || enc == 2) 2 else 1
         if (de < 1) return null
-        val desc = decode(f.copyOfRange(1, de), enc)
-        if (!desc.uppercase().contains("LYRIC")) return null
-        return decode(f.copyOfRange(st, f.size), enc).trim().takeIf { it.isNotBlank() }
+        val desc = decode(f.copyOfRange(1, de), enc).uppercase()
+        if (lyricTrack(desc) == TRACK_NONE && !desc.contains("LYRIC") &&
+            !desc.contains("YRC") && !desc.contains("ROMA")) return null
+        val v = decode(f.copyOfRange(st, f.size), enc).trim()
+        return v.takeIf { it.isNotBlank() }?.let { it to desc }
     }
 
     /** SYLT：enc+lang+format+type+desc，逐条 (文本 NUL + 4 字节时间) */
@@ -277,20 +396,66 @@ object TagLyrics {
     }
 
     private fun ogg(h: ByteArray): List<TagLyric> {
-        val lim = minOf(h.size, 512 * 1024)
+        val lim = minOf(h.size, 2 * 1024 * 1024)
+        // 26.12.24：以前找的是 \x01vorbis（identification header），把采样率
+        // 等字节当成 vendor length，OGG 内嵌 LRC 永远解析不出来。
+        // 真正的 Vorbis Comment 头是 \x03vorbis；Opus 是 OpusTags。
+        val comment = byteArrayOf(
+            3, 'v'.code.toByte(), 'o'.code.toByte(), 'r'.code.toByte(),
+            'b'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(),
+        )
         var marker = indexOf(h, "OpusTags".toByteArray(), 0, lim)
         var mlen = 8
         if (marker < 0) {
-            val vb = byteArrayOf(
+            marker = indexOf(h, comment, 0, lim)
+            mlen = 7
+        }
+        if (marker < 0) {
+            // 兼容少数工具仍把歌词塞在 identification 之后的写法
+            val ident = byteArrayOf(
                 1, 'v'.code.toByte(), 'o'.code.toByte(), 'r'.code.toByte(),
                 'b'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(),
             )
-            marker = indexOf(h, vb, 0, lim)
+            marker = indexOf(h, comment, indexOf(h, ident, 0, lim).coerceAtLeast(0), lim)
             mlen = 7
         }
         if (marker < 0) return emptyList()
         return vorbis(h, marker + mlen, h.size, "Ogg")
     }
+
+    /** WMA / ASF：Extended Content Description 里的 WM/Lyrics（UTF-16LE） */
+    private fun asf(head: ByteArray, tail: ByteArray): List<TagLyric> {
+        val out = ArrayList<TagLyric>()
+        for (buf in listOf(head, tail)) {
+            val names = listOf("WM/Lyrics", "WM/Lyrics_Synchronised")
+            for (name in names) {
+                val nb = name.toByteArray(Charsets.UTF_16LE)
+                var from = 0
+                var guard = 0
+                while (guard++ < 8) {
+                    val i = indexOf(buf, nb, from, buf.size)
+                    if (i < 0) break
+                    from = i + nb.size
+                    val p = i + nb.size + 2   // 跳过 name 的 NUL 终止符
+                    if (p + 4 > buf.size) continue
+                    val type = le16(buf, p)
+                    val len = le16(buf, p + 2)
+                    if (type != 0 && type != 1) continue
+                    val st = p + 4
+                    if (len <= 0 || st + len > buf.size) continue
+                    val t = runCatching {
+                        String(buf, st, len, Charsets.UTF_16LE).trimEnd('\u0000')
+                    }.getOrNull()?.trim().orEmpty()
+                    if (t.isNotEmpty()) out += TagLyric(
+                        "ASF $name", t, LRC.containsMatchIn(t), 3, TRACK_LRC, t,
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    private fun le16(x: ByteArray, o: Int): Int = b(x, o) or (b(x, o + 1) shl 8)
 
     private fun vorbis(buf: ByteArray, st: Int, end: Int, src: String): List<TagLyric> {
         var p = st
@@ -319,14 +484,16 @@ object TagLyrics {
             if (eq > 0) {
                 val k = kv.substring(0, eq).uppercase()
                 val v = kv.substring(eq + 1).trim()
-                if (k in LYRIC_KEYS && v.isNotEmpty()) {
+                val track = lyricTrack(k)
+                if ((k in LYRIC_KEYS || track != TRACK_NONE) && v.isNotEmpty()) {
+                    val tr = if (track == TRACK_NONE) TRACK_LRC else track
                     val rank = when {
                         k == "GOMUSIC_LRC" -> 0
                         k.contains("SYNC") -> 1
                         k == "YRC" -> 5
                         else -> 3
                     }
-                    out += TagLyric("$src/$k", v, LRC.containsMatchIn(v), rank)
+                    out += TagLyric("$src/$k", v, LRC.containsMatchIn(v), rank, tr, v)
                 }
             }
         }
@@ -350,7 +517,9 @@ object TagLyrics {
             val pe = minOf(buf.size.toLong(), d - 4L + sz).toInt()
             if (sz < 16L || pe <= ps || ps > buf.size) continue
             val t = runCatching { String(buf, ps, pe - ps, Charsets.UTF_8) }.getOrNull()?.trim().orEmpty()
-            if (t.isNotEmpty()) out += TagLyric("MP4 ©lyr", t, LRC.containsMatchIn(t), 3)
+            if (t.isNotEmpty()) out += TagLyric(
+                "MP4 ©lyr", t, LRC.containsMatchIn(t), 3, TRACK_LRC, t,
+            )
         }
         return out
     }
@@ -376,9 +545,13 @@ object TagLyrics {
                 val key = ascii(tail, p, ke - p).uppercase()
                 p = ke + 1
                 if (vs < 0L || p.toLong() + vs > end.toLong()) break
-                if (key in LYRIC_KEYS) {
+                val track = lyricTrack(key)
+                if (key in LYRIC_KEYS || track != TRACK_NONE) {
                     val v = runCatching { String(tail, p, vs.toInt(), Charsets.UTF_8) }.getOrNull()?.trim().orEmpty()
-                    if (v.isNotEmpty()) out += TagLyric("APEv2 $key", v, LRC.containsMatchIn(v), 3)
+                    if (v.isNotEmpty()) {
+                        val tr = if (track == TRACK_NONE) TRACK_LRC else track
+                        out += TagLyric("APEv2 $key", v, LRC.containsMatchIn(v), 3, tr, v)
+                    }
                 }
                 p += vs.toInt()
             }

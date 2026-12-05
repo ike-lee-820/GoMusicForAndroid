@@ -35,7 +35,12 @@ object LocalAudio {
 
     fun isDevice(id: String?): Boolean = id?.startsWith(SSID_PREFIX) == true
 
-    /** 同一个 Uri 稳定映射到同一个 ssid，历史与快照才能对得上 */
+    /** 同一个 Uri 稳定映射到同一个 ssid，历史与快照才能对得上。
+     *  26.12.24：公开给资料库扫描用 —— 以前扫描时若 MediaMetadataRetriever
+     *  读不了 file:// 会退回 hashCode 生成另一个 id，播放时按稳定 id 找
+     *  devlyric 缓存就永远对不上，内嵌 LRC 自然「无法处理」。 */
+    fun stableSsid(uri: Uri): String = ssidOf(uri)
+
     private fun ssidOf(uri: Uri): String {
         val md = MessageDigest.getInstance("MD5").digest(uri.toString().toByteArray())
         return SSID_PREFIX + md.take(8).joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -84,14 +89,15 @@ object LocalAudio {
         return q ?: runCatching { File(uri.path ?: "").name }.getOrNull()
     }
 
-    private fun sidecarLrc(uri: Uri): String? {
-        val path = uri.path ?: return null
-        val f = File(path)
+    private fun sidecarLrc(uri: Uri, file: File? = null): String? {
+        val f = file ?: runCatching { uri.path?.let(::File) }.getOrNull() ?: return null
         val lrc = File(f.parentFile, f.nameWithoutExtension + ".lrc")
         if (!lrc.isFile) return null
         val b = lrc.readBytes()
-        val u = String(b, Charsets.UTF_8)
-        return if ('\uFFFD' in u) runCatching { String(b, Charset.forName("GBK")) }.getOrDefault(u) else u
+        val body = if (b.size >= 3 && b[0] == 0xEF.toByte() &&
+            b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) b.copyOfRange(3, b.size) else b
+        val u = String(body, Charsets.UTF_8)
+        return if ('\uFFFD' in u) runCatching { String(body, Charset.forName("GBK")) }.getOrDefault(u) else u
     }
 
     private fun lyricFile(ctx: Context, id: String): File =
@@ -109,56 +115,101 @@ object LocalAudio {
     fun lyricOf(ctx: Context, id: String): String =
         runCatching { lyricFile(ctx, id).takeIf { it.isFile }?.readText().orEmpty() }.getOrDefault("")
 
-    /** 26.11.35：缓存为空时按 Uri 重新解一次标签，点「暂无歌词」重试才有效 */
-    fun loadLyric(ctx: Context, id: String, audioUri: String?): String {
+    /**
+     * 26.12.24：本地音乐内嵌歌词的**唯一**读取入口。
+     *
+     * 六轨（主 LRC / 逐字 YRC / 罗马音 / 译文）来自容器头尾标签，
+     * 同名 .lrc 仍优先；归一化后写进「稳定 ssid」的私有缓存，
+     * 播放 / 离线 / 重试都走这里，不会再出现 id 对不上或只读到一轨。
+     */
+    fun cacheEmbedded(
+        ctx: Context, uri: Uri, file: File? = null, cacheId: String? = null,
+    ): LyricRaw {
+        val id = cacheId ?: ssidOf(uri)
+        val tracks = runCatching { TagLyrics.all(ctx, uri, 0L, file) }.getOrDefault(LyricRaw())
+        val sidecar = sidecarLrc(uri, file)
+        val lrc = runCatching {
+            val n = LyricNormalize.normalize(sidecar ?: tracks.lrc)
+            // 同名 .lrc 可能只有纯文本，补上递增时间轴才能进滚动歌词
+            if (n.isNotBlank() && !LRC_TAG.containsMatchIn(n)) timedPlain(n) else n
+        }.getOrDefault("").takeIf { it.isNotBlank() }.orEmpty()
+        if (lrc.isNotBlank()) {
+            cacheLyric(ctx, id, lrc)
+            NmLog.note(
+                "本地内嵌歌词：来源=${if (sidecar != null) "同名 .lrc" else "容器标签"}" +
+                    " 长度=${lrc.length} 行数=${lrc.lines().size}" +
+                    " 时间戳=${LRC_TAG.containsMatchIn(lrc)}" +
+                    " 逐字=${tracks.yrc.isNotBlank()} 罗马音=${tracks.romalrc.isNotBlank()}"
+            )
+        }
+        return tracks.copy(lrc = lrc.ifBlank { tracks.lrc })
+    }
+
+    /** 26.11.35 / 26.12.24：缓存为空或已损坏时，按 Uri 重解容器标签 */
+    fun loadLyric(ctx: Context, id: String, audioUri: String?, file: File? = null): String {
         val cached = lyricOf(ctx, id)
         if (cached.isNotBlank()) {
             // 26.12.10：旧版可能把 YRC / JSON 原文整段缓存成「纯文本歌词」，
-            // 归一化后为空说明这份缓存是坏的，删掉重读，别让用户永远看到 JSON。
+            // 归一化后为空说明这份缓存是坏的，删掉重读。
             val n = LyricNormalize.normalize(cached)
-            if (n.isNotBlank()) return n
+            if (n.isNotBlank() && LRC_TAG.containsMatchIn(n)) return n
             clearLyric(ctx, id)
         }
-        val u = audioUri?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return ""
-        val t = LyricNormalize.normalize(TagLyrics.best(ctx, u, 0L)?.text.orEmpty())
-        if (t.isNotBlank()) {
-            cacheLyric(ctx, id, t)
-            NmLog.note("本地歌词重试：重新解析标签得到 ${t.length} 字")
-        }
-        return t
+        val u = audioUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            ?: file?.let { Uri.fromFile(it) } ?: return ""
+        return cacheEmbedded(ctx, u, file, id).lrc
     }
+
+    /** 六轨版本：给 tagLyrics() 构造逐字 / 罗马音模型 */
+    fun loadTracks(ctx: Context, id: String, audioUri: String?, file: File? = null): LyricRaw {
+        val u = audioUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            ?: file?.let { Uri.fromFile(it) } ?: return LyricRaw()
+        return cacheEmbedded(ctx, u, file, id)
+    }
+
+    /** 无时间戳纯文本歌词 → 每句 5 秒的 LRC（只给本地兜底用） */
+    private fun timedPlain(text: String): String = text.lines()
+        .map { it.trim() }.filter { it.isNotEmpty() }
+        .mapIndexed { i, line ->
+            val sec = i * 5
+            "[%02d:%02d.00]%s".format(sec / 60, sec % 60, line)
+        }.joinToString("\n")
 
     fun clearLyric(ctx: Context, id: String) {
         runCatching { lyricFile(ctx, id).takeIf { it.isFile }?.delete() }
     }
 
-    /** 读 Meta 生成 Song；无法解码时返回 null */
-    fun songOf(ctx: Context, uri: Uri): Song? {
+    /**
+     * 读 Meta 生成 Song。26.12.24：setDataSource(Context, Uri) 在部分 ROM 对
+     * file:// / content:// 会抛异常，旧版直接 return null —— 资料库扫描的歌
+     * 连容器标签里的内嵌 LRC 都不会被解析。现在三级兜底，且**即使解码器
+     * 完全读不了 Meta 也返回文件名兜底的 Song**，歌词解析照常进行。
+     */
+    fun songOf(
+        ctx: Context, uri: Uri, file: File? = null, withLyrics: Boolean = true,
+    ): Song? {
         val r = MediaMetadataRetriever()
-        try {
-            r.setDataSource(ctx, uri)
-        } catch (e: Exception) {
-            r.release()
-            return null
-        }
+        var ok = runCatching { r.setDataSource(ctx, uri); true }.getOrDefault(false)
+        if (!ok && file != null)
+            ok = runCatching { r.setDataSource(file.absolutePath); true }.getOrDefault(false)
+        if (!ok && uri.scheme == "file" && !uri.path.isNullOrBlank())
+            ok = runCatching { r.setDataSource(uri.path!!); true }.getOrDefault(false)
         val id = ssidOf(uri)
-        val title: String
-        val artist: String
-        val album: String
+        val disp = displayName(ctx, uri)
+        val baseName = disp?.substringBeforeLast('.', disp) ?: "本地音乐"
+        var title = baseName.substringAfter(" - ", baseName)
+        var artist = baseName.substringBefore(" - ", "").takeIf { it.isNotBlank() } ?: "未知歌手"
+        var album = "本地音乐"
         var cover: String? = null
-        try {
-            val disp = displayName(ctx, uri)
-            val base = disp?.substringBeforeLast('.', disp) ?: "本地音乐"
+        if (ok) try {
             title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                ?.takeIf { it.isNotBlank() } ?: base.substringAfter(" - ", base)
+                ?.takeIf { it.isNotBlank() } ?: title
             artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
                 ?.takeIf { it.isNotBlank() }
                 ?: r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                    ?.takeIf { it.isNotBlank() }
-                ?: base.substringBefore(" - ", "").takeIf { it.isNotBlank() }
-                ?: "未知歌手"
+                    ?.takeIf { it.isNotBlank() } ?: artist
             album = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                ?.takeIf { it.isNotBlank() } ?: "本地音乐"
+                ?.takeIf { it.isNotBlank() } ?: album
 
             val pic = r.getEmbeddedPicture()
             if (pic != null) {
@@ -172,32 +223,14 @@ object LocalAudio {
                 }
             }
 
-            // 26.11.35：MediaMetadataRetriever 根本没有歌词 key，
-            // 旧版从 WRITER/AUTHOR/GENRE/COMPOSER 里找时间戳几乎永远落空。
-            // 改为直接解容器标签：ID3v2 USLT/SYLT、APEv2、FLAC/Ogg
-            // Vorbis Comment、MP4 ©lyr；纯文本自动补时间轴，交给现有 parseLrc。
-            val durationMs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            val tagged = TagLyrics.best(ctx, uri, durationMs)
-            val sidecar = sidecarLrc(uri)
-            // 26.12.10：同名 .lrc / 内嵌标签都可能是 yrc JSON，统一归一化，
-            // 识别不出的结构化数据不进缓存，保证 lyricOf 永远是干净 LRC。
-            val lrc = (sidecar ?: tagged?.text)
-                ?.let { LyricNormalize.normalize(it) }
-                ?.takeIf { it.isNotBlank() }
-            if (lrc != null) {
-                cacheLyric(ctx, id, lrc)
-                NmLog.note(
-                    "本地歌词：来源=${if (sidecar != null) "同名 .lrc" else (tagged?.source ?: "内嵌")}" +
-                        " 长度=${lrc.length} 行数=${lrc.lines().size}" +
-                        " 时间戳=${LRC_TAG.containsMatchIn(lrc)}"
-                )
-            } else {
-                NmLog.note("本地歌词：未读到内嵌标签，也没有同名 .lrc（已查 ID3v2/APEv2/FLAC/Ogg/MP4）")
-            }
-        } finally {
-            r.release()
+        } catch (ignored: Exception) {
         }
+        // ok=false 时也必须释放，不能只在 if 块内 finally
+        runCatching { r.release() }
+        // 26.12.24：歌词与 Meta 解码解耦 —— 解码失败照样读容器头尾标签。
+        // withLyrics=false 用于资料库全盘扫描（上千首，不能每首重读标签），
+        // 播放时由 loadLyric / loadTracks 按需读一次并缓存。
+        if (withLyrics) runCatching { cacheEmbedded(ctx, uri, file, id) }
         return Song(
             ssid = id,
             title = title,

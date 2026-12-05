@@ -4417,10 +4417,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.IO) {
                         // 26.12.10：容器标签里的 yrc/JSON 先归一化；只有制作信息
                         // 或识别不出的结构化数据会变成空，下面的补词才会生效。
+                        // 26.12.24：先把文件内嵌的六轨读出来当保底，
+                        // 后面在线逐字 / localMeta 覆盖时也不会把歌词弄丢。
+                        val localRef = audioRefOf(id)
+                        val embedded = runCatching {
+                            LocalAudio.loadTracks(app, id, localRef, fileOf(localRef))
+                        }.getOrDefault(LyricRaw())
                         var raw = LyricNormalize.normalize(
-                            LocalAudio.loadLyric(
-                                app, id, snapshots[id]?.audioUri ?: songMap[id]?.audioUri
-                            ).ifBlank { localLyrics(id) }
+                            embedded.lrc.ifBlank { localLyrics(id) }
                         )
                         val snap = snapshots[id]
                         val title = snap?.title?.takeIf { it.isNotBlank() }
@@ -4511,7 +4515,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         if (word == null) {
                             val (tl, tw) = tagLyrics(id)
                             if (raw.isBlank()) raw = tl
-                            word = tw
+                            if (raw.isBlank())
+                                raw = LyricNormalize.normalize(embedded.lrc)
+                            word = tw ?: runCatching {
+                                LyricRaw(
+                                    yrc = embedded.yrc,
+                                    lrc = raw.ifBlank { embedded.lrc },
+                                    romalrc = embedded.romalrc,
+                                    tlyric = embedded.tlyric,
+                                ).toWordLyric()
+                            }.getOrNull()
                         }
                         raw to word
                     }
@@ -6063,6 +6076,29 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 现在按「文件内嵌标签 → 索引内联 meta / localMeta → 旧 sidecar →
      * 容器头尾通用标签」依次收齐六轨，构造与在线播放完全一致的 WordLyric。
      */
+    /** 26.12.24：资料库扫描 / 系统打开方式进来的本地歌没有 DownloadRecord，
+     *  旧版所有「读文件标签」的分支都被 `rec != null` 挡住。这里统一找 audioUri。 */
+    private fun audioRefOf(id: String): String? = runCatching {
+        listOfNotNull(
+            snapshots[id]?.audioUri,
+            songMap[id]?.audioUri,
+            queueSongs[id]?.audioUri,
+            librarySongs.firstOrNull { it.ssid == id }?.audioUri,
+            downloads.firstOrNull { it.ssid == id }?.audio,
+        ).firstOrNull { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun fileOf(ref: String?): File? {
+        if (ref.isNullOrBlank()) return null
+        return runCatching {
+            val u = Uri.parse(ref)
+            val path = u.path?.takeIf {
+                it.isNotBlank() && (u.scheme == null || u.scheme == "file")
+            }
+            path?.let { java.io.File(it) }?.takeIf { it.isFile }
+        }.getOrNull()
+    }
+
     private fun tagLyrics(id: String): Pair<String, WordLyric?> {
         val rec = downloads.firstOrNull { it.ssid == id }
         var lrc = ""
@@ -6103,12 +6139,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 yrc = runCatching { LocalLib.readText(app, rec.yrc) }.getOrDefault("")
         }
 
-        // 4. 别的工具写进容器头尾的歌词（Vorbis / ID3 / MP4 / APE…）
-        if (lrc.isBlank() && rec != null && rec.audio.isNotBlank()) {
-            val u = runCatching { Uri.parse(rec.audio) }.getOrNull()
-            if (u != null) lrc = runCatching {
-                TagLyrics.best(app, u, 0L)?.text.orEmpty()
-            }.getOrDefault("")
+        // 4. 26.12.24：容器头尾的**六轨**内嵌歌词（Vorbis / ID3 / MP4 /
+        //    APE / ASF / Ogg）。旧版这里写着 `rec != null`，资料库扫描出来的
+        //    本地歌没有下载记录 → 整段跳过，内嵌 LRC 永远读不到。现在对任何
+        //    歌都按 audioUri 读一次，并写进稳定 ssid 的私有缓存。
+        val ref = audioRefOf(id)
+        if (ref != null) {
+            val embedded = runCatching {
+                LocalAudio.loadTracks(app, id, ref, fileOf(ref))
+            }.getOrDefault(LyricRaw())
+            if (lrc.isBlank()) lrc = embedded.lrc
+            if (yrc.isBlank()) yrc = embedded.yrc
+            if (romalrc.isBlank()) romalrc = embedded.romalrc
+            if (tlyric.isBlank()) tlyric = embedded.tlyric
         }
 
         // 26.12.10：JSON / yrc 原文先归一化成标准 LRC，绝不当歌词显示；
@@ -6152,9 +6195,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun localLyrics(ssid: String): String {
         val inline = tagLyrics(ssid).first
         if (inline.isNotBlank()) return inline
-        val rec = downloads.firstOrNull { it.ssid == ssid } ?: return ""
+        val rec = downloads.firstOrNull { it.ssid == ssid }
         // 26.12.10：旧 sidecar 也可能是 yrc JSON
-        return LyricNormalize.normalize(LocalLib.readText(app, rec.lyric))
+        if (rec != null && rec.lyric.isNotBlank())
+            return LyricNormalize.normalize(LocalLib.readText(app, rec.lyric))
+        // 26.12.24：资料库本地歌没有下载记录 —— 按 audioUri 重读容器标签
+        val ref = audioRefOf(ssid) ?: return ""
+        return runCatching {
+            LocalAudio.loadLyric(app, ssid, ref, fileOf(ref))
+        }.getOrDefault("")
     }
 
     fun toast(m: String) {

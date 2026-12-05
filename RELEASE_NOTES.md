@@ -1,50 +1,49 @@
-# GoMusic 26.12.23
+# GoMusic 26.12.24
 
-三件事：**详情页退出层级**、**插入曲库按真实 id 与优先级插入**、**继续根治炸音**。versionCode 227 / versionName `26.12.23`。插入曲库仍完全无感（零入口、零提示、静默刷新）。
+修「**本地音乐元信息内嵌歌词（如 LRC）无法处理**」：文件里写好的带时间戳歌词读不出来、或读了也不滚动。versionCode 228 / versionName `26.12.24`。基线 26.12.23。
 
-## ① 歌手页 / 专辑详情页退出不合理
+## 根因是四层叠在一起
 
-`AppleArtistBody` 里「查看所有歌曲 / 查看所有专辑」的 `fullView` 原先是页面内部的 `remember` 状态，两个后果：
+1. **资料库扫描出来的歌没有 `DownloadRecord`，容器标签层被整个跳过。**
+   `tagLyrics()` 第 4 层（读 Vorbis / ID3 / MP4 / APE 头尾标签）写着 `if (lrc.isBlank() && rec != null && rec.audio.isNotBlank())`，`localLyrics()` 也是 `downloads.firstOrNull { ... } ?: return ""`。设备本地歌 `rec` 恒为 null，于是文件里明明嵌着 `LYRICS=[00:12.00]…`，播放器拿到的是空字符串。
+2. **`MediaMetadataRetriever` 一失败就早退。** `LocalAudio.songOf()` 用 `setDataSource(Context, Uri)`，部分 ROM 对 `file://` / `content://` 会抛异常，旧版直接 `return null` —— 扫描阶段连 `TagLyrics.best()` 都不会执行。更糟的是 `LocalLibrary` 在 `base == null` 时退回 `"dev:" + ref.hashCode()` 生成**另一个 ssid**，而歌词缓存是按 `LocalAudio.ssidOf(uri)` 写的，播放时按新 id 找 `devlyric` 永远 miss，缓存等于白写。
+3. **OGG 找错了 header。** Vorbis 歌词在 `\x03vorbis`（comment header）里，旧代码找的是 `\x01vorbis`（identification header），把采样率等字节当成 vendor string 长度，解析直接判空。
+4. **读取窗口与 key 太窄。** `HEAD_LIMIT` 只有 1.5MB，带 2MB 前置封面的 ID3v2 会把后面的 `USLT` 截掉；`LYRIC_KEYS` 是精确匹配，WMA 的 `WM/Lyrics`、`LYRICS:ENG`、MP4 的 `----:com.apple.iTunes:LYRICS`、`ROMALRC` / `YTLRC` 等全不认。
 
-- 处于全量列表时按系统返回，根层 `BackHandler` 直接把整个歌手页 pop 掉 —— 明明只是想退回概览；
-- 从「所有专辑」点进某张专辑详情再返回，局部状态已丢失，只回到**歌手页概览**，也就是你看到的「在专辑详情内退出却退到了歌手页」。
+另外，同名 `.lrc` 若是无时间戳纯文本，旧版直接缓存，`parseLrc` 解不出任何行，看起来也像「没有歌词」。
 
-现在：
+## 修复
 
-- `fullView` 提升到 `MainViewModel`，按 `kind/id` 存在 `nmPageFullView: Map<String, Int>`，每个详情页各记各的；
-- `TopBar` 返回按钮与根层系统返回统一走 `popPage()`：**当前页停在「所有歌曲/专辑」时先退回概览**，再按一次才 pop 页面；全量列表内部另注册一条更高优先级的 `BackHandler` 保证这点；
-- `openNmGroup` 打开新详情页时只重置**这一页**的视图、不动其它页，且同 `kind/id` 不再重复压栈。所以从「所有专辑」→ 专辑详情 → 返回，会回到原来的「所有专辑」列表而不是概览。
+**播放链路（核心）**
 
-## ② 插入曲库：先查全信息，再按优先级插入
+- 新增 `audioRefOf(id)`：从快照 / 当前曲库 / 播放队列 / 资料库列表 / 下载记录里找到 `audioUri`，`fileOf(ref)` 给出可直接读的 `File`。`tagLyrics()` 的容器层**去掉 `rec != null` 守卫**，对任何歌都读一次，并把主 LRC / 逐字 YRC / 罗马音 / 译文四轨并进六轨模型；`localLyrics()` 同样不再要求下载记录。
+- 设备本地播放分支先把内嵌六轨读成 `embedded` 当保底：在线逐字歌词、`localMeta` 补齐仍按原优先级覆盖，但覆盖后若为空会**回退内嵌 LRC**；连在线模型都没有时用 `LyricRaw` 退化成行级逐字模型，歌词照样按时间轴滚动，不会掉回「暂无歌词」。离线分支同样受益（`tagLyrics` 现在会读容器）。
 
-之前只在 json 给了合法 `albumId`/`artistId` 时按 id 补名字，而示例里的 `"000"` 解析成 0，`forAlbum(0)` / `forArtist(0)` 直接返回空 —— 详情页自然「没有插入」；搜索也只匹配 songName，搜歌手/专辑名搜不到。
+**统一读取入口 `LocalAudio.cacheEmbedded()`**
 
-现在拿到 index.json 后，对**每一首**插入歌曲做在线补全：
+六轨（`TagLyrics.all`）→ 同名 `.lrc`（UTF-8 / BOM / GBK）→ `LyricNormalize` 归一化 → 无时间戳纯文本补递增时间轴 → 写进**稳定 ssid** 的私有缓存。`loadLyric()` / `loadTracks()` 都走它，重试、离线、切歌回来看同一份缓存。
 
-- 用 `songName`（+ 已有歌手名）走 `/cloudsearch` 单曲搜索，取最匹配的在线歌曲，读出 **albumId、artistId、专辑名、歌手名、标准歌名、封面**；
-- 结果以 `s<id>` 键写进 `insertLibNames` 持久化，`load()` 在重启 / 离线时自动还原；同时补 `a<albumId>` / `r<artistId>` / `c<albumId>` 键；
-- `"000"`、空字符串、缺失的 id 一律用查到的真实 id 覆盖；`artistName` / `albumName` / `cover` 同样按在线结果补齐；
-- 分批 6 首并发，已查过的不再请求，全程静默，查询失败只影响那一首的元数据、不影响歌曲进曲库。
+**扫描链路**
 
-插入时机与顺序：
+- `LocalAudio.songOf()` 三级兜底：`setDataSource(Context, Uri)` → 直接路径 `setDataSource(file.absolutePath)` → `uri.path`；**即使解码器完全读不了 Meta 也返回文件名兜底的 Song**，歌词解析与 Meta 解码解耦。
+- 新增 `withLyrics` 开关：资料库全盘扫描传 `false`，上千首歌不会每首重读一遍标签（播放时按需读一次并缓存）；系统「打开方式」送进来的单曲仍为 `true`。
+- `LocalLibrary` 的 ssid 统一用 `LocalAudio.stableSsid(uri)`，不再用 hashCode fallback，缓存与播放 id 从此一致。
 
-- **搜索**：插入歌曲按 `level` 升序（0 最前）置于结果**最前**，且不受本机结果取 20 条截断；搜歌名、歌手名、专辑名、在线查到的标准名都能命中；
-- **专辑详情页 / 歌手详情页**：首次加载与缓存命中都执行 `InsertLib.merge(kind, id, base)`，按真实 id 匹配、按 level 升序接在原有曲目前、置顶去重；缓存里仍只存网易云原始曲目，翻页 offset 不受影响。
+**`TagLyrics` 解析增强**
 
-## ③ 炸音：这次把数据链路也一起查了
+- 头 / 尾窗口 1.5MB / 512KB → **8MB / 2MB**；`content://` 在 `openAssetFileDescriptor` 失败时退回 `openInputStream` 顺序读头尾。
+- **Ogg 改找 `\x03vorbis`**（兼容 `OpusTags`），旧 identification 写法仍作二次尝试。
+- 新增 `lyricTrack()` 归一化判断 22 种 key：`WM/Lyrics`、`LYRICS:ENG`、`LYRICS-JPN`、`©lyr`、`USLT` / `SYLT`、`----:…:LYRICS`、`GOMUSIC_LRC`、`YRC` / `YROMALRC` / `ROMALRC` / `YTLRC` / `TLYRIC` 等，并按主歌词 / 逐字 / 罗马音 / 译文分轨。
+- 新增 **ASF（WMA）`WM/Lyrics`** 的 UTF-16LE 值解析、MP4 自由格式歌词支持；`TagLyric` 多带 `track` 与 `rawText`，YRC 逐字原文不会被 `toLrc` 抹掉。
+- 新增 `all()`（收齐六轨）与 `read(ctx, audioRef, file)`（给没有下载记录的歌用）。
 
-前面几版都在音频输出链上打转，这版补上三个更靠前的根因，且**仍然严格不降幅、不降位深**：
+`LyricNormalize` 与 `parseLrc` 未改：已验证普通 LRC（2 位 / 3 位小数、冒号帧）不被误判成 JSON、不会被补假时间轴，制作信息 JSON 仍被挡掉。
 
-1. **直链不再强升 https**。`playLinks` 可能给只支持 `http://` 的自建 / CDN 源，resolver 以前无条件改成 `https://`，拿到 403 / 证书错误页 / HTML 后被 ExoPlayer 当音频解，就是持续爆裂的「炸音」。现在**原样使用**（Manifest 早已开启 `usesCleartextTraffic`），探测用的也是同一地址。
-2. **确定性关闭 offload 与 AudioTrack 重采样**。`DefaultAudioSink.Builder` 上反射 `setEnableAudioOffload(false)`；`disableAudioOffload` 改用 `declaredClasses` 找 `Builder`（原来拼 `$Builder` 字符串可能找不到）；`setEnableAudioTrackPlaybackParams(false)` 让倍速 / 变调交给 media3 的 PCM 处理器，不让设备 DSP 在 192 kHz float 链上重采样。
-3. **本地大文件不进 SimpleCache**。资料库现在能扫出几百 MB 的 192 kHz / 32-bit float WAV，`CacheDataSource` 边读边往缓存写，seek 或缓存空间不足时数据容易错位。新增 `LocalDirectDataSourceFactory`：`file://` / `content://` 直接读上游，网络直链仍走原缓存，离线播放能力不变。
-4. **采样率钳到设备支持的值**。`PcmDirectAudioProcessor` 读 `AudioTrack.getNativeOutputSampleRate()`，输入采样率超过设备原生值时按整数倍抽帧（每组取第一帧，**不做平均、不做缩放、不对样本做任何运算**），输出采样率同步除以同一倍数 —— 时长、音调、位深、电平、每个有效样本的数值全部不变；普通 44.1/48 kHz 的 `ratio=1`，链路零变化。192000 Hz → 48000 Hz（4×）后 AudioTrack 不再被要求播它不支持的规格，这是「依旧严重炸音」最可能的设备侧根因。超过 0 dBFS 的浮点样本仍原样保留，只把 NaN/±Inf 这类非音频样本置 0。
-5. 96 MiB 高码率缓冲、显式 `setEnableFloatOutput(true)`、链首透明直通全部保留。
+## 说明与保留
 
-## 说明与取舍
+- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。
+- WMA / APE 能否**播放**取决于设备是否带对应解码器；扫描、读内嵌歌词、分类不受影响。
+- 在线逐字歌词仍优先于本地内嵌 LRC（时间轴更准），但内嵌词现在是可靠兜底，不会再被覆盖成空；离线一个网络请求都不发。
+- 插入曲库完全无感、24/32bit 直出不降幅、网易云音质标签原样、歌单强同步、歌词弹簧动画、资料库全盘扫描等 26.12.23 及更早改动全部保留。
 
-- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未读取真实索引、未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。在线补全依赖该网易云接口可用且能按歌名搜到；搜不到的歌仍按 json 原值进曲库，只是不能按专辑/歌手详情页插入。
-- 采样率钳制只改采样率，不改位深、不改幅度、不改声道、不改样本值；抽帧是整数倍取帧而非重采样滤波，超高频会有轻微混叠，但相比「完全播不了 / 爆裂」是可用的折中。若设备原生采样率查询返回异常按 48 kHz 兜底。
-- 歌曲 / 专辑 / 歌手名等资料信息仍不翻译；网易云音质标签继续按原样显示；26.12.22 及更早改动全部保留。
-
-等效验证 5 组：返回栈状态机（所有专辑 → 专辑详情 → 返回恢复列表 → 再返回回概览 → 再返回退出）、逐首在线补全把 `"000"` 换成真实 id 并按 level 合并 / 四种关键词命中、直链与 offload / PlaybackParams / 本地缓存旁路 / 采样率抽帧时长与样本值不变、无感与早期改动未动、8 个文件括号平衡。
+等效验证 10 组：22 种容器歌词 key 判定、FLAC Vorbis Comment 六轨、ID3v2 USLT + 2MB 前置封面（8MB 窗口）、OGG `\x01`→`\x03` 对比、APEv2 / MP4 ©lyr / ASF `WM/Lyrics`、LRC 归一化与 `parseLrc` 三种时间戳、链路守卫 14 项、ssid 一致性、早期改动未动、6 文件括号平衡。

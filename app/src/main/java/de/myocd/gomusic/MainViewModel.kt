@@ -1479,32 +1479,33 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // ================= 网易云曲库 =================
     init {
-        Netease.cookie = prefs.nmCookie
-        L10n.choose(prefs.appLang)
-        // 26.12.18：插入曲库索引持久化在 Prefs，启动即恢复（服务被回收重建时同理）
-        InsertLib.ensure(app)
-        // 26.12.27：启动路径**绝不**加载 DevLog（26.12.26 在这里无条件 init，
-        // 与 Http.client.devLogged() 形成启动期初始化环，部分设备直接闪退）。
-        // 只有「开发者模式 + 日志开关」都开时才按需初始化，且 runCatching 兜底。
-        // 同时做崩溃自愈：上次开着日志却没活到 onResume → 自动关掉日志开关，
-        // 开发者模式本身保留，用户可随时重新打开（不会出现永远打不开 App）。
-        if (prefs.devMode && prefs.devLogToFile) {
+        // 26.12.28：启动期**每一项**都独立兜底，任何一项失败都不许带崩 App。
+        // 开发者日志在这里连一个字面引用都没有 —— 见文件末尾 resumeDevLog()。
+        runCatching { Netease.cookie = prefs.nmCookie }
+        runCatching { L10n.choose(prefs.appLang) }
+        runCatching { InsertLib.ensure(app) }
+        runCatching {
+            // 自愈：上次开着日志却没活到 onResume → 关掉日志开关，
+            // 开发者模式保留，用户随时可重新打开。
             if (prefs.devLaunching) {
                 prefs.devLogToFile = false
                 prefs.devLaunching = false
-            } else {
-                prefs.devLaunching = true
-                runCatching { DevLog.init(app) }
             }
-        } else {
-            prefs.devLaunching = false
+            devLogPending = prefs.devMode && prefs.devLogToFile
+            if (devLogPending) prefs.devLaunching = true
         }
-        // 8 秒兜底：即使 onResume 因异常没走到，也别留着误判标记
-        viewModelScope.launch {
-            delay(8_000L)
-            prefs.devLaunching = false
-        }
-        refreshDevLogInfo()
+        runCatching { refreshDevLogInfo() }
+    }
+
+    /** 启动期不碰 DevLog；等 App 活到前台再挂接，且整段 runCatching(Throwable) */
+    private var devLogPending = false
+
+    fun resumeDevLog() {
+        prefs.devLaunching = false          // 已活到前台
+        if (!devLogPending) return
+        devLogPending = false
+        runCatching { DevLog.init(app) }
+        runCatching { refreshDevLogInfo() }
     }
 
     /** 26.12.27：MainActivity.onResume 调用，证明这次启动已经活到前台 */
@@ -2205,7 +2206,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (!on && devLogEnabled) setDevLogOn(false)
         else {
             runCatching { DevLog.setEnabled(app, on && devLogEnabled) }
-            NmLog.logOn = on && devLogEnabled
             refreshDevLogInfo()
         }
         toast(if (on) "开发者模式已开启，可在设置中管理" else "开发者模式已关闭")
@@ -2216,7 +2216,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         devLogEnabled = eff
         prefs.devLogToFile = eff
         runCatching { DevLog.setEnabled(app, eff) }
-        NmLog.logOn = eff
         refreshDevLogInfo()
         toast(if (eff) "已开始记录网络日志：/storage/emulated/0/Download/gomusic/log"
         else "已停止记录网络日志，文件已保留")
@@ -2229,14 +2228,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshDevLogInfo() {
-        // 26.12.27：读 prefs 而非 devLogEnabled —— 这个方法会在 init 里调用，
-        // 而那个 state 属性声明在类体后面，此时尚未初始化，读了会直接崩。
-        // && 短路：默认状态完全不触碰 DevLog 类。
-        val active = prefs.devMode && prefs.devLogToFile
-        devLogPath = if (active && DevLog.isOn()) {
-            DevLog.path().ifBlank { DevLog.dirText() }
-        } else "/storage/emulated/0/Download/gomusic/log/gomusic-network.log"
-        devLogSizeText = if (active && DevLog.isOn()) DevLog.sizeText() else "0 B"
+        // 26.12.28：只读 LogHook（纯间接层）+ prefs，**零 DevLog 引用**。
+        // 这个方法在 init 里就会调用，绝不能触发 DevLog 类加载。
+        devLogPath = LogHook.pathText
+        val n = if (LogHook.enabled) LogHook.bytesWritten else 0L
+        devLogSizeText = when {
+            n < 1024 -> "$n B"
+            n < 1024L * 1024 -> "%.2f KB".format(java.util.Locale.US, n / 1024.0)
+            n < 1024L * 1024 * 1024 -> "%.2f MB".format(java.util.Locale.US, n / 1048576.0)
+            else -> "%.2f GB".format(java.util.Locale.US, n / 1073741824.0)
+        }
     }
 
     /** 重新读一次电池优化状态（设置页打开、从系统设置返回时调） */

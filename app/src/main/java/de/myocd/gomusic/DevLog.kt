@@ -108,7 +108,8 @@ object DevLog {
     private fun setEnabledInternal(enabled: Boolean, writeHeader: Boolean) {
         if (!enabled) {
             on = false
-            NmLog.logOn = false
+            LogHook.enabled = false
+            LogHook.sink = null
             queue.clear()
             synchronized(lock) {
                 runCatching { out?.flush(); out?.close() }
@@ -116,15 +117,25 @@ object DevLog {
             }
             return
         }
-        val ctx = appCtx ?: run { NmLog.logOn = false; return }
+        val ctx = appCtx ?: run { LogHook.enabled = false; LogHook.sink = null; return }
         synchronized(lock) {
             if (out == null) runCatching { open(ctx) }
         }
         on = out != null
-        NmLog.logOn = on
+        LogHook.pathText = pathText
+        LogHook.bytesWritten = bytesWritten
+        LogHook.enabled = on
+        // 只有真正打开成功才把 DevLog 挂到间接层（此时才加载本类）
+        LogHook.sink = if (on) Sink else null
         if (!on) return
         ensureWriter()
         if (writeHeader) w(header())
+    }
+
+    /** DevLog → LogHook 的适配器；默认状态整个 DevLog 类不会被加载 */
+    private object Sink : LogHook.Sink {
+        override fun note(s: String) { DevLog.note(s) }
+        override fun intercept(chain: Interceptor.Chain): Response = DevLog.log(chain)
     }
 
     private fun computePath() {
@@ -460,8 +471,10 @@ object DevLog {
  */
 fun OkHttpClient.Builder.devLogged(): OkHttpClient.Builder =
     addInterceptor { chain ->
-        // 即便 DevLog 类初始化在个别设备上失败，也只是「不记日志」，
-        // 绝不能让一次普通网络请求把 App 带崩
-        val on = runCatching { DevLog.isOn() }.getOrDefault(false)
-        if (on) DevLog.log(chain) else chain.proceed(chain.request())
+        // 26.12.28：这里**只能**出现 LogHook —— 绝不能写 DevLog 类型，
+        // 否则 ART 在验证本 lambda 类时就会链接 DevLog，启动期直接崩。
+        val s = LogHook.sink
+        if (s == null) chain.proceed(chain.request())
+        else runCatching { s.intercept(chain) }
+            .getOrElse { chain.proceed(chain.request()) }
     }

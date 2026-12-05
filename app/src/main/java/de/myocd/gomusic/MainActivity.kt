@@ -58,9 +58,12 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 26) packageManager.canRequestPackageInstalls() else true
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ImageCache.init(this)
-        NmLog.init(this)
-        CrashHandler.install(this)
+        // 26.12.28：先把零依赖崩溃落盘装上（纯 java.io，内部全 catch Throwable）。
+        // 之后任何初始化即使抛 Error，也会留下真实堆栈供定点修复。
+        runCatching { BootCrash.install(this) }
+        // 26.12.26/27 在这里调 NmLog.init / CrashHandler.install，把 DevLog
+        // 拉进启动链路导致闪退；现已彻底删除，两者都不再需要。
+        runCatching { ImageCache.init(this) }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -68,15 +71,14 @@ class MainActivity : ComponentActivity() {
         // 26.11.84：Compose 的 imePadding() 需要 decor 不吃掉系统 insets，
         // 否则虚拟键盘弹出时输入栏不会上浮（打字看不到输入框）。
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        // Android 9 及以下写公共下载目录需要存储权限
-        if (Build.VERSION.SDK_INT < 29) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        // 26.12.22：启动时就申请音频读权限，否则 MediaStore 查询恒为空、
-        // File API 也读不到公共目录，资料库会一直是空的
-        readAudioPermission.launch(StorageAccess.readPermissions())
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT < 29) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            readAudioPermission.launch(StorageAccess.readPermissions())
+        }
         if (savedInstanceState == null) {
-            vm.handleLink(intent?.data)
-            intent?.let { vm.playExternalAudio(it) }
+            runCatching { vm.handleLink(intent?.data) }
+            runCatching { intent?.let { vm.playExternalAudio(it) } }
         }
         setContent {
             // 「仅通话暂停」需要电话状态权限，由设置面板触发
@@ -147,10 +149,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 从系统电池优化设置页返回后，重新读一次白名单状态
-        vm.refreshBatteryExempt()
-        // 26.12.27：活到前台 → 清掉启动崩溃标记
-        vm.markLaunchAlive()
+        // 每一项独立兜底，任何一项失败都不影响其余
+        runCatching { vm.refreshBatteryExempt() }
+        runCatching { vm.markLaunchAlive() }
+        // 26.12.28：App 已完成首帧、活到前台，此刻才按需挂接开发者日志
+        runCatching { vm.resumeDevLog() }
     }
 
     override fun onNewIntent(intent: Intent) {

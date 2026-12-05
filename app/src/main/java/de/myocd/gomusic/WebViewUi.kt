@@ -113,7 +113,7 @@ private fun setupWebView(web: WebView, onProgress: (Int) -> Unit, onTitle: (Stri
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 // 再固定一次，防止个别页面通过 JS 改 UA 后跳转
                 view.settings.userAgentString = FIXED_WEB_UA
-                DevLog.note("[WEBVIEW] 打开页面 $url")
+                NmLog.note("[WEBVIEW] 打开页面 $url")
                 super.onPageStarted(view, url, favicon)
             }
 
@@ -121,7 +121,7 @@ private fun setupWebView(web: WebView, onProgress: (Int) -> Unit, onTitle: (Stri
             override fun shouldInterceptRequest(
                 view: WebView, request: WebResourceRequest,
             ): android.webkit.WebResourceResponse? {
-                DevLog.note("[WEBVIEW] 请求 ${request.method} ${request.url} " +
+                NmLog.note("[WEBVIEW] 请求 ${request.method} ${request.url} " +
                     "headers=${request.requestHeaders}")
                 return super.shouldInterceptRequest(view, request)
             }

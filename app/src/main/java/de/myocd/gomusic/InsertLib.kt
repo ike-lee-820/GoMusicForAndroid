@@ -1,11 +1,8 @@
 package de.myocd.gomusic
 
 import android.content.Context
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -81,18 +78,17 @@ object InsertLib {
 
     /** 从 Prefs 读原文并解析；raw / 名字缓存都没变时不重复解析 */
     /**
-     * 26.12.32：索引地址并发竞速。
+     * 26.12.35：按用户要求，索引来源**固定为单一指定直链** ——
+     * [DEFAULT_URL] 本身就是那个 index.json，不再把同一路径拼到
+     * 线路①/② 上并发竞速。线路测速只管 API 基址，和索引来源彻底解耦：
+     * 拼出来的线路同路径不是索引文件，拿到 HTML/错误页反而会污染解析。
      *
-     * 原来只打单一 cloud.iobit 地址、复用 15 秒的通用客户端，这个部署
-     * 一慢或 403 就永远拿不到 raw，插入曲库一直是空的。现在把同一路径
-     * 挂到两条候选线路上一起发，任一 2xx 且返回 JSON 立刻胜出，
-     * 整体 9 秒硬截止；全部失败返回 null，由调用方继续用已落盘的旧索引。
+     * 仍保留独立短超时客户端（3s 连接 / 6s 读 / 8s 总），拿不到就返回
+     * null，由调用方继续用已落盘的旧索引，静默无感。
      */
     private val INDEX_UA =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
-
-    private val INDEX_PATH = "/d/d3f17c4d2faae5d4c0f154baca43f075b/index.json"
 
     private val indexClient by lazy {
         Http.client.newBuilder()
@@ -102,34 +98,23 @@ object InsertLib {
             .build()
     }
 
-    private fun candidateUrls(): List<String> =
-        (listOf(DEFAULT_URL) + RouteManager.ROUTES.map { it.trimEnd('/') + INDEX_PATH })
-            .distinct()
-
-    suspend fun fetchIndex(): String? = coroutineScope {
-        val first = CompletableDeferred<String>()
-        val jobs = candidateUrls().map { u ->
-            async(Dispatchers.IO) {
-                try {
-                    val req = Request.Builder().url(u).header("User-Agent", INDEX_UA).build()
-                    indexClient.newCall(req).execute().use { r ->
-                        val body = r.body?.string().orEmpty()
-                        val t = body.trimStart()
-                        val looksJson = t.isNotEmpty() &&
-                            (t[0] == '{' || t[0] == '[') &&
-                            !t.startsWith("<!") && !t.startsWith("<html", true)
-                        if (r.isSuccessful && looksJson && !first.isCompleted) {
-                            first.complete(body)
-                        }
-                    }
-                } catch (e: Exception) {
-                    // 单条线路失败不影响其余，静默
-                }
+    suspend fun fetchIndex(): String? = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(DEFAULT_URL)
+                .header("User-Agent", INDEX_UA)
+                .build()
+            indexClient.newCall(req).execute().use { r ->
+                val body = r.body?.string().orEmpty()
+                val t = body.trimStart()
+                val looksJson = t.isNotEmpty() &&
+                    (t[0] == '{' || t[0] == '[') &&
+                    !t.startsWith("<!") && !t.startsWith("<html", true)
+                if (r.isSuccessful && looksJson) body else null
             }
+        } catch (e: Exception) {
+            null
         }
-        val got = withTimeoutOrNull(9_000L) { first.await() }
-        jobs.forEach { runCatching { it.cancel() } }
-        got
     }
 
     fun ensure(ctx: Context) {

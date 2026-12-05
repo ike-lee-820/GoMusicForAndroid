@@ -1294,10 +1294,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 而且刚解析出来的歌曲一次都没插进曲库。现在顺序反过来：
             // 解析成功立刻落盘 + 重建曲库，补全失败也不影响插入。
             try {
-                // 26.12.32：以前只打单一 cloud.iobit 地址、且复用 15s 的
-                // Http.client —— 这个部署一慢或 403，raw 就是 null，索引
-                // 永远落不了盘。现在用两条线路同路径 + 原地址并发竞速，
-                // 任一 2xx 且返回 JSON 立刻胜出，短超时 8 秒。
+                // 26.12.35：按用户要求固定只打用户指定的单一索引直链，
+                // 不再拼线路同路径并发竞速。26.12.32 以前只打这个地址、
+                // 却复用 15s 的 Http.client，一慢或 403 就永远落不了盘；
+                // 现在改用独立 8s 短超时客户端，失败静默退回旧索引。
                 val raw: String? = withContext(Dispatchers.IO) {
                     try { InsertLib.fetchIndex() } catch (e: Exception) { null }
                 }

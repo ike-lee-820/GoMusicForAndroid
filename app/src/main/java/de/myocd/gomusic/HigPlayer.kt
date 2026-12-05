@@ -751,20 +751,15 @@ private fun PlayerMoreSheet(vm: MainViewModel, s: Song?, onClose: () -> Unit) {
                 Cover(s?.coverUrl, Modifier.size(84.dp), 8.dp, hd = true)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        s?.title.orEmpty(), fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold, color = go.on, maxLines = 1,
-                    )
+                    // 26.12.17：播放器「更多」卡片顶部信息同样跑马灯
+                    MarqueeText(s?.title.orEmpty(), 20, FontWeight.Bold,
+                        Modifier.fillMaxWidth(), color = go.on)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        s?.artist.orEmpty(), fontSize = 17.sp,
-                        color = go.primary, maxLines = 1,
-                    )
+                    MarqueeText(s?.artist.orEmpty(), 17, FontWeight.Normal,
+                        Modifier.fillMaxWidth(), color = go.primary)
                     Spacer(Modifier.height(2.dp))
-                    Text(
-                        s?.album.orEmpty(), fontSize = 15.sp,
-                        color = go.muted, maxLines = 1,
-                    )
+                    MarqueeText(s?.album.orEmpty(), 15, FontWeight.Normal,
+                        Modifier.fillMaxWidth(), color = go.muted)
                 }
             }
             Box(Modifier.fillMaxWidth().height((0.5f).dp).background(go.separator))
@@ -1043,8 +1038,12 @@ private fun InfoHeader(
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(s?.title.orEmpty(), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = go.on, maxLines = 1)
-            Text(s?.artist.orEmpty(), fontSize = 14.sp, color = go.muted, maxLines = 1)
+            // 26.12.17：歌词页 / 队列页共用的顶部信息区，长歌名、长歌手名
+            // 以前 maxLines=1 直接截断。用带溢出检测的跑马灯，装得下就静止。
+            MarqueeText(s?.title.orEmpty(), 17, FontWeight.SemiBold,
+                Modifier.fillMaxWidth(), color = go.on)
+            MarqueeText(s?.artist.orEmpty(), 14, FontWeight.Normal,
+                Modifier.fillMaxWidth(), color = go.muted)
         }
         FavoriteStar(vm, s?.ssid, go, Modifier.size(22.dp))
         Spacer(Modifier.width(8.dp))
@@ -1933,12 +1932,11 @@ private fun QueueContent(vm: MainViewModel, go: GoColors, modifier: Modifier = M
                     Cover(e.cover, Modifier.size(48.dp), 8.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            e.title, fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (cur) go.primary else go.on, maxLines = 1,
-                        )
-                        Text(e.artist, fontSize = 13.sp, color = go.muted, maxLines = 1)
+                        // 26.12.17：播放列表每行超长也跑马灯，不再硬截断
+                        MarqueeText(e.title, 16, FontWeight.Medium,
+                            Modifier.fillMaxWidth(), color = if (cur) go.primary else go.on)
+                        MarqueeText(e.artist, 13, FontWeight.Normal,
+                            Modifier.fillMaxWidth(), color = go.muted)
                     }
                     Icon(
                         Icons.Outlined.MoreVert, "拖动排序", tint = go.muted,

@@ -3319,8 +3319,11 @@ fun QueueSheet(vm: MainViewModel) {
                     Cover(e.cover, Modifier.size(48.dp), 8.dp)
                     HS(12)
                     Column(Modifier.weight(1f)) {
-                        Txt(e.title, 15, weight = FontWeight.Medium, color = if (cur) go.primary else go.on, maxLines = 1)
-                        Txt(e.artist, 12, color = go.muted, maxLines = 1)
+                        // 26.12.17：播放列表弹层每行超长跑马灯
+                        MarqueeText(e.title, 15, FontWeight.Medium,
+                            Modifier.fillMaxWidth(), color = if (cur) go.primary else go.on)
+                        MarqueeText(e.artist, 12, FontWeight.Normal,
+                            Modifier.fillMaxWidth(), color = go.muted)
                     }
                     IconBtn(Icons.Outlined.Close, "从队列移除") { vm.removeQueue(i) }
                 }

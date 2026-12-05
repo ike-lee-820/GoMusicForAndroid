@@ -246,17 +246,16 @@ fun LyricsSheet(vm: MainViewModel) {
             Cover(s?.coverUrl, Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)), 10.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(
-                    s?.title.orEmpty().ifBlank { "未播放" },
-                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                    color = go.on, maxLines = 1,
-                )
+                // 26.12.17：歌词页顶部歌曲信息超长跑马灯（装得下就静止）
+                MarqueeText(s?.title.orEmpty().ifBlank { "未播放" }, 15,
+                    FontWeight.SemiBold, Modifier.fillMaxWidth(), color = go.on)
                 Spacer(Modifier.height(2.dp))
                 Text(S("${all.size} 行") + if (picked.isEmpty()) "" else " · 已选 ${picked.size} 行",
                     fontSize = 11.sp, color = go.muted,
                 )
                 if (!s?.artist.isNullOrBlank()) {
-                    Text(s?.artist.orEmpty(), fontSize = 11.sp, color = go.muted, maxLines = 1)
+                    MarqueeText(s?.artist.orEmpty(), 11, FontWeight.Normal,
+                        Modifier.fillMaxWidth(), color = go.muted)
                 }
             }
             Text(

@@ -377,6 +377,9 @@ private fun AppleArtistBody(
                 IconBtn(
                     if (followed) Icons.Filled.Star else Icons.Outlined.Star,
                     if (followed) "取消关注" else "关注歌手",
+                    // 26.12.17：以前两种状态都用默认 go.on，实心/空心几乎看不出差别。
+                    // 关注 = 主体色实心亮起，未关注 = 灰色空心熄灭。
+                    tint = if (followed) go.primary else go.muted,
                 ) {
                     // 26.12.2：本地歌手没有 id 时按名字补一个，点击一定有效
                     if (artistId > 0L) vm.toggleFollowArtist(artistId)
@@ -451,12 +454,12 @@ private fun AppleArtistBody(
                     itemsIndexed(songs.take(20), key = { _, s -> "top${s.ssid}" }) { i, song ->
                         AppleNumberedSong(vm, i + 1, song, songs)
                     }
-                    // 26.12.16：第一页正好 20 首，旧版 `> 20` 才显示入口，
-                    // 用户根本看不到「查看所有歌曲」。现在始终显示，进入后
+                    // 26.12.17：文案不再带数字。26.12.16 修的是「第一页正好
+                    // 20 首，旧版 `> 20` 才显示入口」——现在始终显示，进入后
                     // 滑到底会继续请求下一页。
                     item {
                         Txt(
-                            "查看所有 ${songs.size} 首歌曲 ›",
+                            "查看所有歌曲 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
                                 .clickable { fullView = 1 },
@@ -464,9 +467,10 @@ private fun AppleArtistBody(
                     }
                 }
                 // 26.12.15：重复的「专辑」LazyRow 已删，只留一个专辑区；
-                // 26.12.16：入口不再要求 >10 张，进入后触底继续翻页。
+                // 26.12.16：入口不再要求 >10 张，进入后触底继续翻页；
+                // 26.12.17：标题不带张数，入口不带数字。
                 if (albums.isNotEmpty()) {
-                    item { AppleSectionTitle("专辑 · ${albums.size} 张") }
+                    item { AppleSectionTitle("专辑") }
                     item {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 20.dp),
@@ -483,7 +487,7 @@ private fun AppleArtistBody(
                     }
                     item {
                         Txt(
-                            "查看所有 ${albums.size} 张专辑 ›",
+                            "查看所有专辑 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
                                 .clickable { fullView = 2 },
@@ -585,7 +589,7 @@ private fun ArtistFullListPager(
                 modifier = Modifier.clickable { onBack() })
             Spacer(Modifier.weight(1f))
             Txt(
-                if (mode == 1) "所有歌曲 · ${songs.size} 首" else "所有专辑 · ${albums.size} 张",
+                if (mode == 1) "所有歌曲" else "所有专辑",
                 13, color = go.muted,
             )
         }

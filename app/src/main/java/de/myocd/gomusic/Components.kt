@@ -210,6 +210,11 @@ fun MarqueeText(
         maxLines = 1,
         softWrap = false,
         textAlign = align,
+        // 26.12.17：与 Txt 一样跟随全局字体，换用跑马灯后字号/字体不变
+        style = LocalTextStyle.current.let {
+            val ff = LocalAppFont.current
+            if (ff != null) it.copy(fontFamily = ff) else it
+        },
         // 先按普通单行渲染量一次是否溢出，再决定要不要跑马灯
         onTextLayout = { r ->
             val v = r.hasVisualOverflow

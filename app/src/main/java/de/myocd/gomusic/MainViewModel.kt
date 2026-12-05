@@ -372,7 +372,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     // ---------- 网易云曲库 ----------
     /** 是否在设置里开启「接入网易云曲库」 */
     var nmOn by mutableStateOf(prefs.nmEnabled); private set
-    /** 26.12.38：设置里「边听边缓存」开关，默认开（沿用 26.12.34 行为） */
+    /** 26.12.39：设置里「边听边缓存」开关，默认关，打开后听过的歌存进下载目录 */
     var listenCacheOn by mutableStateOf(prefs.listenCache); private set
     /** 网易云账号昵称，空 = 未登录（未登录时不使用网易云搜索） */
     var nmUser by mutableStateOf(prefs.nmAccount.ifBlank { null }); private set
@@ -1207,7 +1207,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val wasOffline = offline
             offline = !online
             // 26.12.34：进离线立刻停掉整首预缓存，别在没网时空转 8 秒读超时
-            if (!online) PreCache.cancel()
+            if (!online) { PreCache.cancel(); ListenSave.cancel() }
             if (!online) {
                 // 26.11.99：清掉「在线加载超时」留下的空歌词缓存，否则切回
                 // 同一首歌时 onItem 的 id == lyricSsid 会直接复用那份空结果。
@@ -1538,22 +1538,33 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun markLaunchAlive() { prefs.devLaunching = false }
 
     /**
-     * 26.12.38：「边听边缓存」开关。
+     * 26.12.39：「边听边缓存」开关 —— 听过的歌另存到歌曲下载目录。
      *
-     * 关闭：立即取消整首预缓存、清空保留集合；播放器数据源在下次 open
-     * （切歌 / 重新缓冲）时自动改走直连，不写盘也不读盘。已有缓存保留，
-     * 仍可用「清除缓存」清掉。
-     * 打开：立刻重跑一次预缓存，不用等下一首切歌。
+     * 关闭：取消正在进行的另存任务；**已经写好的文件保留**（它在下载目录，
+     * 不受「清除缓存」影响），播放内部 SimpleCache / PreCache 照常运行。
+     * 打开：立刻对当前 + 下一首排队，不用等下一次切歌。
      */
     fun setListenCache(on: Boolean) {
         listenCacheOn = on
         prefs.listenCache = on
         NmLog.note(if (on) "边听边缓存：开启" else "边听边缓存：关闭")
         if (!on) {
-            PreCache.cancel()
-            PlayCache.setKeep(emptySet())
+            ListenSave.cancel()
         } else if (!offline) {
             runCatching { prefetchAhead() }
+        }
+    }
+
+    /** 26.12.39：另存完成后登记进下载记录，并插进资料库缓存 */
+    private fun onListenSaved(rec: DownloadRecord) {
+        viewModelScope.launch {
+            val l = prefs.downloads.filter {
+                !(it.ssid == rec.ssid && it.quality == rec.quality)
+            } + rec
+            prefs.downloads = l
+            downloads = l
+            insertDownloadedSong(rec)
+            NmLog.note("边听边缓存：已登记 ${rec.title}（${rec.quality}）")
         }
     }
 
@@ -4472,9 +4483,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 26.12.34：播放时优先把「整首当前 + 整首下一首」补进播放缓存。
         // 必须放在下面的 ids 判空之前 —— 队列只有一首歌时同样要缓存当前首，
         // 也不能被 1.5 秒预取去重挡住（PreCache 自己按 cur/next 去重）。
-        // 26.12.38：开关关闭时不跑整首预缓存，也不占带宽
-        if (offline || !p.listenCache) {
+        if (offline) {
             PreCache.cancel()
+            ListenSave.cancel()
         } else {
             val at = c.currentMediaItemIndex
             val curSsid = if (at in 0 until c.mediaItemCount)
@@ -4482,6 +4493,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val nextSsid = if (at + 1 in 0 until c.mediaItemCount)
                 c.getMediaItemAt(at + 1).mediaId else ""
             PreCache.onQueue(app, curSsid, nextSsid, quality, p.nmLevel.takeIf { it.isNotBlank() })
+            // 26.12.39：开关打开时，把当前 + 下一首另存为下载目录单文件。
+            // 走 PreCache 导出的整首字节，零额外带宽；没准备好时才回退网络。
+            if (p.listenCache) {
+                ListenSave.onQueue(
+                    app, curSsid, nextSsid, quality,
+                    p.nmLevel.takeIf { it.isNotBlank() },
+                    songs.toList(),
+                    ::onListenSaved,
+                )
+            } else ListenSave.cancel()
         }
         val i = c.currentMediaItemIndex + 1
         val ids = (i until minOf(c.mediaItemCount, i + 2)).mapNotNull {

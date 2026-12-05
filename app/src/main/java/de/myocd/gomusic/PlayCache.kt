@@ -109,6 +109,27 @@ object PlayCache {
         resolved.clear()
     }
 
+    /**
+     * 26.12.39：边听边缓存的**中间产物**。
+     *
+     * [PreCache] 从 SimpleCache 把整首从头读到 EOF 时，顺手把同一份字节
+     * 写到这里；[ListenSave] 拿它直接交给 LocalLib.download 打成单文件，
+     * 不用重新下一次、也不用碰 media3 私有分片格式。按直链 SHA-256 确定性
+     * 命名，App 重启后仍能复用。只有完整读完才 rename 成最终文件。
+     *
+     * 它在 cacheDir，属于可清理缓存；真正的成品在 Download/GoMusic/音乐/。
+     */
+    fun rawCacheFile(ctx: Context, url: String): File {
+        val d = File(ctx.applicationContext.cacheDir, "listenraw").apply { mkdirs() }
+        val key = runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            md.digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { b ->
+                Integer.toHexString(b.toInt() and 0xff).padStart(2, '0')
+            }
+        }.getOrDefault(url.hashCode().toString())
+        return File(d, "$key.bin")
+    }
+
     /** 清空播放缓存（设置里「清除缓存」用） */
     @Synchronized
     fun clear(ctx: Context) {

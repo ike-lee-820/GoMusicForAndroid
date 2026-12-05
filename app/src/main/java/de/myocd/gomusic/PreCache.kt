@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -77,13 +78,6 @@ object PreCache {
         quality: String,
         level: String?,
     ) {
-        // 26.12.38：设置里关掉「边听边缓存」后，整首预缓存也不跑。
-        // 放在最前面，即便别处漏判也不会偷偷下载整首占带宽。
-        if (!Prefs(ctx).listenCache) {
-            cancel()
-            PlayCache.setKeep(emptySet())
-            return
-        }
         val key = "$curSsid|$nextSsid|$quality|${level.orEmpty()}"
         if (key == lastKey && job?.isActive == true) return
         lastKey = key
@@ -94,7 +88,6 @@ object PreCache {
                 delay(START_DELAY_MS)
                 if (!isActive) return@launch
                 val p = Prefs(app)
-                if (!p.listenCache) return@launch
                 Netease.cookie = p.nmCookie
                 InsertLib.ensure(app)
 
@@ -172,7 +165,10 @@ object PreCache {
     private fun cacheWhole(ctx: Context, url: String, tag: String): Boolean {
         val now = System.currentTimeMillis()
         val last = done[url]
-        if (last != null && now - last < DONE_TTL_MS) return true
+        val raw = PlayCache.rawCacheFile(ctx, url)
+        // 26.12.39：只有「已缓存过」且中间产物还在才算命中；否则重读一遍
+        // SimpleCache 把完整字节导出，供「边听边缓存」另存到下载目录。
+        if (last != null && now - last < DONE_TTL_MS && raw.isFile && raw.length() > 0) return true
 
         val http = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -186,6 +182,10 @@ object PreCache {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         val ds = factory.createDataSource()
+        val part = File(raw.parentFile, raw.name + ".part")
+        val out = try { part.outputStream().buffered() } catch (e: Exception) { null }
+        var complete = false
+        var total = 0L
         val spec = DataSpec.Builder()
             .setUri(Uri.parse(url))
             .setPosition(0)
@@ -194,15 +194,17 @@ object PreCache {
         return try {
             ds.open(spec)
             val buf = ByteArray(BUF_SIZE)
-            var total = 0L
+            total = 0L
             val t0 = System.currentTimeMillis()
             while (true) {
                 // 切歌会 cancel 掉 job；这里用 job 状态而不是 scope.isActive
                 // （CoroutineScope 没有 isActive 属性）
                 if (job?.isActive != true || total >= MAX_PER_SONG) break
                 val n = ds.read(buf, 0, buf.size)
-                if (n < 0) break          // C.RESULT_END_OF_INPUT
+                if (n < 0) { complete = true; break }   // C.RESULT_END_OF_INPUT
                 total += n
+                // 26.12.39：同一份字节顺手写一份，边听边缓存直接复用
+                out?.write(buf, 0, n)
             }
             val ms = System.currentTimeMillis() - t0
             if (total > 0) {
@@ -216,6 +218,15 @@ object PreCache {
             NmLog.note("整首预缓存跳过[$tag]：${e.message}")
             false
         } finally {
+            runCatching { out?.close() }
+            // 只有完整读到 EOF 才留下中间产物；中断 / 截断一律删掉，
+            // 免得「边听边缓存」拿半首歌打出坏文件
+            runCatching {
+                if (complete && total > 0 && part.isFile) {
+                    if (raw.exists()) raw.delete()
+                    part.renameTo(raw)
+                } else part.delete()
+            }
             runCatching { ds.close() }
         }
     }

@@ -3831,8 +3831,8 @@ fun SettingsSheet(vm: MainViewModel) {
             // ---------- 存储 ----------
             IosSectionTitle("存储")
             VS(8)
-            // 26.12.38：边听边缓存开关。关掉后播放器直连、不写缓存，
-            // 也不再预缓存下一首；已有缓存保留，可用下面「清除」清掉。
+            // 26.12.39：边听边缓存 —— 听过的歌另存到歌曲下载目录，
+            // 是正式文件，下面「清除缓存」清不掉；默认关，打开才写。
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(go.surface)
@@ -3842,6 +3842,7 @@ fun SettingsSheet(vm: MainViewModel) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Txt("边听边缓存", 14, weight = FontWeight.Medium)
+                    Txt(LocalLib.dirText() + LocalLib.AUDIO_DIR, 12, color = go.muted)
                 }
                 Switch(
                     checked = vm.listenCacheOn,

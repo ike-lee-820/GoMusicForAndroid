@@ -287,15 +287,29 @@ object LocalLib {
         song: Song,
         quality: String,
         onProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null,
+        /**
+         * 26.12.39：调用方已经拿到的真实直链（边听边缓存从播放缓存导出时用），
+         * 传了就不再走 Netease.audioWithLevel / InsertLib.playUrlWithLevel。
+         */
+        urlOverride: String? = null,
+        /**
+         * 26.12.39：已经完整的音频字节（从播放 SimpleCache 只读导出）。
+         * 传了就直接复制，不再 Http.fetch 重新下一遍 —— 零额外带宽。
+         */
+        audioSource: File? = null,
     ): DownloadRecord {
         val nmId = neteaseIdOf(song.ssid) ?: song.nmId.takeIf { it > 0L }
         val inserted = InsertLib.isInsert(song.ssid)
         var resolvedId = nmId ?: 0L
         // 索引歌曲自带直链和 TTML，不要按歌名去网易云搜一个不相干的 id
-        if (!inserted && resolvedId <= 0L) {
+        // 26.12.39：边听边缓存已有完整音频与曲库信息，别再发补名 / 补 id 请求
+        if (!inserted && audioSource == null && resolvedId <= 0L) {
             resolvedId = runCatching { Netease.resolveSongId(song.title, song.artist) }.getOrDefault(0L)
         }
-        val online = if (!inserted && resolvedId > 0L)
+        // 26.12.39：从播放缓存导出时也要补封面（曲库 Song 常不带 coverUrl），
+        // 其余补名 / 补 id 请求仍跳过，别拖慢另存。
+        val online = if (!inserted && resolvedId > 0L &&
+            (audioSource == null || song.coverUrl.isNullOrBlank()))
             runCatching { Netease.onlineSong(resolvedId) }.getOrNull() else null
         val info = if (online != null) song.copy(
             title = song.title.ifBlank { online.title },
@@ -305,7 +319,8 @@ object LocalLib {
         ) else song
 
         var nmReal = quality
-        val url = when {
+        // 26.12.39：urlOverride 命中时 nmReal 保持请求的档位，不再重解析
+        val url = urlOverride?.takeIf { it.isNotBlank() } ?: when {
             // 26.12.18：插入曲库按所选档位取 playLinks，缺档自动降到实际档位
             inserted -> {
                 val hit = InsertLib.playUrlWithLevel(song.ssid, quality)
@@ -332,7 +347,15 @@ object LocalLib {
         // 1. 音频先落私有临时文件：按真实魔数定扩展名，避免无扩展名 CDN 的 flac 存成 .mp3
         val tmpRaw = File(ctx.cacheDir, "dl_${System.nanoTime()}.bin")
         try {
-            tmpRaw.outputStream().use { Http.fetch(url, it, onProgress) }
+            if (audioSource != null && audioSource.isFile && audioSource.length() > 0) {
+                // 26.12.39：从播放缓存导出的整首字节，直接复制，零额外带宽
+                audioSource.inputStream().use { i ->
+                    tmpRaw.outputStream().use { o -> i.copyTo(o) }
+                }
+                onProgress?.invoke(tmpRaw.length(), tmpRaw.length())
+            } else {
+                tmpRaw.outputStream().use { Http.fetch(url, it, onProgress) }
+            }
             val fmt = SongTags.detect(tmpRaw)
             val ext = fmt.ext
 

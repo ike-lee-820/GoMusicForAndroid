@@ -1,49 +1,52 @@
-# GoMusic 26.12.24
+# GoMusic 26.12.25
 
-修「**本地音乐元信息内嵌歌词（如 LRC）无法处理**」：文件里写好的带时间戳歌词读不出来、或读了也不滚动。versionCode 228 / versionName `26.12.24`。基线 26.12.23。
+四件事：**搜索禁止显示本地结果**、**插入曲库真正插进去**、**启动加载与专辑图片**、**所有在线歌曲恢复播放**。versionCode 229 / versionName `26.12.25`。基线 26.12.24（内嵌 LRC 歌词修复保留）。
 
-## 根因是四层叠在一起
+## ① 搜索时禁止显示本地结果
 
-1. **资料库扫描出来的歌没有 `DownloadRecord`，容器标签层被整个跳过。**
-   `tagLyrics()` 第 4 层（读 Vorbis / ID3 / MP4 / APE 头尾标签）写着 `if (lrc.isBlank() && rec != null && rec.audio.isNotBlank())`，`localLyrics()` 也是 `downloads.firstOrNull { ... } ?: return ""`。设备本地歌 `rec` 恒为 null，于是文件里明明嵌着 `LYRICS=[00:12.00]…`，播放器拿到的是空字符串。
-2. **`MediaMetadataRetriever` 一失败就早退。** `LocalAudio.songOf()` 用 `setDataSource(Context, Uri)`，部分 ROM 对 `file://` / `content://` 会抛异常，旧版直接 `return null` —— 扫描阶段连 `TagLyrics.best()` 都不会执行。更糟的是 `LocalLibrary` 在 `base == null` 时退回 `"dev:" + ref.hashCode()` 生成**另一个 ssid**，而歌词缓存是按 `LocalAudio.ssidOf(uri)` 写的，播放时按新 id 找 `devlyric` 永远 miss，缓存等于白写。
-3. **OGG 找错了 header。** Vorbis 歌词在 `\x03vorbis`（comment header）里，旧代码找的是 `\x01vorbis`（identification header），把采样率等字节当成 vendor string 长度，解析直接判空。
-4. **读取窗口与 key 太窄。** `HEAD_LIMIT` 只有 1.5MB，带 2MB 前置封面的 ID3v2 会把后面的 `USLT` 截掉；`LYRIC_KEYS` 是精确匹配，WMA 的 `WM/Lyrics`、`LYRICS:ENG`、MP4 的 `----:com.apple.iTunes:LYRICS`、`ROMALRC` / `YTLRC` 等全不认。
+`localMatch(k)` 以前先 `songs.asSequence().filter(match).take(20)` 取 20 条**本机扫描**歌曲铺在搜索页，搜「六月」看到的是自己手机里的文件；插入曲库的歌排在这 20 条后面，很容易被挤没。
 
-另外，同名 `.lrc` 若是无时间戳纯文本，旧版直接缓存，`parseLrc` 解不出任何行，看起来也像「没有歌词」。
+现在搜索聚合只出两类：**插入曲库（按 `level` 升序、0 最前，置顶）** + **网易云在线结果**。本机音乐仍完整保留在「资料库 / 我的」，不进搜索；输入过程中的即时预览也只显示插入曲库。搜索缓存命中分支额外保留 `ins_` 条目，避免刷新后插入歌曲被当成「已删除的本地条目」滤掉。
 
-## 修复
+## ② 依旧不会插入 / 每次启动都要加载
 
-**播放链路（核心）**
+**根因在刷新顺序，不在解析结果。** 26.12.23 把「逐首按歌名查网易云」放到了 `prefs.insertLibRaw = raw` **之前**：那一波请求只要抛异常、超时或协程被取消，索引原文就永远写不进 Prefs，刚解析出来的歌曲一次都没进曲库。于是表现为「依旧不会插入」，并且**每次启动都重新拉一遍**（`insertLibAt` 也没写），用户看到的正是「每次启动都要加载」。
 
-- 新增 `audioRefOf(id)`：从快照 / 当前曲库 / 播放队列 / 资料库列表 / 下载记录里找到 `audioUri`，`fileOf(ref)` 给出可直接读的 `File`。`tagLyrics()` 的容器层**去掉 `rec != null` 守卫**，对任何歌都读一次，并把主 LRC / 逐字 YRC / 罗马音 / 译文四轨并进六轨模型；`localLyrics()` 同样不再要求下载记录。
-- 设备本地播放分支先把内嵌六轨读成 `embedded` 当保底：在线逐字歌词、`localMeta` 补齐仍按原优先级覆盖，但覆盖后若为空会**回退内嵌 LRC**；连在线模型都没有时用 `LyricRaw` 退化成行级逐字模型，歌词照样按时间轴滚动，不会掉回「暂无歌词」。离线分支同样受益（`tagLyrics` 现在会读容器）。
+修复：
 
-**统一读取入口 `LocalAudio.cacheEmbedded()`**
+- 解析成功后**立刻** `prefs.insertLibRaw = raw` + `insertLibAt` + 重建曲库 + 清搜索/详情页缓存，插入歌曲秒出现；之后才做元数据补全，补全失败完全不影响插入。
+- 整段 `try/finally` 兜底，`insertBusy` 一定复位；拉不到新索引或解析为空时，也用 Prefs 里已持久化的那份重建，不再空手而归。
+- **每次启动都加载**：`autoInsertLib()` 无条件 `InsertLib.ensure(app)`，`buildLocalLibrary()` 每次重建也先对齐持久化索引（零网络请求）；网络刷新仍按「索引为空 / 超过 6 小时」节流。
+- 移除逐首 `searchSongs`：索引里 N 首歌往往只属于少数几张专辑，旧版每首一次 `/cloudsearch`、6 个并发，几百首就是几百个请求打同一个服务端，被限流时连 `/song/url` 都拿不到 —— 这也是「所有在线歌曲无法播放」的放大器。
 
-六轨（`TagLyrics.all`）→ 同名 `.lrc`（UTF-8 / BOM / GBK）→ `LyricNormalize` 归一化 → 无时间戳纯文本补递增时间轴 → 写进**稳定 ssid** 的私有缓存。`loadLyric()` / `loadTracks()` 都走它，重试、离线、切歌回来看同一份缓存。
+**解析放宽**（你给的 json 示例就是这类）：`repairJson()` 无损修复单引号字符串、值之间漏逗号、尾逗号、BOM（合法 JSON 原样不变，转义连反斜杠一起保留）；按 id 索引的 map（`{"lyfs":{…},"d02":{…}}`）现在只挑「含 songName + playLinks」的对象，索引里混进 `version` / `updated` 之类标量不再让整份判空；顶层单曲对象、`songs` 数组、顶层数组、`data.items` 都照吃。`source / hires / max / ultra` 四个真实档位补进 `KNOWN`，音质菜单不再把它们扔进「未知档位」。
 
-**扫描链路**
+## ③ 注意专辑图片等信息 / 还有插入专辑页面
 
-- `LocalAudio.songOf()` 三级兜底：`setDataSource(Context, Uri)` → 直接路径 `setDataSource(file.absolutePath)` → `uri.path`；**即使解码器完全读不了 Meta 也返回文件名兜底的 Song**，歌词解析与 Meta 解码解耦。
-- 新增 `withLyrics` 开关：资料库全盘扫描传 `false`，上千首歌不会每首重读一遍标签（播放时按需读一次并缓存）；系统「打开方式」送进来的单曲仍为 `true`。
-- `LocalLibrary` 的 ssid 统一用 `LocalAudio.stableSsid(uri)`，不再用 hashCode fallback，缓存与播放 id 从此一致。
+`resolveInsertIdMeta()` 按**去重后**的 `albumId` / `artistId` 各查一次（每类最多 40 个，只在 6 小时刷新时跑）：
 
-**`TagLyrics` 解析增强**
+- `a<albumId>` 专辑名、`c<albumId>` 专辑封面（`/album` 不给 picUrl 时再用歌手专辑列表按 id 兜一次）、`r<artistId>` 歌手名；
+- 查过的写 `m_a_<id>` / `m_r_<id>` 标记，重启不再请求；成功/失败都不反复重试到打挂接口；
+- 补完再重建一次曲库，搜索结果与专辑页立刻有名字、有封面；`Entry.toSong()` 的专辑/歌手/封面全部来自这些缓存。
 
-- 头 / 尾窗口 1.5MB / 512KB → **8MB / 2MB**；`content://` 在 `openAssetFileDescriptor` 失败时退回 `openInputStream` 顺序读头尾。
-- **Ogg 改找 `\x03vorbis`**（兼容 `OpusTags`），旧 identification 写法仍作二次尝试。
-- 新增 `lyricTrack()` 归一化判断 22 种 key：`WM/Lyrics`、`LYRICS:ENG`、`LYRICS-JPN`、`©lyr`、`USLT` / `SYLT`、`----:…:LYRICS`、`GOMUSIC_LRC`、`YRC` / `YROMALRC` / `ROMALRC` / `YTLRC` / `TLYRIC` 等，并按主歌词 / 逐字 / 罗马音 / 译文分轨。
-- 新增 **ASF（WMA）`WM/Lyrics`** 的 UTF-16LE 值解析、MP4 自由格式歌词支持；`TagLyric` 多带 `track` 与 `rawText`，YRC 逐字原文不会被 `toLrc` 抹掉。
-- 新增 `all()`（收齐六轨）与 `read(ctx, audioRef, file)`（给没有下载记录的歌用）。
+**插入专辑页面**：新增 `InsertLib.mergeByName(artist, album, base)`，本地按名字分组的专辑页 / 歌手页也按 level 把插入歌曲置顶合并；网易云专辑 / 歌手详情页仍走原来的 `merge(kind, id, base)`（按真实 `albumId`/`artistId` 命中，缓存命中与首次加载都合并）。json 里自带的 `albumId=6355` / `artistId=2116` **不再被在线查到的别的 id 覆盖**。
 
-`LyricNormalize` 与 `parseLrc` 未改：已验证普通 LRC（2 位 / 3 位小数、冒号帧）不被误判成 JSON、不会被补假时间轴，制作信息 JSON 仍被挡掉。
+## ④ 所有在线歌曲无法播放
 
-## 说明与保留
+三处确定性修复 + 一处兜底：
 
-- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。
-- WMA / APE 能否**播放**取决于设备是否带对应解码器；扫描、读内嵌歌词、分类不受影响。
-- 在线逐字歌词仍优先于本地内嵌 LRC（时间轴更准），但内嵌词现在是可靠兜底，不会再被覆盖成空；离线一个网络请求都不发。
-- 插入曲库完全无感、24/32bit 直出不降幅、网易云音质标签原样、歌单强同步、歌词弹簧动画、资料库全盘扫描等 26.12.23 及更早改动全部保留。
+1. **不再把 `http://` 强升 `https://`**。网易云分支以前无条件改写，遇到只提供 http 的 CDN 就是 403 / 证书错误页；清单早已开启 `usesCleartextTraffic`，`setAllowCrossProtocolRedirects(true)` 会自动跟随 http→https 重定向，原样使用最稳。
+2. **Referer / UA 一律带**。以前只在 `nmCookie.isNotBlank()`（已登录）时带，未登录用户拿到正确地址也全被 403 —— 这是「所有在线歌曲」最常见的形态。
+3. **SimpleCache 损坏降级**。`LocalDirectDataSourceFactory` 在网络源的 `CacheDataSource.open()` 抛异常（缓存目录被系统清理 / 磁盘满）时自动绕开缓存直读网络，歌照常播，只是这次不落盘；本地 `file://`/`content://` 仍直读不进缓存。
+4. 移除启动时的逐首并发请求风暴（见 ②）。
 
-等效验证 10 组：22 种容器歌词 key 判定、FLAC Vorbis Comment 六轨、ID3v2 USLT + 2MB 前置封面（8MB 窗口）、OGG `\x01`→`\x03` 对比、APEv2 / MP4 ©lyr / ASF `WM/Lyrics`、LRC 归一化与 `parseLrc` 三种时间戳、链路守卫 14 项、ssid 一致性、早期改动未动、6 文件括号平衡。
+插入曲库直链继续**原样使用**（26.12.23 已修），网易云音质标签继续按原样显示，插入曲库仍完全无感（零入口、零提示、静默刷新）。
+
+## 说明与取舍
+
+- 你附的 8 个直链**资源解析服务仍全部报「请求失败」**，沙盒直连 `index.json` 仍是 **403**，本地 Gradle 分发同样 403 —— 本次**未读取真实索引、未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。宽松解析是用你给的示例文本与 5 种常见索引形态做的等效验证。
+- 「所有在线歌曲无法播放」的第 4 条（请求风暴打限流）是链路推断，无法在沙盒复现；前三条是代码里明确存在的回归/遗漏，已改。若 CDN 另有鉴权，需看实机日志。
+- 离线模式仍不把插入曲库混进曲库（直链需要网络），但每次启动会从 Prefs 加载歌词与索引，不丢数据。
+- 26.12.24 的本地音乐内嵌 LRC、26.12.23 的详情页返回栈与炸音修复、以及更早的跑马灯 / 弹簧 / 歌单强同步等全部保留。
+
+等效验证 11 组：用户示例（单引号+漏逗号+尾逗号）修复为合法 JSON 并解析出「六月」/8 档直链、5 种合法索引形态原样等价、旧版判空的 map 形态可解析、按 6355/2116 合并置顶、搜索不再引用 songs、raw 落盘早于补全且 try/finally、id 元数据 8 项守卫与标记键名对齐、专辑页两路 merge、在线播放 7 项守卫、13 项早期改动未动、9 文件括号平衡且无裸 NUL。

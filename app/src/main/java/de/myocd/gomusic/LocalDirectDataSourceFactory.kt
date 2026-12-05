@@ -34,11 +34,21 @@ class LocalDirectDataSourceFactory(
 
             override fun open(dataSpec: DataSpec): Long {
                 val scheme = dataSpec.uri.scheme
-                cur = if (scheme.isNullOrBlank() ||
+                val local = scheme.isNullOrBlank() ||
                     scheme.equals("file", true) ||
                     scheme.equals("content", true)
-                ) direct else cache
-                return cur.open(dataSpec)
+                cur = if (local) direct else cache
+                if (local) return cur.open(dataSpec)
+                // 26.12.25：SimpleCache 损坏 / 磁盘满 / 缓存目录被系统清理时，
+                // CacheDataSource.open 会抛异常，导致**所有在线歌曲都播不了**。
+                // 这时直接绕开缓存读网络，歌照常播（只是这次不落盘）。
+                return try {
+                    cur.open(dataSpec)
+                } catch (e: Exception) {
+                    runCatching { cache.close() }
+                    cur = direct
+                    direct.open(dataSpec)
+                }
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int =

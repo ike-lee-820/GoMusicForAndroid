@@ -32,7 +32,10 @@ object InsertLib {
 
     /** 已知档位顺序：播放/下载找不到精确档位时按这个顺序降级 */
     private val KNOWN = listOf(
-        "standard", "higher", "exhigh", "lossless", "hires",
+        "standard", "higher", "exhigh", "lossless",
+        // 26.12.25：索引里真实出现的「原生 / 高清甄音 / 录音母带」三档，
+        // 以前不在 KNOWN 里，只能排在菜单末尾的「未知档位」里。
+        "source", "hires", "max", "ultra",
         "jyeffect", "dolby", "vivid", "jymaster", "sky",
     )
 
@@ -103,8 +106,17 @@ object InsertLib {
         Http.json.decodeFromString<Map<String, String>>(loadedNames.ifBlank { "{}" })
     }.getOrDefault(emptyMap())
 
-    fun applyNames(extra: Map<String, String>): Map<String, String> {
-        val merged = namesFromJson() + extra
+    /**
+     * 26.12.25：[done] 是「已按 id 查过」的标记集合，写进缓存后下次启动
+     * 不再重复请求；成功补出来的名字 / 封面无论是空还是有值都走这里。
+     */
+    fun applyNames(
+        extra: Map<String, String>,
+        done: Set<String> = emptySet(),
+    ): Map<String, String> {
+        // done 里已是完整的 "m_a_<id>" / "m_r_<id>" 键，与 hasIdMeta 对齐
+        val marks = done.associateWith { "1" }
+        val merged = namesFromJson() + extra + marks
         loadedNames = Http.json.encodeToString(merged)
         items = items.map { e ->
             e.copy(
@@ -115,6 +127,10 @@ object InsertLib {
         }
         return merged
     }
+
+    /** 该 id 是否已经在某次刷新里查过（成功或失败都算，避免每次启动重查） */
+    fun hasIdMeta(kind: String, id: String): Boolean =
+        namesFromJson()["m_${kind}_$id"] != null
 
     // ------------------------------------------------------------ 26.12.23 在线补全
 
@@ -182,11 +198,67 @@ object InsertLib {
 
     // ------------------------------------------------------------ JSON 解析
 
+    /**
+     * 26.12.25：索引可能不是严格 JSON —— 单引号字符串、值之间漏逗号、
+     * 尾逗号、BOM。isLenient 只能容忍一部分，这里先做一遍无损修复：
+     * 单引号改双引号、漏逗号补逗号、丢尾逗号。合法 JSON 原样不变。
+     */
+    private fun repairJson(raw: String): String {
+        val s = raw.trim().removePrefix("\uFEFF")
+        val out = StringBuilder(s.length + 32)
+        var inStr = false
+        var quote = '"'
+        var esc = false
+        var last = ' '      // 上一个输出的非空白字符（字符串外）
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) {
+                    // 单引号串里的 \' 是「字面单引号」，转成双引号串后不需要转义；
+                    // 其余转义（\n / \\ / \" …）必须连反斜杠一起保留，
+                    // 否则生成的是非法 JSON。
+                    if (c == '\'' && quote == '\'') out.append('\'')
+                    else { out.append('\\'); out.append(c) }
+                    esc = false; i++; continue
+                }
+                if (c == '\\') { out.append(c); esc = true; i++; continue }
+                if (c == quote) {
+                    out.append('"'); inStr = false; last = '"'; i++; continue
+                }
+                if (c == '"') out.append("\\\"") else out.append(c)
+                i++; continue
+            }
+            when {
+                c == '"' || c == '\'' -> {
+                    // 前一个非空白字符是字符串结尾 / 对象结尾 / 数字，说明漏了逗号
+                    if (last in listOf('"', '}', ']') || last.isDigit() ||
+                        last.isLetter()) out.append(',')
+                    inStr = true; quote = c; out.append('"'); i++
+                }
+                c == ',' -> {
+                    var j = i + 1
+                    while (j < s.length && s[j].isWhitespace()) j++
+                    if (j < s.length && (s[j] == '}' || s[j] == ']')) { i++; continue }
+                    out.append(c); last = c; i++
+                }
+                c.isWhitespace() -> i++
+                else -> { out.append(c); last = c; i++ }
+            }
+        }
+        return out.toString()
+    }
+
     private fun parse(raw: String, names: Map<String, String>): List<Entry> {
         if (raw.isBlank()) return emptyList()
         // 项目用的 kotlinx.serialization 版本没有 Json.parseToJsonElement 扩展，
         // 用 JsonElement 的反序列化入口解析，行为一致且无需额外 import。
-        val root: JsonElement = Http.json.decodeFromString<JsonElement>(raw)
+        val json = repairJson(raw)
+        val root: JsonElement = runCatching {
+            Http.json.decodeFromString<JsonElement>(json)
+        }.getOrElse {
+            Http.json.decodeFromString<JsonElement>(raw)
+        }
         val arr: List<JsonElement> = when {
             root is JsonArray -> root.toList()
             root is JsonObject -> {
@@ -197,10 +269,20 @@ object InsertLib {
                 when {
                     nested is JsonArray -> nested.toList()
                     nested is JsonObject -> listOf(nested)
-                    // 有些索引是 {"d01":{...},"d02":{...}} 这种按 id 索引的 map
-                    root["songName"] == null && root.values.all { it is JsonObject } ->
-                        root.values.toList()
-                    else -> listOf(root)
+                    else -> {
+                        // 26.12.25：按 id 索引的 map（{"lyfs":{...},"d02":{...}}）。
+                        // 旧版要求 **所有** value 都是 JsonObject，索引里只要混进
+                        // 一个 version / updated 之类的标量就整份判空 —— 这正是
+                        // 「依旧不会插入」的常见形态。现在只挑「像歌曲」的对象。
+                        val candidates = root.values.filterIsInstance<JsonObject>()
+                            .filter { o ->
+                                (o["songName"] != null || o["name"] != null ||
+                                    o["title"] != null || o["song"] != null) &&
+                                    (o["playLinks"] != null || o["playlinks"] != null ||
+                                        o["links"] != null || o["urls"] != null)
+                            }
+                        if (candidates.isNotEmpty()) candidates else listOf(root)
+                    }
                 }
             }
             else -> emptyList()
@@ -548,6 +630,24 @@ object InsertLib {
 
     fun forArtist(id: Long): List<Song> =
         if (id <= 0L) emptyList() else byLevel { idMatches(it.artistId, id) }
+
+    /**
+     * 26.12.25：本地「专辑 / 歌手」页面（按名字分组，没有网易云 id）也要插入。
+     * 名字由按 albumId / artistId 补出来的元数据提供，补不到时退按空串跳过。
+     */
+    fun mergeByName(artist: String, album: String?, base: List<Song>): List<Song> {
+        val a = artist.trim()
+        val al = album?.trim().orEmpty()
+        if (a.isBlank() && al.isBlank()) return base
+        val ins = byLevel { e ->
+            (al.isBlank() || e.albumName.equals(al, true)) &&
+                (a.isBlank() || e.artistName.equals(a, true) ||
+                    e.artistName.contains(a, true) || a.contains(e.artistName, true))
+        }
+        if (ins.isEmpty()) return base
+        val seen = ins.mapTo(HashSet()) { it.ssid }
+        return ins + base.filterNot { it.ssid in seen }
+    }
 
     /** 网易云专辑 / 歌手详情页：把插入歌曲接在原有结果前面 */
     fun merge(kind: String, id: Long, base: List<Song>): List<Song> {

@@ -1243,6 +1243,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 但点进去不会再拿一个没有音源的旧曲库源站条目假装成歌曲。
      */
     private fun buildLocalLibrary(): List<Song> {
+        // 26.12.25：任何一次重建都先对齐持久化索引，冷启动 / 服务重建同理
+        InsertLib.ensure(app)
         val out = LinkedHashMap<String, Song>()
         // 26.12.18：插入曲库排在最前 —— localMatch 只取前 20 条本机结果，
         // 放末尾会被大量本地文件挤掉，搜索页就看不到这些歌。
@@ -1282,61 +1284,82 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (insertBusy) return
         insertBusy = true
         viewModelScope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                runCatching {
-                    val req = okhttp3.Request.Builder()
-                        .url(InsertLib.DEFAULT_URL)
-                        .header(
-                            "User-Agent",
-                            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-                                "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36",
-                        ).build()
-                    Http.client.newCall(req).execute().use { r ->
-                        if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
-                        r.body?.string().orEmpty()
-                    }
-                }.getOrNull()
-            }
-            if (raw.isNullOrBlank()) {
+            // 26.12.25：整段用 try/finally 兜住。以前「逐首在线补全」放在
+            // prefs.insertLibRaw = raw 之前，一旦那一波请求抛异常 / 协程被取消，
+            // 索引原文永远写不进 Prefs —— 于是**每次启动都要重新拉**，
+            // 而且刚解析出来的歌曲一次都没插进曲库。现在顺序反过来：
+            // 解析成功立刻落盘 + 重建曲库，补全失败也不影响插入。
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val req = okhttp3.Request.Builder()
+                            .url(InsertLib.DEFAULT_URL)
+                            .header(
+                                "User-Agent",
+                                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                                    "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36",
+                            ).build()
+                        Http.client.newCall(req).execute().use { r ->
+                            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
+                            r.body?.string().orEmpty()
+                        }
+                    }.getOrNull()
+                }
+                if (raw.isNullOrBlank()) {
+                    // 拉不到新索引：用已持久化的那份，保证插入曲库照样在
+                    withContext(Dispatchers.IO) {
+                        InsertLib.ensure(app)
+                        buildLocalLibrary()
+                    }.let { songs = it }
+                    return@launch
+                }
+                val entries = withContext(Dispatchers.IO) {
+                    InsertLib.load(raw, prefs.insertLibNames)
+                }
+                if (entries.isEmpty()) {
+                    // 解析不出有效条目时保留旧索引，别把已经插好的歌清掉
+                    withContext(Dispatchers.IO) {
+                        InsertLib.load(prefs.insertLibRaw, prefs.insertLibNames)
+                        InsertLib.ensure(app)
+                        buildLocalLibrary()
+                    }.let { songs = it }
+                    return@launch
+                }
+
+                // ★ 立刻落盘 + 立刻进曲库：不等任何网络补全
+                prefs.insertLibRaw = raw
+                prefs.insertLibAt = System.currentTimeMillis()
+                songs = withContext(Dispatchers.IO) { buildLocalLibrary() }
+                synchronized(aggregateCache) { aggregateCache.clear() }
+                nmPageCache.clear()
+
+                // ★ 26.12.25：不再逐首按歌名查网易云（索引几百首就是几百个
+                // /cloudsearch 并发，把同一个接口打限流，所有在线歌曲取地址
+                // 全失败 —— 这就是「所有在线歌曲无法播放」）。改成按**去重后**
+                // 的 albumId / artistId 各查一次，只补专辑名 / 专辑封面 /
+                // 歌手名；查过的写标记，下次启动零请求。
+                val (extra, done) = resolveInsertIdMeta(InsertLib.entries())
+                if (extra.isNotEmpty() || done.isNotEmpty()) {
+                    val merged = InsertLib.applyNames(extra, done)
+                    prefs.insertLibNames = Http.json.encodeToString(merged)
+                    // 名字 / 封面补出来后再重建一次，专辑页与搜索结果立刻有图
+                    songs = withContext(Dispatchers.IO) { buildLocalLibrary() }
+                    synchronized(aggregateCache) { aggregateCache.clear() }
+                    nmPageCache.clear()
+                }
+            } finally {
                 insertBusy = false
-                return@launch
             }
-            val entries = withContext(Dispatchers.IO) {
-                InsertLib.load(raw, prefs.insertLibNames)
-            }
-            if (entries.isEmpty()) {
-                // 解析不出有效条目时保留旧索引，别把已经插好的歌清掉
-                InsertLib.load(prefs.insertLibRaw, prefs.insertLibNames)
-                insertBusy = false
-                return@launch
-            }
-            // 26.12.23：拿到 json 后**逐首**按歌名在线查专辑编号/专辑名/
-            // 歌手编号/歌手名/标准歌名，写回索引缓存。这样即使 json 里
-            // albumId/artistId 是 "000" 或缺失，搜索与详情页也能按真实 id 插入。
-            val meta = resolveInsertMeta(entries)
-            if (meta.isNotEmpty()) {
-                prefs.insertLibNames = Http.json.encodeToString(InsertLib.applyOnlineMeta(meta))
-            }
-            // 再按（补全后的）albumId / artistId 补名字与封面
-            val extra = resolveInsertNames(InsertLib.entries())
-            if (extra.isNotEmpty()) {
-                val merged = InsertLib.applyNames(extra)
-                prefs.insertLibNames = Http.json.encodeToString(merged)
-            }
-            prefs.insertLibRaw = raw
-            prefs.insertLibAt = System.currentTimeMillis()
-            val rebuilt = withContext(Dispatchers.IO) { buildLocalLibrary() }
-            songs = rebuilt
-            // 只让缓存失效，**不动当前屏幕上的搜索结果 / 在途请求**：
-            // 用户下次输入或回车自然会用上新曲库，全程没有跳变与提示。
-            synchronized(aggregateCache) { aggregateCache.clear() }
-            nmPageCache.clear()
-            insertBusy = false
         }
     }
 
-    /** 进入 app / 恢复联网时：索引为空或超过 6 小时静默刷新一次 */
+    /**
+     * 26.12.25：**每次启动都加载** —— 先把 Prefs 里持久化的索引解析进
+     * InsertLib（零网络请求），保证插入歌曲每次冷启动都在曲库里；网络刷新
+     * 仍按「索引为空 / 超过 6 小时」节流，不会因为启动就打一堆接口。
+     */
     private fun autoInsertLib() {
+        InsertLib.ensure(app)
         if (insertBusy || offline) return
         val due = prefs.insertLibRaw.isBlank() ||
             System.currentTimeMillis() - prefs.insertLibAt > 6 * 3600_000L
@@ -1401,86 +1424,58 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 26.12.23：获得 index.json 后，对**每一首**插入歌曲用歌名（+已有歌手名）
-     * 在线查询，拿到真实 albumId / artistId / 专辑名 / 歌手名 / 标准歌名 / 封面。
-     * 分批并发（每批 6 首），已查过的不再请求；结果持久化在 insertLibNames，
-     * 重启与离线都不重查。查询失败不影响歌曲进入曲库，只是那首用 json 原值。
+     * 26.12.25：按去重后的 albumId / artistId 补**专辑名、专辑封面、歌手名**。
+     *
+     * 与旧版逐首 searchSongs 的区别：索引里 N 首歌往往只属于少数几张专辑，
+     * 这里一次最多 40+40 个请求且只在 6 小时刷新时跑；查过的 id 写
+     * `m_a_<id>` / `m_r_<id>` 标记，重启不再请求。查询失败不写值但也不反复重试
+     * 到打挂接口。返回 (名字/封面键值, 已查标记)。
      */
-    private suspend fun resolveInsertMeta(
+    private suspend fun resolveInsertIdMeta(
         entries: List<InsertLib.Entry>,
-    ): Map<String, Map<String, String>> = withContext(Dispatchers.IO) {
-        if (offline) return@withContext emptyMap()
-        val todo = entries.filter { !InsertLib.hasOnlineMeta(it.id) }
-        if (todo.isEmpty()) return@withContext emptyMap()
-        val out = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
-        for (batch in todo.chunked(6)) {
-            coroutineScope {
-                batch.map { e -> async<Unit> {
-                    val kw = listOf(e.songName, e.artistName)
-                        .filter { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
-                        .joinToString(" ")
-                        .ifBlank { e.songName }
-                    if (kw.isBlank()) return@async
-                    val list = runCatching {
-                        Netease.searchSongs(kw, 8, 0, enrichResult = false)
-                    }.getOrDefault(emptyList())
-                    val hit = list.firstOrNull { t ->
-                        t.title.equals(e.songName, true) ||
-                            t.title.contains(e.songName, true) ||
-                            e.songName.contains(t.title, true)
-                    } ?: list.firstOrNull() ?: return@async
-                    val m = buildMap {
-                        hit.title.takeIf { it.isNotBlank() }?.let { put("name", it) }
-                        if (hit.nmAlbumId > 0) put("albumId", hit.nmAlbumId.toString())
-                        if (hit.nmArtistId > 0) put("artistId", hit.nmArtistId.toString())
-                        hit.album.takeIf { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
-                            ?.let { put("album", it) }
-                        hit.artist.takeIf { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
-                            ?.let { put("artist", it) }
-                        hit.coverUrl?.takeIf { it.isNotBlank() }?.let { put("cover", it) }
-                    }
-                    if (m.isNotEmpty()) out[e.id] = m
-                } }.awaitAll()
-            }
-        }
-        out.toMap()
-    }
-
-    /** 按 albumId / artistId 补出名字与封面，只补缺失的、最多各 20 个 */
-    private suspend fun resolveInsertNames(
-        entries: List<InsertLib.Entry>,
-    ): Map<String, String> = withContext(Dispatchers.IO) {
-        if (offline) return@withContext emptyMap()
+    ): Pair<Map<String, String>, Set<String>> = withContext(Dispatchers.IO) {
+        if (offline) return@withContext (emptyMap<String, String>() to emptySet<String>())
         val known = InsertLib.namesFromJson()
-        val albums = entries.map { it.albumId }
-            .filter { it.isNotBlank() && it.toLongOrNull() != null && known["a$it"].isNullOrBlank() }
-            .distinct().take(20)
-        val artists = entries.map { it.artistId }
-            .filter { it.isNotBlank() && it.toLongOrNull() != null && known["r$it"].isNullOrBlank() }
-            .distinct().take(20)
+        val valid: (String) -> Boolean = { it.isNotBlank() && it.toLongOrNull()?.let { v -> v > 0 } == true }
+        val albums = entries.map { it.albumId }.filter(valid).distinct()
+            .filter { (known["a$it"].isNullOrBlank() || known["c$it"].isNullOrBlank()) &&
+                !InsertLib.hasIdMeta("a", it) }
+            .take(40)
+        val artists = entries.map { it.artistId }.filter(valid).distinct()
+            .filter { known["r$it"].isNullOrBlank() && !InsertLib.hasIdMeta("r", it) }
+            .take(40)
+        if (albums.isEmpty() && artists.isEmpty())
+            return@withContext (emptyMap<String, String>() to emptySet<String>())
         val out = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val done = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         coroutineScope {
-            val jobs = albums.map { aid ->
-                async<Unit> {
+            val jobs = albums.map { aid -> async<Unit> {
+                try {
                     val l = runCatching {
                         Netease.songsOf("album", aid.toLong(), 1, 0)
                     }.getOrDefault(emptyList())
-                    val one = l.firstOrNull() ?: return@async
-                    one.album.takeIf { it.isNotBlank() }?.let { out["a$aid"] = it }
-                    one.coverUrl?.takeIf { it.isNotBlank() }?.let { out["c$aid"] = it }
-                }
-            } + artists.map { rid ->
-                async<Unit> {
+                    val one = l.firstOrNull()
+                    one?.album?.takeIf { it.isNotBlank() }?.let { out["a$aid"] = it }
+                    one?.coverUrl?.takeIf { it.isNotBlank() }?.let { out["c$aid"] = it }
+                    // 有些部署 /album 不给 picUrl，再用歌手专辑列表兜一次
+                    val arId = one?.nmArtistId ?: 0L
+                    if (out["c$aid"].isNullOrBlank() && arId > 0L) {
+                        runCatching { Netease.artistAlbums(arId, 30, 0) }
+                            .getOrNull()
+                            ?.firstOrNull { it.nmId == aid.toLong() }
+                            ?.cover?.takeIf { it.isNotBlank() }?.let { out["c$aid"] = it }
+                    }
+                } finally { done += "m_a_$aid" }
+            } } + artists.map { rid -> async<Unit> {
+                try {
                     val g = runCatching { Netease.artistDetail(rid.toLong()) }.getOrNull()
-                        ?: return@async
-                    g.title.takeIf { it.isNotBlank() }?.let { out["r$rid"] = it }
-                }
-            }
+                    g?.title?.takeIf { it.isNotBlank() }?.let { out["r$rid"] = it }
+                } finally { done += "m_r_$rid" }
+            } }
             jobs.awaitAll()
         }
-        out.toMap()
+        out.toMap() to done.toSet()
     }
-
 
     // ================= 网易云曲库 =================
     init {
@@ -3081,12 +3076,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             it.artist == artist && (album == null || it.album == album)
         }
         val inLib = songs.filter(match)
-        if (inLib.isNotEmpty()) return inLib
+        // 26.12.25：按名字分组的本地「专辑页 / 歌手页」也要插入。
+        // 插入歌曲的专辑名 / 歌手名由 albumId / artistId 在线补全后写进缓存，
+        // 补不到名字时按 id 命中的网易云详情页仍由 InsertLib.merge 负责。
+        val merged = InsertLib.mergeByName(artist, album, inLib)
+        if (merged.isNotEmpty()) return merged
         val pool = queueSongs.values + nmKnown.values + snapshots.values +
             downloads.map {
                 Song(it.ssid, it.title, it.artist, it.album, it.cover.ifBlank { null })
             }
-        return pool.filter(match).distinctBy { it.ssid }
+        return InsertLib.mergeByName(
+            artist, album, pool.filter(match).distinctBy { it.ssid }
+        )
     }
 
     /** 把一批歌曲记进快照，保证加进歌单后随时能查到 */
@@ -3752,16 +3753,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 本机曲库匹配：直接遍历列表，不再走 derivedStateOf 的 associateBy 建全量 Map */
     private fun localMatch(k: String): List<Song> {
-        // 26.12.23：搜歌名 / 歌手名 / 专辑名 / 在线标准名都能命中插入歌曲
+        // 26.12.25：搜索时**禁止显示本地结果**。以前这里先取 20 条本机
+        // 扫描歌曲铺在搜索页，用户搜「六月」看到的是自己手机里的文件；
+        // 现在搜索只出「插入曲库（按 level 升序置顶）+ 网易云在线结果」。
+        // 本机音乐仍在「资料库 / 我的」里，不进搜索聚合。
         val match: (Song) -> Boolean = {
             it.title.contains(k, true) || it.artist.contains(k, true) ||
                 it.album.contains(k, true) || InsertLib.matchesAlias(it.ssid, k)
         }
-        val base = songs.asSequence().filter(match).take(20).toList()
-        val seen = base.mapTo(HashSet()) { it.ssid }
-        // 插入曲库按 level 升序（0 最前）置于结果最前，且不受本机 20 条截断
-        val extra = InsertLib.allByLevel().filter(match).filterNot { it.ssid in seen }
-        return extra + base
+        return InsertLib.allByLevel().filter(match)
     }
 
     /**
@@ -3809,7 +3809,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val curIds = songs.mapTo(HashSet()) { it.ssid }
             val freshLocal = localMatch(k)
             val keepOnline = e.agg.songs.filter {
-                it.ssid.startsWith("nm_") || it.ssid in curIds
+                it.ssid.startsWith("nm_") ||
+                    it.ssid.startsWith(INSERT_PREFIX) || it.ssid in curIds
             }
             aggregate = e.agg.copy(songs = (freshLocal + keepOnline).distinctBy { it.ssid })
             searchLocalCount = freshLocal.size

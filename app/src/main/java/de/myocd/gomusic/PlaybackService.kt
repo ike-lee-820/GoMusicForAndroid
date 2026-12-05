@@ -242,19 +242,20 @@ class PlaybackService : MediaSessionService() {
                     } catch (e: Exception) {
                         throw IOException(e)
                     }
-                    // 网易云 CDN 给的是 http://，Android 9+ 默认禁止明文流量（会直接播不了）。
-                    // 先尝试升成 https；万一 https 不通，清单里也已开启 usesCleartextTraffic 兜底。
-                    val safe = if (url.startsWith("http://")) "https://" + url.removePrefix("http://") else url
-                    val u = Uri.parse(safe)
-                    // 网易云 CDN 校验 Referer / UA，缺了会返回 403
-                    // —— 这就是「拿到正确 url 却播不了」的常见原因
-                    val isNm = nid != null && p.nmCookie.isNotBlank()
-                    NmLog.note("解析到播放地址：$url -> $safe（${if (isNm) "网易云" else "本地"}）")
+                    // 26.12.25：不再把 http:// 强行改成 https://。
+                    // 有些部署的 CDN 只提供 http 地址，强升后拿 403 / 证书错误页，
+                    // 结果就是「所有在线歌曲无法播放」。清单已开启
+                    // usesCleartextTraffic，且 setAllowCrossProtocolRedirects(true)
+                    // 会自动跟随 http→https 重定向，原样使用最稳。
+                    val u = Uri.parse(url)
+                    // 网易云 CDN 校验 Referer / UA，缺了会返回 403。
+                    // 以前只在「已登录」时带，未登录用户拿到地址也全被 403 ——
+                    // 这是「所有在线歌曲无法播放」的另一个根因。现在一律带。
+                    NmLog.note("解析到播放地址：$url（网易云 id=$nid）")
                     // 交给 CacheDataSource：边播边缓存，播完即整首落盘。
                     // 切歌或换音质时 PlayCache.noteUrl 会清掉上一份
-                    PlayCache.noteUrl(safe)
-                    val base = spec.withUri(u)
-                    if (isNm) base.withRequestHeaders(NM_HEADERS) else base
+                    PlayCache.noteUrl(url)
+                    spec.withUri(u).withRequestHeaders(NM_HEADERS)
                 }
             } else spec
         }

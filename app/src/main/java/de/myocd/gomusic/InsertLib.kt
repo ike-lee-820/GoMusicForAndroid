@@ -20,10 +20,15 @@ const val INSERT_PREFIX = "ins_"
 /**
  * 26.12.18：「插入曲库」。
  *
- * 从一个公开的 index.json 拉取一批**自带播放直链**的歌曲，插进曲库参与
+ * 26.12.36：从一个公开的 **index.html** 拉取 HTML 源代码（里面就是纯文本
+ * JSON、无其它内容），即「离线曲库」；解析出一批**自带播放直链**的歌曲，插进曲库参与
  * 搜索、按 albumId / artistId 插进对应网易云专辑 / 歌手详情页，并用 TTML
  * 歌词生成 LRC + 逐字 YRC。索引原文持久化在 Prefs，离线 / 服务重启后
  * 依然能列出歌曲与歌词，不依赖每次联网。
+ *
+ * 扩展名是 .html，但响应体按「纯文本 JSON」处理：若被 <pre>/<body> 等
+ * HTML 外壳包住，只截最外层 {…}/[…] 边界，**绝不剥内部标签** ——
+ * lyrics_ttml 里本来就有 <span begin=…> 这类标签，剥了会把逐字歌词毁掉。
  *
  * 解析用 JsonElement 手写而不用 @Serializable：示例里 level / albumId 是
  * 字符串，实际索引可能是数字；playLinks 的值可能是直链、数组或对象；
@@ -31,7 +36,7 @@ const val INSERT_PREFIX = "ins_"
  */
 object InsertLib {
     const val DEFAULT_URL =
-        "https://cloud.iobit.de5.net/d/d3f17c4d2faae5d4c0f154baca43f075b/index.json"
+        "https://cloud.iobit.de5.net/d/d3f17c4d2faae5d4c0f154baca43f075b/index.html"
 
     /** 已知档位顺序：播放/下载找不到精确档位时按这个顺序降级 */
     private val KNOWN = listOf(
@@ -78,12 +83,12 @@ object InsertLib {
 
     /** 从 Prefs 读原文并解析；raw / 名字缓存都没变时不重复解析 */
     /**
-     * 26.12.35：按用户要求，索引来源**固定为单一指定直链** ——
-     * [DEFAULT_URL] 本身就是那个 index.json，不再把同一路径拼到
-     * 线路①/② 上并发竞速。线路测速只管 API 基址，和索引来源彻底解耦：
-     * 拼出来的线路同路径不是索引文件，拿到 HTML/错误页反而会污染解析。
+     * 26.12.36：索引来源固定为单一指定直链 [DEFAULT_URL]（index.html）。
+     * 26.12.35 已去掉「原地址 + 线路同路径」并发竞速；线路测速只管 API
+     * 基址，和索引来源彻底解耦。
      *
-     * 仍保留独立短超时客户端（3s 连接 / 6s 读 / 8s 总），拿不到就返回
+     * 这个 .html 的**源代码里就是纯文本 JSON**，没有其它内容。仍保留独立
+     * 短超时客户端（3s 连接 / 6s 读 / 8s 总），拿不到或不是合法 JSON 就返回
      * null，由调用方继续用已落盘的旧索引，静默无感。
      */
     private val INDEX_UA =
@@ -105,17 +110,47 @@ object InsertLib {
                 .header("User-Agent", INDEX_UA)
                 .build()
             indexClient.newCall(req).execute().use { r ->
-                val body = r.body?.string().orEmpty()
-                val t = body.trimStart()
-                val looksJson = t.isNotEmpty() &&
-                    (t[0] == '{' || t[0] == '[') &&
-                    !t.startsWith("<!") && !t.startsWith("<html", true)
-                if (r.isSuccessful && looksJson) body else null
+                if (!r.isSuccessful) return@use null
+                extractIndexJson(r.body?.string().orEmpty())
             }
         } catch (e: Exception) {
             null
         }
     }
+
+    /**
+     * 从 index.html 的响应源码里取出纯文本 JSON。
+     *
+     * - 正常情况：整个响应体就是 JSON（`{…}` / `[…]`），原样返回；
+     * - 若被 `<!doctype>` / `<html><body><pre>…` 外壳包住：只定位最外层
+     *   `{` / `[` 到配对的 `}` / `]`，**不剥任何标签** —— `lyrics_ttml`
+     *   里含 `<span begin="…">`，剥标签会把逐字歌词毁掉；
+     * - 截取结果再用 kotlinx Json 校验一次，HTML 错误页 / 404 片段一律 null。
+     */
+    private fun extractIndexJson(body: String): String? {
+        val t = body.trim()
+        if (t.isEmpty()) return null
+        if (t[0] == '{' || t[0] == '[') {
+            return body.takeIf { validJson(body) }
+        }
+        val obj = t.indexOf('{')
+        val arr = t.indexOf('[')
+        val start = when {
+            obj < 0 -> arr
+            arr < 0 -> obj
+            else -> minOf(obj, arr)
+        }
+        if (start < 0) return null
+        val close = if (t[start] == '{') '}' else ']'
+        val end = t.lastIndexOf(close)
+        if (end <= start) return null
+        val sub = t.substring(start, end + 1)
+        return sub.takeIf { validJson(it) }
+    }
+
+    private fun validJson(s: String): Boolean = runCatching {
+        Http.json.decodeFromString<JsonElement>(s)
+    }.isSuccess
 
     fun ensure(ctx: Context) {
         val p = Prefs(ctx)

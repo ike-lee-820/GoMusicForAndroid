@@ -1294,10 +1294,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 而且刚解析出来的歌曲一次都没插进曲库。现在顺序反过来：
             // 解析成功立刻落盘 + 重建曲库，补全失败也不影响插入。
             try {
-                // 26.12.35：按用户要求固定只打用户指定的单一索引直链，
-                // 不再拼线路同路径并发竞速。26.12.32 以前只打这个地址、
-                // 却复用 15s 的 Http.client，一慢或 403 就永远落不了盘；
-                // 现在改用独立 8s 短超时客户端，失败静默退回旧索引。
+                // 26.12.36：固定只打用户指定的单一索引直链
+                // （index.html，源码里就是纯文本 JSON），仍不拼线路同路径。
+                // 26.12.32 以前复用 15s 的 Http.client，一慢或 403 就永远
+                // 落不了盘；现在独立 8s 短超时 + 源码里提取 JSON 并校验，
+                // 失败静默退回已落盘的旧索引。
                 val raw: String? = withContext(Dispatchers.IO) {
                     try { InsertLib.fetchIndex() } catch (e: Exception) { null }
                 }

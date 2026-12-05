@@ -1230,11 +1230,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (online) {
                 // 26.11.66：进入应用即静默同步网易云歌单（登录过才跑，一次会话只跑一次）
                 autoSyncNmPlaylists()
-                autoInsertLib()
                 replayPendingDeletes()
                 // 恢复联网后重新测一次线路，避免继续用断网前的慢线路
                 runCatching { probeRoutes() }
             }
+            // 26.12.37：离线曲库是**静态文件**，不依赖 API 线路，也不该被
+            // offline 判定挡住（门户 WiFi / VALIDATED 迟到常误判离线）。
+            // 每次启动 / 每次 load 都试一次，没网就是 8s 超时静默失败。
+            autoInsertLib()
         }
     }
 
@@ -1294,16 +1297,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 而且刚解析出来的歌曲一次都没插进曲库。现在顺序反过来：
             // 解析成功立刻落盘 + 重建曲库，补全失败也不影响插入。
             try {
-                // 26.12.36：固定只打用户指定的单一索引直链
+                // 26.12.37：固定只打用户指定的单一索引直链
                 // （index.html，源码里就是纯文本 JSON），仍不拼线路同路径。
                 // 26.12.32 以前复用 15s 的 Http.client，一慢或 403 就永远
-                // 落不了盘；现在独立 8s 短超时 + 源码里提取 JSON 并校验，
-                // 失败静默退回已落盘的旧索引。
+                // 落不了盘；现在独立 8s 短超时 + 宽容提取（不做严格校验，
+                // 容错 JSON 交给 InsertLib.parse 修复），失败静默退回旧索引。
                 val raw: String? = withContext(Dispatchers.IO) {
                     try { InsertLib.fetchIndex() } catch (e: Exception) { null }
                 }
                 if (raw.isNullOrBlank()) {
                     // 拉不到新索引：用已持久化的那份，保证插入曲库照样在
+                    NmLog.note("离线曲库：本次未取到索引，沿用旧索引 ${InsertLib.count()} 条")
                     withContext(Dispatchers.IO) {
                         InsertLib.ensure(app)
                         buildLocalLibrary()
@@ -1313,8 +1317,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val entries = withContext(Dispatchers.IO) {
                     InsertLib.load(raw, prefs.insertLibNames)
                 }
+                NmLog.note("离线曲库：拿到 ${raw.length} 字符，解析出 ${entries.size} 条")
                 if (entries.isEmpty()) {
                     // 解析不出有效条目时保留旧索引，别把已经插好的歌清掉
+                    NmLog.note("离线曲库：解析 0 条，保留旧索引（原文已留待下轮）")
                     withContext(Dispatchers.IO) {
                         InsertLib.load(prefs.insertLibRaw, prefs.insertLibNames)
                         InsertLib.ensure(app)
@@ -1327,6 +1333,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 prefs.insertLibRaw = raw
                 prefs.insertLibAt = System.currentTimeMillis()
                 songs = withContext(Dispatchers.IO) { buildLocalLibrary() }
+                NmLog.note("离线曲库：已落盘 ${raw.length} 字符 / ${entries.size} 条，曲库共 ${songs.size} 首")
                 synchronized(aggregateCache) { aggregateCache.clear() }
                 nmPageCache.clear()
 
@@ -1336,7 +1343,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 // 的 albumId / artistId 各查一次，只补专辑名 / 专辑封面 /
                 // 歌手名；查过的写标记，下次启动零请求。
                 // 26.12.32：所有请求都慢时补全不能无限拖着协程
-                val meta = withTimeoutOrNull(12_000L) {
+                // 26.12.37：离线时不发在线补全，但索引落盘/插入照常完成
+                val meta = if (offline) null else withTimeoutOrNull(12_000L) {
                     resolveInsertIdMeta(InsertLib.entries())
                 }
                 val (extra, done) = meta
@@ -1357,16 +1365,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /**
      * 26.12.25：**每次启动都加载** —— 先把 Prefs 里持久化的索引解析进
-     * InsertLib（零网络请求），保证插入歌曲每次冷启动都在曲库里；网络刷新
-     * 仍按「索引为空 / 超过 6 小时」节流，不会因为启动就打一堆接口。
+     * InsertLib（零网络请求），保证插入歌曲每次冷启动都在曲库里。
+     * 26.12.32 已去掉 6 小时节流（失败后长期不重试会让索引永远为空）；
+     * 26.12.37 又去掉 offline 早退，索引是静态文件、不该被网络判定挡住。
      */
     private fun autoInsertLib() {
         // 旧索引先解析进内存，零网络请求就能把插入歌曲放进曲库
         InsertLib.ensure(app)
-        if (insertBusy || offline) return
-        // 26.12.32：按用户要求「每次启动都要加载」。以前用 6 小时节流，
-        // 第一次拉取失败后 raw 为空，接下来六小时都不会重试，插入曲库
-        // 就一直是空的。刷新失败的代价只是几个后台短超时请求，静默无感。
+        // 26.12.37：**不再检查 offline**。索引是静态文件，与 API 线路无关；
+        // 门户 WiFi / VALIDATED 迟到会被 isOnline 误判离线，以前直接 return，
+        // 索引一次都不拉。现在有网就成，没网 8s 超时静默失败。
+        // 26.12.32 已去掉 6 小时节流：每次启动都加载，失败下轮继续试。
+        if (insertBusy) return
         refreshInsertLib()
     }
 

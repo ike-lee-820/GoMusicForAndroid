@@ -110,10 +110,22 @@ object InsertLib {
                 .header("User-Agent", INDEX_UA)
                 .build()
             indexClient.newCall(req).execute().use { r ->
+                val body = r.body?.string().orEmpty()
+                // 26.12.37：把索引这一步写进开发者日志，拿到什么、多少字节、
+                // 为什么被拒都能一眼看到，不再靠猜。
+                NmLog.note("离线曲库索引 HTTP ${r.code} ${body.length} 字节 ${DEFAULT_URL}")
                 if (!r.isSuccessful) return@use null
-                extractIndexJson(r.body?.string().orEmpty())
+                val got = extractIndexJson(body)
+                NmLog.note(
+                    "离线曲库索引提取：" + (if (got == null)
+                        "判为非索引内容（HTML 错误页 / 空响应）"
+                    else "${got.length} 字符 预览=${got.take(120).replace('\n', ' ')}")
+                )
+                got
             }
         } catch (e: Exception) {
+            // 超时 / DNS / TLS 失败也写进日志，装完一贴就能定位
+            NmLog.note("离线曲库索引请求异常：${e.javaClass.simpleName} ${e.message}")
             null
         }
     }
@@ -121,36 +133,87 @@ object InsertLib {
     /**
      * 从 index.html 的响应源码里取出纯文本 JSON。
      *
-     * - 正常情况：整个响应体就是 JSON（`{…}` / `[…]`），原样返回；
-     * - 若被 `<!doctype>` / `<html><body><pre>…` 外壳包住：只定位最外层
-     *   `{` / `[` 到配对的 `}` / `]`，**不剥任何标签** —— `lyrics_ttml`
-     *   里含 `<span begin="…">`，剥标签会把逐字歌词毁掉；
-     * - 截取结果再用 kotlinx Json 校验一次，HTML 错误页 / 404 片段一律 null。
+     * 26.12.37：**这里绝不调用 decodeFromString 做合法性校验**。
+     * 26.12.36 加的那道严格校验把「依旧没有插入」变成了必然 —— 用户索引
+     * 里存在单引号串（`lyrics_ttml: ''`）、`level` 后漏逗号、尾逗号这类
+     * 非严格 JSON，kotlinx 即使开了 isLenient 也**不接受漏逗号**，
+     * 于是刚拿到的原文被判非法直接丢弃，永远退回空旧索引。
+     * 真正的修复在 [parse] 的 [repairJson]：这里只负责定位边界、反转义、
+     * 用「结构信号」排除 HTML 错误页，原文一律原样交给 parse。
+     *
+     * - 正常情况：整个响应体就是 JSON，原样返回；
+     * - 被 `<!doctype>` / `<pre>` 外壳包住：用括号配对精确截到 JSON 结束，
+     *   **不剥任何标签**（`lyrics_ttml` 里的 `<span begin=…>` 必须保留），
+     *   也不用 lastIndexOf —— HTML 尾部脚本里的 `}` 会多截；
+     * - BOM、HTML 实体（`&quot;` / `&#39;` / `&amp;`）先还原。
      */
     private fun extractIndexJson(body: String): String? {
-        val t = body.trim()
+        val t = htmlUnescape(body).trim().removePrefix("\uFEFF")
         if (t.isEmpty()) return null
-        if (t[0] == '{' || t[0] == '[') {
-            return body.takeIf { validJson(body) }
-        }
-        val obj = t.indexOf('{')
-        val arr = t.indexOf('[')
-        val start = when {
-            obj < 0 -> arr
-            arr < 0 -> obj
-            else -> minOf(obj, arr)
-        }
-        if (start < 0) return null
-        val close = if (t[start] == '{') '}' else ']'
-        val end = t.lastIndexOf(close)
-        if (end <= start) return null
-        val sub = t.substring(start, end + 1)
-        return sub.takeIf { validJson(it) }
+        // 26.12.37：不能用「第一个平衡结束」——离线曲库若是 NDJSON
+        // （多首歌逐行排）会把后面几首全截掉。改成扫出所有顶层值，
+        // 只保留到最后一段仍含索引结构键的位置；HTML 尾部脚本段
+        // （var x={a:1}）不含这些键，自动被排除，不会污染原文。
+        val segs = topLevelSegments(t)
+        if (segs.isEmpty()) return null
+        val start = segs.first().first
+        val end = segs.lastOrNull { (a, b) ->
+            looksLikeIndex(t.substring(a, b + 1))
+        }?.second ?: return null
+        val candidate = t.substring(start, end + 1)
+        return candidate.takeIf { looksLikeIndex(it) }
     }
 
-    private fun validJson(s: String): Boolean = runCatching {
-        Http.json.decodeFromString<JsonElement>(s)
-    }.isSuccess
+    /** 扫出所有顶层 JSON 值的 (起, 止) 下标；单引号字符串也认 */
+    private fun topLevelSegments(s: String): List<Pair<Int, Int>> {
+        val out = ArrayList<Pair<Int, Int>>()
+        var depth = 0
+        var inStr = false
+        var quote = '\u0000'
+        var esc = false
+        var start = -1
+        for (i in s.indices) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) { esc = false; continue }
+                if (c == '\\') { esc = true; continue }
+                if (c == quote) inStr = false
+                continue
+            }
+            when (c) {
+                '"', '\'' -> { inStr = true; quote = c }
+                '{', '[' -> {
+                    if (depth == 0) start = i
+                    depth++
+                }
+                '}', ']' -> {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        out += start to i
+                        start = -1
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /** 结构信号，不做 JSON 解析 —— 容错原文必须能过这一关 */
+    private fun looksLikeIndex(s: String): Boolean = listOf(
+        "songName", "playLinks", "playlinks", "audioQuality",
+        "lyrics_ttml", "albumId", "artistId", "songs", "tracks", "music",
+    ).any { s.contains(it, ignoreCase = true) }
+
+    /** HTML 源码里查看/复制常见的实体还原；&amp; 必须放最后避免二次解 */
+    private fun htmlUnescape(s: String): String = s
+        .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'", ignoreCase = true)
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 
     fun ensure(ctx: Context) {
         val p = Prefs(ctx)
@@ -330,17 +393,64 @@ object InsertLib {
         return out.toString()
     }
 
+    /** 整体解析优先；失败再按顶层 JSON 值切段（NDJSON / 多对象连排） */
+    private fun parseRoots(raw: String): List<JsonElement> {
+        runCatching { Http.json.decodeFromString<JsonElement>(repairJson(raw)) }
+            .getOrNull()?.let { return listOf(it) }
+        runCatching { Http.json.decodeFromString<JsonElement>(raw) }
+            .getOrNull()?.let { return listOf(it) }
+        val out = ArrayList<JsonElement>()
+        for (chunk in splitTopLevelJson(raw)) {
+            val e = runCatching { Http.json.decodeFromString<JsonElement>(repairJson(chunk)) }
+                .getOrNull()
+                ?: runCatching { Http.json.decodeFromString<JsonElement>(chunk) }.getOrNull()
+            if (e != null) out += e
+        }
+        return out
+    }
+
+    /** 按顶层括号/引号深度把源码切成多个 JSON 值；单引号也认 */
+    private fun splitTopLevelJson(s: String): List<String> {
+        val out = ArrayList<String>()
+        var depth = 0
+        var inStr = false
+        var quote = '\u0000'
+        var esc = false
+        var start = -1
+        for (i in s.indices) {
+            val c = s[i]
+            if (inStr) {
+                if (esc) { esc = false; continue }
+                if (c == '\\') { esc = true; continue }
+                if (c == quote) inStr = false
+                continue
+            }
+            when (c) {
+                '"', '\'' -> { inStr = true; quote = c }
+                '{', '[' -> {
+                    if (depth == 0) start = i
+                    depth++
+                }
+                '}', ']' -> {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        out += s.substring(start, i + 1)
+                        start = -1
+                    }
+                }
+            }
+        }
+        if (start >= 0) out += s.substring(start)   // 截断尾部也交给 repairJson 试一次
+        return out.map { it.trim() }.filter { it.isNotBlank() }
+    }
+
     private fun parse(raw: String, names: Map<String, String>): List<Entry> {
         if (raw.isBlank()) return emptyList()
-        // 项目用的 kotlinx.serialization 版本没有 Json.parseToJsonElement 扩展，
-        // 用 JsonElement 的反序列化入口解析，行为一致且无需额外 import。
-        val json = repairJson(raw)
-        val root: JsonElement = runCatching {
-            Http.json.decodeFromString<JsonElement>(json)
-        }.getOrElse {
-            Http.json.decodeFromString<JsonElement>(raw)
-        }
-        val arr: List<JsonElement> = when {
+        // 26.12.37：「离线曲库」的 html 源码可能不是单个 JSON 值 ——
+        // 多首歌逐行排（NDJSON）或多个对象直接连排，整体解析会整份失败。
+        // 先整体、再按顶层括号切段逐段解析，兼容这三种形态。
+        val roots = parseRoots(raw)
+        val arr: List<JsonElement> = roots.flatMap { root -> when {
             root is JsonArray -> root.toList()
             root is JsonObject -> {
                 val nested = listOf("songs", "list", "data", "items", "tracks", "music")
@@ -367,7 +477,7 @@ object InsertLib {
                 }
             }
             else -> emptyList()
-        }
+        } }
         return arr.mapIndexedNotNull { i, el ->
             val o = el as? JsonObject ?: return@mapIndexedNotNull null
             val name = str(o, "songName", "name", "title", "song")

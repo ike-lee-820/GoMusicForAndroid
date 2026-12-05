@@ -221,6 +221,8 @@ class PlaybackService : MediaSessionService() {
                     NmLog.media(raw, "插入曲库直链 档位=${ins.second}")
                     NmLog.note("解析到音源：${ins.second} -> $raw")
                     PlayCache.noteUrl(raw)
+                    // 26.12.34：记下 ssid → 真实直链，整首预缓存按 ssid 直接取
+                    PlayCache.noteResolved(ssid, raw)
                     spec.withUri(Uri.parse(raw))
                 } else {
                     val nid = neteaseIdOf(ssid)
@@ -255,6 +257,7 @@ class PlaybackService : MediaSessionService() {
                     // 交给 CacheDataSource：边播边缓存，播完即整首落盘。
                     // 切歌或换音质时 PlayCache.noteUrl 会清掉上一份
                     PlayCache.noteUrl(url)
+                    PlayCache.noteResolved(ssid, url)
                     spec.withUri(u).withRequestHeaders(NM_HEADERS)
                 }
             } else spec
@@ -564,6 +567,7 @@ class PlaybackService : MediaSessionService() {
             it.removeListener(stateListener)
         }
         // 释放 SimpleCache（边播边缓存用的）
+        runCatching { PreCache.cancel() }
         runCatching { PlayCache.release() }
         session?.run {
             player.release()

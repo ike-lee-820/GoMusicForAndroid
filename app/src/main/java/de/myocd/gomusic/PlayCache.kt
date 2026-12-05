@@ -7,6 +7,10 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import java.io.File
 
 /**
+ * 26.12.34：播放缓存现在要同时装下「整首当前 + 整首下一首」。
+ * [PreCache] 会主动把两首补完，切歌时这里只收敛到 [keepUrls]，
+ * 不再无条件删掉上一首（否则刚缓存好的下一首会被误删）。
+ *
  * 播放缓存：边播边缓存整首。
  *
  * 之前是「先把整首下载完，再交给播放器读文件」—— 播一首要先等它下完，
@@ -18,8 +22,8 @@ import java.io.File
  */
 object PlayCache {
     private const val DIR = "playcache"
-    /** 上限：正常只占一首，留些余量应对切歌瞬间两首共存 */
-    private const val MAX_BYTES = 400L * 1024 * 1024
+    /** 上限：两首 Hi-Res 可能各几百 MB，留余量给切歌瞬间三首共存，LRU 自动淘汰 */
+    private const val MAX_BYTES = 900L * 1024 * 1024
 
     private var cache: SimpleCache? = null
 
@@ -29,6 +33,13 @@ object PlayCache {
     /** 上一首的音源地址，等真正切歌后再删 */
     @Volatile
     private var prevUrl: String? = null
+
+    /** 26.12.34：[PreCache] 指定的「当前 + 下一首」保留集合 */
+    @Volatile
+    private var keepUrls: Set<String> = emptySet()
+
+    /** ssid → ResolvingDataSource 解析出的真实直链，预缓存按 ssid 直接取 */
+    private val resolved = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     @Synchronized
     fun get(ctx: Context): SimpleCache {
@@ -59,14 +70,29 @@ object PlayCache {
         curUrl = url
     }
 
-    /** 媒体项切换完成后清上一首缓存；必须在 onMediaItemTransition 里调用 */
+    /** 26.12.34：预缓存指定要保留的音源（当前 + 下一首） */
+    fun setKeep(urls: Set<String>) { keepUrls = urls }
+
+    /** 记录某首歌解析出的真实直链，[PreCache] 用它零请求拿到当前首地址 */
+    fun noteResolved(ssid: String, url: String) {
+        if (ssid.isNotBlank() && url.isNotBlank()) resolved[ssid] = url
+    }
+
+    fun resolvedUrl(ssid: String): String? = resolved[ssid]
+
+    /**
+     * 媒体项切换完成后收敛缓存：只删**既不是当前/上一首、也不在预缓存保留集合**
+     * 里的资源。以前无条件删上一首，会把刚缓存好的下一首一起删掉。
+     */
     fun dropPrevious() {
-        val old = prevUrl ?: return
+        val keep = setOfNotNull(curUrl, prevUrl) + keepUrls
         prevUrl = null
         val c = cache ?: return
         runCatching {
-            c.removeResource(old)
-            NmLog.note("已清除上一首播放缓存")
+            val removed = c.keys.toList().count { k ->
+                if (k in keep) false else { c.removeResource(k); true }
+            }
+            if (removed > 0) NmLog.note("播放缓存收敛：清掉 $removed 个旧音源，保留 ${keep.size} 个")
         }
     }
 
@@ -79,6 +105,8 @@ object PlayCache {
         cache = null
         curUrl = null
         prevUrl = null
+        keepUrls = emptySet()
+        resolved.clear()
     }
 
     /** 清空播放缓存（设置里「清除缓存」用） */
@@ -93,5 +121,7 @@ object PlayCache {
         runCatching { File(ctx.applicationContext.cacheDir, DIR).deleteRecursively() }
         curUrl = null
         prevUrl = null
+        keepUrls = emptySet()
+        resolved.clear()
     }
 }

@@ -1204,6 +1204,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val online = withContext(Dispatchers.IO) { isOnline() }
             val wasOffline = offline
             offline = !online
+            // 26.12.34：进离线立刻停掉整首预缓存，别在没网时空转 8 秒读超时
+            if (!online) PreCache.cancel()
             if (!online) {
                 // 26.11.99：清掉「在线加载超时」留下的空歌词缓存，否则切回
                 // 同一首歌时 onItem 的 id == lyricSsid 会直接复用那份空结果。
@@ -4434,6 +4436,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val c = controller ?: return
         val p = Prefs(app)
         Netease.cookie = p.nmCookie
+        // 26.12.34：播放时优先把「整首当前 + 整首下一首」补进播放缓存。
+        // 必须放在下面的 ids 判空之前 —— 队列只有一首歌时同样要缓存当前首，
+        // 也不能被 1.5 秒预取去重挡住（PreCache 自己按 cur/next 去重）。
+        if (offline) {
+            PreCache.cancel()
+        } else {
+            val at = c.currentMediaItemIndex
+            val curSsid = if (at in 0 until c.mediaItemCount)
+                c.getMediaItemAt(at).mediaId else ""
+            val nextSsid = if (at + 1 in 0 until c.mediaItemCount)
+                c.getMediaItemAt(at + 1).mediaId else ""
+            PreCache.onQueue(app, curSsid, nextSsid, quality, p.nmLevel.takeIf { it.isNotBlank() })
+        }
         val i = c.currentMediaItemIndex + 1
         val ids = (i until minOf(c.mediaItemCount, i + 2)).mapNotNull {
             neteaseIdOf(c.getMediaItemAt(it).mediaId)

@@ -1138,6 +1138,21 @@ private fun LyricsPane(
 }
 
 /**
+ * 26.12.14：把「层次」还给**整体滚动本身**，而不只是行波纹。
+ *
+ * 26.12.13 的列表整体是「一次 retarget 到总位移」—— 一条单调逼近曲线，
+ * 逐句 50ms 节奏只剩在行波纹里；行波纹又是位移瞬移 + 几乎临界阻尼的单调
+ * 回落，8 行叠在 ~0.7s 内、幅度只差 0.55~1.0，看起来就是一片一起抬落。
+ *
+ * 现在：总位移按可见行拆成 n 份（当前句权重最大），每 50ms 用
+ * `retarget(target + share)` 把弹簧目标往前推一份 —— 速度曲线出现
+ * 「渐强 → 主推 → 渐弱」的一波；份额放完前不许提前吸附停止。行波纹改
+ * **速度冲量**（从 0 连续上抬、不再瞬移），每行 duration/bounce 按 j
+ * 渐变得软、慢、弹，波峰在时间上被拉开；depth 分布从「旧句 0.55~1.0、
+ * 未来句 0.30/0.15/0.15」改成「0.24~0.85、当前句 1.0、0.52/0.34/0.16」，
+ * 每行都不一样，不再两行并列。
+ * 全部仍是弹簧，无 ease-out / cubic-bezier / 固定时长曲线。
+ *
  * 26.12.13：歌词滚动换成**可中断的阻尼弹簧**，彻底去掉固定时长曲线。
  *
  * 之前 26.12.4~26.12.11 的做法是「n 段 × 固定 240ms + 50ms 错峰 +
@@ -1166,8 +1181,8 @@ private const val CASCADE_STEP_MS = 50L          // 每一句依次 +50ms，一�
 private const val LYRIC_SPRING_DURATION_SEC = 0.5f
 /** 弹性：ζ = 1 - bounce，默认 0.16 */
 private const val LYRIC_SPRING_BOUNCE = 0.16f
-/** 每行冲量幅度（dp），仍是「略微上抬」 */
-private const val LYRIC_LIFT_DP = 20f
+/** 26.12.14：每行冲量幅度（dp）20→24，配合拉大的梯度让层次更可见 */
+private const val LYRIC_LIFT_DP = 24f
 
 @Composable
 private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = false) {
@@ -1303,15 +1318,15 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                 state.scrollToItem(a)
                 springs.applied = scroll.position
                 springs.settleIndex = null
+                springs.cancelRound()
                 settle(a)
                 return
             }
-            scroll.retarget(scroll.position + off)
             springs.settleIndex = a
             val rank = vis.indexOfFirst { it.index == a }.coerceAtLeast(0)
-            // 26.12.11 保留：本轮可见区「每一句」都按 j×50ms 依次接力，
-            // 只是回落改由各自的阻尼弹簧完成，不再有固定时长曲线。
-            springs.startRound(vis.map { it.index }, rank, nowNs)
+            // 26.12.14：不再一次 retarget 到总位移；把总位移拆给本轮每一句，
+            // 由 stepScroll 每 50ms 推一份，滚动速度才有逐句接力的层次。
+            springs.startRound(vis.map { it.index }, rank, nowNs, off)
             if (!wordTiming) {
                 hlFrom.intValue = displayActive.intValue
                 hlTo.intValue = a
@@ -1338,6 +1353,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     lastFirstOffset = 0f
                     lastFirstIndex = -1
                     springs.settleIndex = null
+                    springs.cancelRound()
                 }
                 val fi = state.layoutInfo.visibleItemsInfo.firstOrNull()
                 val off = fi?.offset?.toFloat() ?: 0f
@@ -1366,11 +1382,18 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
 
             // ---- 弹簧积分（半隐式欧拉 + 子步）----
             if (!scroll.dragging) {
-                val settled = if (springs.glideMode) {
+                // 26.12.14：每 50ms 把整体滚动的目标前推一份；长帧一帧补多份。
+                // 全部释放前 allowSettle=false，弹簧不会在两份之间停一下再起步。
+                var allSharesFired = false
+                if (!springs.glideMode) {
+                    allSharesFired = springs.stepScroll(ns, CASCADE_STEP_MS)
+                }
+                val moved = if (springs.glideMode) {
                     val done = scroll.glide(dt)
                     if (done) springs.glideMode = false
                     false
                 } else scroll.step(dt)
+                val settled = moved && allSharesFired
                 val delta = scroll.position - springs.applied
                 if (abs(delta) > 0.01f) {
                     // 每帧开一个极短的 scroll 会话，不长期占用滚动锁，
@@ -1385,7 +1408,8 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     }
                 }
                 if (!wordTiming && springs.settleIndex != null) {
-                    hlT.floatValue = scroll.progress
+                    // target 逐份前移，不能用 scroll.progress（分母会跳）
+                    hlT.floatValue = springs.scrollProgress
                 }
             }
             springs.stepLines(dt, ns, CASCADE_STEP_MS, liftPx)
@@ -1418,6 +1442,7 @@ private fun WordLyricsList(vm: MainViewModel, go: GoColors, compact: Boolean = f
                     a < 0 -> {
                         // 尾奏：不高亮、不再拉向新目标，残余速度自然衰减停下
                         springs.settleIndex = null
+                        springs.cancelRound()
                         scroll.target = scroll.position
                     }
                     !positioned -> {

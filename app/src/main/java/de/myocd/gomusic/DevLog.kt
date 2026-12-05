@@ -216,7 +216,7 @@ object DevLog {
         append("GoMusic 开发者网络日志   开始于 ${now()}\n")
         append("文件：").append(pathText).append('\n')
         append("规则：单文件不设大小上限、不轮转；文本响应全文写入，二进制流只记元数据\n")
-        append("提示：日志含完整 URL / 参数 / Cookie / 响应正文，可能包含凭据，请勿外传\n")
+        append("提示：Cookie / 登录 token / 认证头已自动脱敏（保留参数名、长度与指纹）；其余 URL、参数、响应正文全文保留\n")
         append("========================================================================\n\n")
     }
 
@@ -257,8 +257,45 @@ object DevLog {
         runCatching { raw(text) }
     }
 
+    // ------------------------------------------------------------ 凭据脱敏
+    //
+    // 26.12.29：26.12.28 的日志把 `cookie=<MUSIC_U=...; __csrf=...>` 整份
+    // 明文写进 Download/gomusic/log，用户一贴出来就等于把登录态交出去了。
+    // 日志仍按「URL / 参数 / 头 / 响应正文全文」记录，只是把凭据值换成
+    // 「长度 + 指纹」：参数名、个数、长度、顺序全部保留，便于排查，
+    // 但值本身不可复原、不能拿去登录。
+    private val SECRET_NAMES =
+        "cookie|set-cookie|authorization|__csrf|csrf_token|csrftoken|token|" +
+            "music_u|music_a_t|music_r_t|music_rr|nm_cookie"
+
+    /** 缩进块：`    cookie = xxx` / `    Cookie: xxx`（整行吃到行尾，值里可有空格分号） */
+    private val SECRET_LINE = Regex(
+        "(?im)^([ \t]*(?:$SECRET_NAMES)[ \t]*[:=][ \t]*)(.+)$"
+    )
+    /** URL 原文：`...?cookie=xxx&timestamp=...` */
+    private val SECRET_URL = Regex(
+        "(?i)([?&;](?:$SECRET_NAMES)=)([^&\n\r]+)"
+    )
+    /** 响应体 JSON：`"cookie":"xxx"` / `"token": "xxx"` */
+    private val SECRET_JSON = Regex(
+        "(?i)(\"(?:cookie|token|__csrf|csrf_token|csrftoken|music_u|nm_cookie)\"[ \t]*:[ \t]*\")([^\"]*)(\")"
+    )
+
+    private fun mask(v: String): String {
+        // 只留长度 + 不可逆指纹；连前几位原文都不写，避免拼接复原
+        return "[已脱敏 len=${v.length} fp=${Integer.toHexString(v.hashCode())}]"
+    }
+
+    /** 写盘前统一过一遍，w() / sync() / header() 三条路径全覆盖 */
+    private fun scrub(text: String): String {
+        var t = SECRET_LINE.replace(text) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
+        t = SECRET_URL.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) }
+        t = SECRET_JSON.replace(t) { m -> m.groupValues[1] + mask(m.groupValues[2]) + m.groupValues[3] }
+        return t
+    }
+
     private fun raw(text: String) {
-        val bytes = text.toByteArray(Charsets.UTF_8)
+        val bytes = scrub(text).toByteArray(Charsets.UTF_8)
         synchronized(lock) {
             val os = out ?: return
             os.write(bytes)

@@ -1033,6 +1033,28 @@ object Netease {
         .build()
 
     /**
+     * 26.12.29：解灰匹配专用客户端。
+     *
+     * /song/url/match 要带登录 cookie 去匹配第三方音源，服务端还要二次回源，
+     * 天然比 /song/url/v1 慢得多。26.12.28 的日志里这条请求被 urlClient 的
+     * **4 秒 callTimeout 掐死**（耗时 3710ms、SocketTimeoutException），
+     * 而它恰恰是「v1 全档位都没拿到地址」后的最后一步 —— 等于兜底永远失败。
+     * 这里给它独立的调度池与 12 秒预算，不再和取地址抢连接。
+     */
+    private val matchClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 6
+            maxRequestsPerHost = 3
+        })
+        .build()
+
+    /**
      * 26.11.69：预取专用客户端。
      *
      * Prefetcher 里早就声明了一个「独立 client」，但预取实际调用的
@@ -1202,8 +1224,11 @@ object Netease {
             ?: nmLevelKey(quality).takeIf { it in NM_LEVELS }
             ?: nmLevelOfQuality(quality)
         val chain = descendingLevels(start)
-        // 26.11.69：整条链最多等 6 秒，单次请求超时也已压到 4 秒
-        val deadline = System.currentTimeMillis() + 6_000L
+        // 26.12.29：总预算 6 → 12 秒。原来并发探测 4 档（每档最多两个变体）
+        // 只要有一次慢，6 秒就耗光，后面的逐档降档 / match 解灰 / 游客 cookie
+        // 三条兜底全部被 deadline 提前砍掉。单次取地址仍是 4 秒短超时，
+        // 只有解灰 match 走独立的 12 秒客户端。
+        val deadline = System.currentTimeMillis() + 12_000L
         NmLog.note("开始取播放地址 id=$id 起始档位=$start 降档链=${chain.joinToString("→")}")
 
         // 26.11.69：档与档之间不再严格串行。
@@ -1238,7 +1263,7 @@ object Netease {
         val rest = chain.filterNot { it in probe }
         for (lv in rest) {
             if (System.currentTimeMillis() > deadline) {
-                NmLog.note("取地址超过 6 秒，停止逐档降档 id=$id")
+                NmLog.note("取地址超过 12 秒，停止逐档降档 id=$id")
                 return null
             }
             when (val r = tryLevel(id, lv, client)) {
@@ -1252,14 +1277,18 @@ object Netease {
             }
         }
         // v1 全部档位都拿不到时走 /song/url/match 解灰匹配（变灰歌曲 v1 地址为空）
+        // 26.12.29：这一步天然慢，必须用独立的 12 秒客户端；用 4 秒的
+        // urlClient 必然超时，等于把「所有在线歌曲无法播放」钉死在最后一步。
         runCatching {
-            val r = getOnce("/song/url/match", "id" to id.toString(), client = client)
+            NmLog.note("v1 全档位无地址，开始 match 解灰 id=$id（独立 12s 预算）")
+            val r = getOnce("/song/url/match", "id" to id.toString(), client = matchClient)
             val u = ((r?.get("data") as? JsonElement)?.jsonArray?.firstOrNull() as? JsonObject)?.str("url")
             if (!u.isNullOrBlank()) {
                 NmLog.note("match 解灰拿到地址：$u")
                 return u to (level?.takeIf { it.isNotBlank() } ?: quality)
             }
-        }
+            NmLog.note("match 解灰返回但无地址 id=$id")
+        }.onFailure { NmLog.note("match 解灰失败 id=$id -> ${it.message}") }
         // 兜底：拿游客 cookie 再走一遍降档链（未登录/登录态失效时常用）
         NmLog.note("登录态下取不到地址，尝试游客 cookie 再试一次")
         val anon = runCatching { anonCookie() }.getOrNull()

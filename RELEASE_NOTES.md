@@ -1,71 +1,63 @@
-# GoMusic 26.12.28
+# GoMusic 26.12.29
 
-**只做一件事：让 App 能打开。** versionCode 232 / versionName `26.12.28`。
+versionCode 233 / versionName `26.12.29`。**这一版只根据你贴的真实网络日志改，不再猜。**
 
-## 先说清楚前两版为什么没修好
+## 先说一个好消息
 
-26.12.26 加入开发者日志后开始闪退。26.12.27 我判断是「启动期初始化环」，做了 `NmLog` no-op、惰性拦截器、runCatching 兜底、崩溃自愈 —— **结果依旧闪退**。
-
-复查后真正的问题是：26.12.27 的 `devLogged()` 写成了
-
-```kotlin
-addInterceptor { chain ->
-    runCatching { DevLog.isOn() }
-    if (on) DevLog.log(chain) else chain.proceed(...)
-}
-```
-
-这个 lambda 的**字节码里带着 `DevLog` 类型引用**。构造 `object Http`（启动必经）时 ART 就要链接/验证 `DevLog` 类；`ExceptionInInitializerError` / `VerifyError` 是 **Error**，而且发生在 lambda 类被加载的那一刻，在 `runCatching { ... }` **执行之外** —— 所以 26.12.27 的所有兜底根本拦不住。
-
-前两版都是在**没有真实崩溃栈**的情况下盲改日志初始化路径，这是没修好的原因。
-
-## 这版做了什么
-
-### 1. 编译期隔离（核心）
-
-新增 `LogHook.kt`：纯 Kotlin 间接层，只依赖 okhttp 的 `Interceptor`，**不引用 DevLog、不引用任何 Android Q+ API、无任何静态初始化**。
-
-```kotlin
-object LogHook {
-    interface Sink { fun note(s: String); fun intercept(chain): Response }
-    @Volatile var sink: Sink? = null
-}
-```
-
-`devLogged()` 现在只认 `LogHook.sink`，默认 `null` 时直接 `chain.proceed()`。全项目默认启动链路（`object Http` 构造、`MainViewModel.init`、`MainActivity.onCreate`、`NmLog`、8 个 OkHttpClient、`PlaybackService`、`WebViewUi`、设置页）的**代码里已无 `DevLog` 类型引用** —— 默认状态整个 `DevLog` 类不会被加载。
-
-`DevLog` 只在用户**主动打开设置里的日志开关**时被挂到 `LogHook.sink`；若开关是上次持久化的，则推迟到 `onResume`（App 已完成首帧、活到前台）由 `resumeDevLog()` 挂接，整段 `runCatching(Throwable)`，Error 也吞掉，不会再变成「打开瞬间闪退」。
-
-### 2. 启动期全兜底
-
-`MainActivity.onCreate` 删掉 26.12.26 引入的 `NmLog.init` / `CrashHandler.install` 调用；`ImageCache.init`、`BootCrash.install`、权限申请、`handleLink` / `playExternalAudio`、`onResume` 的每一项、`MainViewModel.init` 的 `Netease.cookie` / `L10n.choose` / `InsertLib.ensure` / `refreshDevLogInfo` 全部独立 `runCatching`。任何一项失败都只丢该功能，不带崩进程。
-
-`NmLog` 改为全部转发 `LogHook`，关闭时只有一次 volatile 读，零字符串拼接、零 DevLog 引用。
-
-### 3. 崩溃落盘（终止盲猜）
-
-新增 `BootCrash.kt`：**纯 java.io + `getExternalFilesDir`（App 私有外部目录，不需要任何存储权限）**，不碰 MediaStore、不碰 DevLog、不碰 kotlinx，4 层 `catch (Throwable)`，并保留系统默认异常处理器。任何未捕获异常（含 Error）都会写：
+你贴的堆栈里有这一行：
 
 ```
-/sdcard/Android/data/de.myocd.gomusic/files/crash/last_crash.txt
+at de.myocd.gomusic.DevLog.log(DevLog.kt:397)
+at de.myocd.gomusic.DevLog$Sink.intercept(DevLog.kt:138)
 ```
 
-取回命令：
+说明 **26.12.28 已经能正常启动、日志开关能开、拦截器在工作**——「打开瞬间闪退」这次确实好了。这条日志是播放时发的，不是启动崩溃。
 
-```bash
-adb shell cat /sdcard/Android/data/de.myocd.gomusic/files/crash/last_crash.txt
+## 这条日志说了什么
+
+```
+GET /song/url/match?id=64465&unblock=true&randomCNIP=true&cookie=...&timestamp=...
+<<< ERROR  java.net.SocketTimeoutException: timeout
+<<< 耗时 3710 ms
 ```
 
-文件管理器找不到时，也可以 `adb shell run-as de.myocd.gomusic cat files/crash/last_crash.txt`（私有目录无需 root）。
+`/song/url/match` 是**解灰兜底最后一步**：只有 `/song/url/v1` 全部音质档位都没拿到地址，才会走到它。所以这条日志真正在说：
 
-## 保留
+1. 这首歌（64465）的 v1 全档位未命中 —— 这是「在线歌曲播不了」的上游原因；
+2. 最后一步 match 解灰要带登录 cookie 去匹配第三方音源、服务端还要二次回源，**天然比 v1 慢**；
+3. 但它复用了取地址专用的 `urlClient`，`callTimeout = 4s` —— 于是 3710ms 必然超时，兜底等于永远失败。再叠加 `resolveAudioUrl` 的 6 秒总截止，后面的逐档降档、游客 cookie 重试也常被提前砍掉。
 
-26.12.26 的「我的」页连点五次开启、设置里管理/关闭/清空、单文件不限大小不轮转、全部 URL / Query 参数 / 请求头 / 请求体 / 耗时 / 响应头 / 响应正文全文、9 个客户端覆盖、播放器媒体 URL 与 WebView 资源 URL 全部保留。26.12.27 的崩溃自愈保留。26.12.25 及更早改动同样保留。
+## 改了什么
 
-唯一行为差异：持久化的日志开关不再在启动瞬间恢复，而是在 App 活到前台后恢复；设置页状态显示改读 `LogHook`（不再加载 DevLog）。
+**① 解灰兜底不再被 4 秒掐死**
+- 新增 `matchClient`：connect 3s / read 10s / call 12s、独立调度池与连接池，只给 `/song/url/match` 用，不和取地址抢连接。
+- 取地址总预算 **6s → 12s**；单次 v1 仍是 4s 短超时，不受影响。
+- match 开始 / 返回但无地址 / 失败三条加进日志，下次一眼能看出卡在哪。
+
+**② 日志里的登录凭据脱敏（重要）**
+
+你把 `MUSIC_U`、`__csrf` 整份 Cookie 贴出来了，而 26.12.28 的日志会把它们明文写进 `Download/gomusic/log/gomusic-network.log`。现在写盘前统一 scrub：
+
+- 覆盖 `cookie=` URL 参数（编码 / 解码两种形态）、Query 参数块、请求头 `Cookie` / `Authorization` / `Set-Cookie`、响应体 JSON 里的 `cookie` / `token` 字段；
+- 值替换成 `[已脱敏 len=257 fp=a13d737b]` —— **保留参数名、个数、长度、顺序和不可逆指纹**，排查该有的信息一个不少，但值不可复原、不能拿去登录；
+- 其余 URL、参数、响应正文**全文照旧保留**，单文件不限大小不轮转也不变。
+
+等效验证跑了 6 组：URL 编码/解码、Query 块、请求头、响应体、普通歌词响应；凭据零残留，非敏感字段原样。
+
+## 两件需要你做的事
+
+**1. 这份 Cookie 已经公开，请让它失效。** 在 App 里退出登录再重新登录（会换掉 `MUSIC_U`）；最稳妥是改一次网易云密码。旧日志文件和这段对话里的那份都当已泄露处理。26.12.29 之后生成的日志不会再有明文凭据，但**之前那份**建议手动删：`Download/gomusic/log/gomusic-network.log`。
+
+**2. 还差一段日志才能定位 v1 为什么全空。** 这条只是最后一步，我需要从
+
+```
+[NOTE] 开始取播放地址 id=64465 起始档位=...
+```
+
+开始、到这条 match 之前的那几段 `/song/url/v1` 请求（尤其是 `<<< RESPONSE` 里的 Status 和 Body `code` / `message` / `data[0].url`）。常见就这么几种：登录态失效返回 301/401、460 cheating 风控、`code:200` 但 `url:null`（歌曲变灰/无版权）、或超长 cookie 被服务端截断。看到响应正文就能直接判，不用再猜。
 
 ## 说明
 
-- 沙盒仍无实机，**这次不敢再说「已验证能打开」** —— 以 CI 编译＋签名校验为准。
-- 装完请先在系统「应用信息」里确认版本号是 **26.12.28**（若仍是 26.12.26/27，说明没覆盖安装成功）。
-- 若 26.12.28 仍闪退，请把 `last_crash.txt` 里 `FATAL` 之后那一段发我 —— 那是真实堆栈，我按栈改，不再猜。
+- 沙盒对 `mapi.myocd.de5.net` 仍 403，**未做实机联网/播放验收**，以 CI 编译＋签名校验为准。
+- 这一版**没有**改动 v1 的请求形态（cookie 仍在 query、`unblock` / `randomCNIP` 仍在）—— 没有证据前不动它，避免把能播的歌也弄坏。
+- 26.12.28 的编译期隔离（LogHook / BootCrash / 启动全兜底）、26.12.27 及更早改动全部保留。

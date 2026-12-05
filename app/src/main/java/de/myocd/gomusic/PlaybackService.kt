@@ -214,11 +214,15 @@ class PlaybackService : MediaSessionService() {
                 if (local != null) {
                     spec.withUri(local)
                 } else if (ins != null) {
-                    val safe = if (ins.first.startsWith("http://"))
-                        "https://" + ins.first.removePrefix("http://") else ins.first
-                    NmLog.note("解析到音源：${ins.second} -> $safe")
-                    PlayCache.noteUrl(safe)
-                    spec.withUri(Uri.parse(safe))
+                    // 26.12.23：直链**原样使用**，不再把 http:// 强行改成 https://。
+                    // playLinks 给的可能是只支持 http 的自建/CDN 源，强升 https 会
+                    // 拿到 403 / 证书错误页甚至 HTML，ExoPlayer 把它当音频解就是
+                    // 持续爆裂的「炸音」。Manifest 已开启 usesCleartextTraffic，
+                    // http 直链可正常播放；Detector 探测用的也正是这个原地址。
+                    val raw = ins.first
+                    NmLog.note("解析到音源：${ins.second} -> $raw")
+                    PlayCache.noteUrl(raw)
+                    spec.withUri(Uri.parse(raw))
                 } else {
                     val nid = neteaseIdOf(ssid)
                     val url = try {
@@ -269,7 +273,10 @@ class PlaybackService : MediaSessionService() {
             .setCache(PlayCache.get(this))
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val dsFactory = ResolvingDataSource.Factory(cached, resolver)
+        // 26.12.23：本地 file/content 音源直接读，不经过 SimpleCache
+        val dsFactory = ResolvingDataSource.Factory(
+            LocalDirectDataSourceFactory(upstream, cached), resolver,
+        )
 
         // 加大缓冲：默认的缓冲量偏小，网络一抖就容易停下来转圈。
         // prioritizeTimeOverSizeThresholds 让它优先凑够时间长度而不是数据量，

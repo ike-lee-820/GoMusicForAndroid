@@ -48,6 +48,8 @@ object InsertLib {
         val artistName: String,
         val albumName: String,
         val cover: String?,
+        /** 26.12.23：按歌名在线查到的标准名/专辑/歌手，作为搜索与详情页匹配别名 */
+        val searchAlias: String = "",
     ) {
         val ssid: String get() = INSERT_PREFIX + id
         fun toSong(): Song = Song(
@@ -86,6 +88,8 @@ object InsertLib {
             Http.json.decodeFromString<Map<String, String>>(namesJson.ifBlank { "{}" })
         }.getOrDefault(emptyMap())
         items = runCatching { parse(raw, names) }.getOrDefault(emptyList())
+        // 26.12.23：重启后同样要把上次在线补全的专辑/歌手 id 与名称还原
+        items = items.map { e -> applyMeta(e, metaOf(names, e.id)) }
         return items
     }
 
@@ -111,6 +115,70 @@ object InsertLib {
         }
         return merged
     }
+
+    // ------------------------------------------------------------ 26.12.23 在线补全
+
+    /** 每首歌的补全结果以 JSON 字符串存在 insertLibNames 的 "s<id>" 键里 */
+    private fun metaOf(names: Map<String, String>, id: String): Map<String, String> =
+        runCatching {
+            Http.json.decodeFromString<Map<String, String>>(names["s$id"].orEmpty())
+        }.getOrDefault(emptyMap())
+
+    private fun applyMeta(e: Entry, m: Map<String, String>): Entry {
+        if (m.isEmpty()) return e
+        val aid = m["albumId"].orEmpty().toLongOrNull()?.takeIf { it > 0 }?.toString().orEmpty()
+        val rid = m["artistId"].orEmpty().toLongOrNull()?.takeIf { it > 0 }?.toString().orEmpty()
+        val hasA = e.albumId.toLongOrNull()?.let { it > 0 } == true
+        val hasR = e.artistId.toLongOrNull()?.let { it > 0 } == true
+        return e.copy(
+            songName = e.songName.ifBlank { m["name"].orEmpty() },
+            // json 里的 "000" / 空 id 一律用在线查到的真实 id 覆盖
+            albumId = if (hasA) e.albumId else aid.ifEmpty { e.albumId },
+            artistId = if (hasR) e.artistId else rid.ifEmpty { e.artistId },
+            albumName = e.albumName.ifBlank { m["album"].orEmpty() },
+            artistName = e.artistName.ifBlank { m["artist"].orEmpty() },
+            cover = e.cover?.takeIf { it.isNotBlank() } ?: m["cover"]?.takeIf { it.isNotBlank() },
+            searchAlias = m["name"].orEmpty(),
+        )
+    }
+
+    /**
+     * 把按歌名查到的在线信息写进名字缓存并返回合并结果。
+     * 同时补 a<albumId> / r<artistId> / c<albumId>，重启后 load() 也能还原。
+     */
+    fun applyOnlineMeta(extra: Map<String, Map<String, String>>): Map<String, String> {
+        if (extra.isEmpty()) return namesFromJson()
+        val merged = namesFromJson().toMutableMap()
+        for ((id, m) in extra) {
+            merged["s$id"] = Http.json.encodeToString(m)
+            val aid = m["albumId"].orEmpty()
+            val rid = m["artistId"].orEmpty()
+            if (aid.toLongOrNull()?.let { it > 0 } == true) {
+                m["album"]?.takeIf { it.isNotBlank() }?.let { merged["a$aid"] = it }
+                m["cover"]?.takeIf { it.isNotBlank() }?.let { merged["c$aid"] = it }
+            }
+            if (rid.toLongOrNull()?.let { it > 0 } == true) {
+                m["artist"]?.takeIf { it.isNotBlank() }?.let { merged["r$rid"] = it }
+            }
+        }
+        loadedNames = Http.json.encodeToString(merged)
+        items = items.map { e -> applyMeta(e, extra[e.id].orEmpty()) }
+        return merged.toMap()
+    }
+
+    /** 是否已有这首歌的在线补全结果 */
+    fun hasOnlineMeta(id: String): Boolean =
+        namesFromJson()["s$id"]?.isNotBlank() == true
+
+    /** 搜索匹配：除标题/歌手/专辑外，也认在线查到的标准歌名 */
+    fun matchesAlias(ssid: String, k: String): Boolean {
+        if (k.isBlank()) return false
+        val e = entry(ssid) ?: return false
+        return e.searchAlias.contains(k, true)
+    }
+
+    /** 按 level 升序（0 最前）给搜索结果排序 */
+    fun allByLevel(): List<Song> = items.sortedBy { it.level }.map { it.toSong() }
 
     // ------------------------------------------------------------ JSON 解析
 

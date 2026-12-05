@@ -71,12 +71,23 @@ fun buildKernelRenderersFactory(
             context: Context,
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean,
-        ): AudioSink = DefaultAudioSink.Builder(context)
-            // 显式打开浮点输出：高位深原样交给系统 AudioTrack
-            .setEnableFloatOutput(true)
-            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf<AudioProcessor>(direct, eq, surround))
-            .build()
+        ): AudioSink {
+            val sink = DefaultAudioSink.Builder(context)
+                // 显式打开浮点输出：高位深原样交给系统 AudioTrack
+                .setEnableFloatOutput(true)
+                // 26.12.23：倍速/变调交给 media3 的 PCM 处理器，不让
+                // AudioTrack 在 float 链上用 PlaybackParams 重采样（设备 DSP
+                // 对 192kHz / 32-bit float 极易产生爆裂噪声）
+                .setEnableAudioTrackPlaybackParams(false)
+                .setAudioProcessors(arrayOf<AudioProcessor>(direct, eq, surround))
+            // 26.12.23：sink 级 offload 也明确关掉（不同 media3 版本有此方法）
+            runCatching {
+                sink.javaClass
+                    .getMethod("setEnableAudioOffload", java.lang.Boolean.TYPE)
+                    .invoke(sink, false)
+            }
+            return sink.build()
+        }
     }
     f.setEnableAudioFloatOutput(true)
     f.setExtensionRendererMode(
@@ -107,7 +118,11 @@ fun disableAudioOffload(builder: ExoPlayer.Builder, renderers: DefaultRenderersF
             "androidx.media3.common.AudioOffloadPreferences",
         )) {
             val c = runCatching { Class.forName(name) }.getOrNull() ?: continue
-            val bc = runCatching { Class.forName("$name\$Builder") }.getOrNull() ?: continue
+            // 26.12.23：不再拼 "$name$Builder" 字符串（不同混淆/版本可能找不到），
+            // 直接从外层类里找 Builder 内部类，命中率更高
+            val bc = c.declaredClasses.firstOrNull { it.simpleName == "Builder" }
+                ?: runCatching { Class.forName("$name\$Builder") }.getOrNull()
+                ?: continue
             val disabled = runCatching {
                 c.getField("AUDIO_OFFLOAD_MODE_DISABLED").getInt(null)
             }.getOrDefault(0)

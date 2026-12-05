@@ -363,9 +363,9 @@ private fun AppleArtistBody(
     var menu by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
     var showCover by remember { mutableStateOf(false) }
-    // 26.12.16：顶部「概览 / 所有歌曲 / 所有专辑」切换按钮已删除。
-    // 0 = 概览（原样），1 / 2 = 从热歌区 / 专辑区下方的文字入口进入的全量列表。
-    var fullView by remember { mutableStateOf(0) }
+    // 26.12.23：0 = 概览，1 / 2 = 全量列表。状态放在 VM 里并按详情页保存，
+    // 进出专辑详情后仍回到原来那个列表，不会被局部 remember 丢掉。
+    val fullView = vm.currentNmFullView
     // 只有网易云歌手详情页才有后续页可翻；本地歌手页本来就是全量
     val canPage = artistId > 0L &&
         vm.nmPage?.nmId == artistId && vm.nmPage?.nmKind == "artist"
@@ -462,7 +462,7 @@ private fun AppleArtistBody(
                             "查看所有歌曲 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                                .clickable { fullView = 1 },
+                                .clickable { vm.setNmPageFullView(1) },
                         )
                     }
                 }
@@ -490,7 +490,7 @@ private fun AppleArtistBody(
                             "查看所有专辑 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                                .clickable { fullView = 2 },
+                                .clickable { vm.setNmPageFullView(2) },
                         )
                     }
                 }
@@ -531,7 +531,7 @@ private fun AppleArtistBody(
             ArtistFullListPager(
                 vm = vm, mode = fullView, songs = songs, albums = albums,
                 onAlbum = onAlbum, canPage = canPage,
-                onBack = { fullView = 0 },
+                onBack = { vm.setNmPageFullView(0) },
             )
         }
     }
@@ -561,6 +561,8 @@ private fun ArtistFullListPager(
     onBack: () -> Unit,
 ) {
     val go = LocalGo.current
+    // 26.12.23：处于全量列表时，系统返回先退回概览而不是直接退出歌手页
+    androidx.activity.compose.BackHandler(enabled = true) { onBack() }
     val listState = rememberLazyListState()
     val count = if (mode == 1) songs.size else albums.size
     val hasMore = if (mode == 1) vm.nmPageSongsHasMore else vm.nmPageAlbumsHasMore

@@ -417,6 +417,29 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var nmPageAlbums by mutableStateOf<List<Group>>(emptyList()); private set
     var nmPageAlbumsLoading by mutableStateOf(false); private set
     /** 歌手页当前分栏：0 歌曲 1 专辑 */
+    /**
+     * 26.12.23：歌手页「查看所有歌曲 / 所有专辑」的视图状态。
+     * 以前是 AppleArtistBody 内部的 remember，push 专辑页再返回会丢失，
+     * 于是「在专辑详情内退出」只退到歌手页概览；而且处于全量列表时按
+     * 系统返回会直接把整个歌手页 pop 掉。现在按「kind/id」持久保存，
+     * 返回时自动恢复到进入专辑前的那个列表。
+     */
+    var nmPageFullView by mutableStateOf<Map<String, Int>>(emptyMap()); private set
+
+    val currentNmFullView: Int get() =
+        nmPage?.let { nmPageFullView["${it.nmKind}/${it.nmId}"] ?: 0 } ?: 0
+
+    fun setNmPageFullView(v: Int) {
+        val k = nmPage?.let { "${it.nmKind}/${it.nmId}" } ?: return
+        nmPageFullView = if (v == 0) nmPageFullView - k else nmPageFullView + (k to v)
+    }
+
+    /** 统一返回：全量列表先退回概览，再才 pop 页面 */
+    fun popPage() {
+        if (currentNmFullView != 0) { setNmPageFullView(0); return }
+        if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+    }
+
     var nmPageTab by mutableIntStateOf(0); private set
     /** 分页偏移与「还有下一页」 */
     private var nmPageSongOffset = 0
@@ -1287,8 +1310,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 insertBusy = false
                 return@launch
             }
-            // 索引只给了 albumId / artistId 时按 id 补名字与封面
-            val extra = resolveInsertNames(entries)
+            // 26.12.23：拿到 json 后**逐首**按歌名在线查专辑编号/专辑名/
+            // 歌手编号/歌手名/标准歌名，写回索引缓存。这样即使 json 里
+            // albumId/artistId 是 "000" 或缺失，搜索与详情页也能按真实 id 插入。
+            val meta = resolveInsertMeta(entries)
+            if (meta.isNotEmpty()) {
+                prefs.insertLibNames = Http.json.encodeToString(InsertLib.applyOnlineMeta(meta))
+            }
+            // 再按（补全后的）albumId / artistId 补名字与封面
+            val extra = resolveInsertNames(InsertLib.entries())
             if (extra.isNotEmpty()) {
                 val merged = InsertLib.applyNames(extra)
                 prefs.insertLibNames = Http.json.encodeToString(merged)
@@ -1368,6 +1398,52 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val ins = songs.filter { InsertLib.isInsert(it.ssid) }
         if (ins.isEmpty() || ins.size != songs.size) return nmLevelLabel(lv)
         return insertLevelLabel(ins.first().ssid, lv, compact = false)
+    }
+
+    /**
+     * 26.12.23：获得 index.json 后，对**每一首**插入歌曲用歌名（+已有歌手名）
+     * 在线查询，拿到真实 albumId / artistId / 专辑名 / 歌手名 / 标准歌名 / 封面。
+     * 分批并发（每批 6 首），已查过的不再请求；结果持久化在 insertLibNames，
+     * 重启与离线都不重查。查询失败不影响歌曲进入曲库，只是那首用 json 原值。
+     */
+    private suspend fun resolveInsertMeta(
+        entries: List<InsertLib.Entry>,
+    ): Map<String, Map<String, String>> = withContext(Dispatchers.IO) {
+        if (offline) return@withContext emptyMap()
+        val todo = entries.filter { !InsertLib.hasOnlineMeta(it.id) }
+        if (todo.isEmpty()) return@withContext emptyMap()
+        val out = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+        for (batch in todo.chunked(6)) {
+            coroutineScope {
+                batch.map { e -> async<Unit> {
+                    val kw = listOf(e.songName, e.artistName)
+                        .filter { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
+                        .joinToString(" ")
+                        .ifBlank { e.songName }
+                    if (kw.isBlank()) return@async
+                    val list = runCatching {
+                        Netease.searchSongs(kw, 8, 0, enrichResult = false)
+                    }.getOrDefault(emptyList())
+                    val hit = list.firstOrNull { t ->
+                        t.title.equals(e.songName, true) ||
+                            t.title.contains(e.songName, true) ||
+                            e.songName.contains(t.title, true)
+                    } ?: list.firstOrNull() ?: return@async
+                    val m = buildMap {
+                        hit.title.takeIf { it.isNotBlank() }?.let { put("name", it) }
+                        if (hit.nmAlbumId > 0) put("albumId", hit.nmAlbumId.toString())
+                        if (hit.nmArtistId > 0) put("artistId", hit.nmArtistId.toString())
+                        hit.album.takeIf { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
+                            ?.let { put("album", it) }
+                        hit.artist.takeIf { it.isNotBlank() && it != LocalLibrary.UNKNOWN }
+                            ?.let { put("artist", it) }
+                        hit.coverUrl?.takeIf { it.isNotBlank() }?.let { put("cover", it) }
+                    }
+                    if (m.isNotEmpty()) out[e.id] = m
+                } }.awaitAll()
+            }
+        }
+        out.toMap()
     }
 
     /** 按 albumId / artistId 补出名字与封面，只补缺失的、最多各 20 个 */
@@ -1842,7 +1918,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** [push] = false 时只更新内容，不往栈里加页面（返回上层时用） */
     private fun openNmGroup(g: Group, push: Boolean) {
-        if (push) stack.add(Screen.NmSongs(g.nmKind, g.nmId, g.title, g.cover, g.artist))
+        if (push) {
+            val cur = stack.lastOrNull()
+            val same = cur is Screen.NmSongs && cur.kind == g.nmKind && cur.id == g.nmId
+            if (!same) {
+                stack.add(Screen.NmSongs(g.nmKind, g.nmId, g.title, g.cover, g.artist))
+                // 只重置刚打开的这一页，不动别的详情页的列表状态：
+                // 从歌手页点专辑再返回时，歌手页仍停在「所有专辑」
+                nmPageFullView = nmPageFullView - "${g.nmKind}/${g.nmId}"
+            }
+        }
         nmPage = g
         nmPageSongs = emptyList()
         nmPageAlbums = emptyList()
@@ -3667,15 +3752,16 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 本机曲库匹配：直接遍历列表，不再走 derivedStateOf 的 associateBy 建全量 Map */
     private fun localMatch(k: String): List<Song> {
+        // 26.12.23：搜歌名 / 歌手名 / 专辑名 / 在线标准名都能命中插入歌曲
         val match: (Song) -> Boolean = {
             it.title.contains(k, true) || it.artist.contains(k, true) ||
-                it.album.contains(k, true)
+                it.album.contains(k, true) || InsertLib.matchesAlias(it.ssid, k)
         }
         val base = songs.asSequence().filter(match).take(20).toList()
-        // 26.12.18：插入曲库的歌一定进搜索结果，哪怕本机曲目已经占满 20 条
         val seen = base.mapTo(HashSet()) { it.ssid }
-        val extra = InsertLib.all().filter(match).filterNot { it.ssid in seen }
-        return base + extra
+        // 插入曲库按 level 升序（0 最前）置于结果最前，且不受本机 20 条截断
+        val extra = InsertLib.allByLevel().filter(match).filterNot { it.ssid in seen }
+        return extra + base
     }
 
     /**

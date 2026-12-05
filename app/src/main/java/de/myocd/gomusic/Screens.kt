@@ -291,8 +291,10 @@ fun MainScreen(vm: MainViewModel) {
         vm.showPlayer = false
         vm.hideLyricBar(false) // 下次进来控制区恢复可见
     }
-    BackHandler(enabled = !vm.showPlayer && vm.stack.isNotEmpty()) {
-        vm.stack.removeAt(vm.stack.lastIndex)
+    BackHandler(enabled = !vm.showPlayer && (vm.stack.isNotEmpty() || vm.currentNmFullView != 0)) {
+        // 26.12.23：先看当前详情页是否停在「查看所有歌曲/专辑」，
+        // 是就退回概览；否则才 pop 页面
+        vm.popPage()
     }
     BackHandler(enabled = vm.showPlayer && vm.playerPage != PLAYER_COVER && !landscape) {
         vm.gotoPlayerPage(PLAYER_COVER)
@@ -1682,7 +1684,7 @@ fun TopBar(vm: MainViewModel, trailing: @Composable () -> Unit = {}) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconBtn(Icons.AutoMirrored.Outlined.ArrowBack, "返回", size = 44.dp) {
-            if (vm.stack.isNotEmpty()) vm.stack.removeAt(vm.stack.lastIndex)
+            vm.popPage()
         }
         Spacer(Modifier.weight(1f))
         trailing()

@@ -1,50 +1,50 @@
-# GoMusic 26.12.22
+# GoMusic 26.12.23
 
-两件事：**资料库真正能扫描本机全部音频**（拿所有文件访问权限、完全扫描所有文件），以及**继续修 24/32bit 直出后仍存在的炸音**。versionCode 226 / versionName `26.12.22`。
+三件事：**详情页退出层级**、**插入曲库按真实 id 与优先级插入**、**继续根治炸音**。versionCode 227 / versionName `26.12.23`。插入曲库仍完全无感（零入口、零提示、静默刷新）。
 
-## ① 资料库为什么一直扫不到歌
+## ① 歌手页 / 专辑详情页退出不合理
 
-两个硬伤叠着：
+`AppleArtistBody` 里「查看所有歌曲 / 查看所有专辑」的 `fullView` 原先是页面内部的 `remember` 状态，两个后果：
 
-1. **Manifest 里根本没有读存储的权限**。没有 `READ_EXTERNAL_STORAGE`（6~12）/ `READ_MEDIA_AUDIO`（13+），`MediaStore.Audio.Media` 查询恒为空，`File` API 也读不到公共目录 —— 四路汇总里最大的一路直接废掉，界面只剩已下载 / 手动导入的几首。
-2. **旧扫描不算「扫描」**：只遍历 Music / Download / Documents / Podcasts / Ringtones / Alarms 这 6 个固定目录，深度上限 6 层、最多 6000 个文件，外置 SD 卡、任意自建目录、深层目录全被漏掉。
+- 处于全量列表时按系统返回，根层 `BackHandler` 直接把整个歌手页 pop 掉 —— 明明只是想退回概览；
+- 从「所有专辑」点进某张专辑详情再返回，局部状态已丢失，只回到**歌手页概览**，也就是你看到的「在专辑详情内退出却退到了歌手页」。
 
-### 权限：拿到「所有文件访问权限」
+现在：
 
-- Manifest 补齐 `READ_EXTERNAL_STORAGE (maxSdk 32)`、`READ_MEDIA_AUDIO`、`MANAGE_EXTERNAL_STORAGE`，并加 `requestLegacyExternalStorage="true"` 兼容 Android 10。
-- 启动就申请音频读权限；进资料库页时，若还没拿到 `MANAGE_EXTERNAL_STORAGE`，**本会话自动跳一次系统「所有文件访问权限」设置页**（只弹一次，已授权不再弹），页面顶部另有一条 30dp 紧凑权限条可随时再点。
-- 从系统设置回来立刻全盘重扫；首次拿到普通读权限、以及回前台发现权限从「无」变「有」，也会自动补一次全盘扫描 —— 不会出现「授权了但列表还是空的」。
-- 新增 `StorageAccess.kt` 统一判定，权限文案已登记 7 语言词典，可实时切换。
+- `fullView` 提升到 `MainViewModel`，按 `kind/id` 存在 `nmPageFullView: Map<String, Int>`，每个详情页各记各的；
+- `TopBar` 返回按钮与根层系统返回统一走 `popPage()`：**当前页停在「所有歌曲/专辑」时先退回概览**，再按一次才 pop 页面；全量列表内部另注册一条更高优先级的 `BackHandler` 保证这点；
+- `openNmGroup` 打开新详情页时只重置**这一页**的视图、不动其它页，且同 `kind/id` 不再重复压栈。所以从「所有专辑」→ 专辑详情 → 返回，会回到原来的「所有专辑」列表而不是概览。
 
-### 完全扫描所有文件
+## ② 插入曲库：先查全信息，再按优先级插入
 
-- 扫描根改为：`/storage/emulated/0`、`/sdcard`、**`/storage` 下每一个卷**（外置 SD 卡通常是 `/storage/XXXX-XXXX`）、`getExternalFilesDirs()` 的全部卷、App 私有内外目录。不再有「6 个公共目录」白名单。
-- 自己写逐目录递归，**取消 6 层深度与 6000 文件上限**；只保留 40 万条目 / 64 层的病态保护（软链环、百万级垃圾目录），正常设备完全达不到，不截断音频数量。每个目录单独 `try/catch`，某一卷没权限不影响其它卷。
-- **七种格式全部识别**：MP3、WMA、WAV、APE、FLAC、OGG、AAC（大小写扩展名都可），另兼容 m4a / opus / aiff / dsf / wv / tta / mp2 / mka 等常见容器。
-- 元信息四层兜底：容器标签（`SongTags.read`）→ 系统解析（`LocalAudio.songOf` / MediaMetadataRetriever）→ **直接路径 `setDataSource(file.absolutePath)`**（`file://` Uri 在部分 ROM 过不了解码器，WMA / APE / AAC / OGG 也常解不出内嵌标签）→ 文件名。封面同源，空值归「未知」。直接路径兜底只在容器标签 / 系统解析都缺失时才跑，不给上千首歌各开三次解码。
-- 缓存策略保持 26.12.9：启动先读缓存立刻出列表，再全量扫描一次写 `library_cache_v1.json`；之后运行期间不自动重扫，只有手动「重新扫描」、下载完成、手动导入三种增量。删除 / 隐藏集合、批量加入歌单 / 播放列表 / 新建歌单全部不变。
+之前只在 json 给了合法 `albumId`/`artistId` 时按 id 补名字，而示例里的 `"000"` 解析成 0，`forAlbum(0)` / `forArtist(0)` 直接返回空 —— 详情页自然「没有插入」；搜索也只匹配 songName，搜歌手/专辑名搜不到。
 
-## ② 炸音：不降幅、不降位深的第三条路
+现在拿到 index.json 后，对**每一首**插入歌曲做在线补全：
 
-26.12.20 的 `PcmGuard` 把 float/24/32bit 统一限幅转 16-bit（你要求不能这样），26.12.21 删掉闸门直出后又仍然炸音。这版不动任何有效样本，只清链路：
+- 用 `songName`（+ 已有歌手名）走 `/cloudsearch` 单曲搜索，取最匹配的在线歌曲，读出 **albumId、artistId、专辑名、歌手名、标准歌名、封面**；
+- 结果以 `s<id>` 键写进 `insertLibNames` 持久化，`load()` 在重启 / 离线时自动还原；同时补 `a<albumId>` / `r<artistId>` / `c<albumId>` 键；
+- `"000"`、空字符串、缺失的 id 一律用查到的真实 id 覆盖；`artistName` / `albumName` / `cover` 同样按在线结果补齐；
+- 分批 6 首并发，已查过的不再请求，全程静默，查询失败只影响那一首的元数据、不影响歌曲进曲库。
 
-- 新增 **`PcmDirectAudioProcessor`** 挂在音效链最前：
-  - 32-bit float：**输出仍是 `ENCODING_PCM_FLOAT`**，位深、采样率、声道、每个有效样本的数值一个 bit 都不改 —— 包括超过 0 dBFS 的样本（1.7 / -2.3 原样保留）。只把 `NaN` / `±Infinity` 替换成 0，这些不是音频样本，写进 AudioTrack 会变成不确定的爆裂噪声。
-  - 24 / 32-bit 整型：字节原样复制，不做任何位深转换。
-  - 16-bit：返回 `NOT_SET` 旁路，均衡器与 3D 环绕照常工作。
-  - 输出格式与输入**完全一致**，让 `DefaultAudioSink` 不再走内部那条 float→16bit 且**不 clamp** 的转换（超 0 dBFS 样本整数溢出 wrap，就是爆裂声的来源）。
-- `buildAudioSink` 显式 `setEnableFloatOutput(true)`，不让设备偷偷把高位深降成整型。
-- **禁用 audio offload**：offload 把 PCM 直接交给设备 DSP，对 192 kHz / 32-bit float 这类非标准规格支持极差，是「高位深一播就炸」最常见的来源。不同 media3 版本暴露的开关不同，用反射探测 `setEnableAudioOffload(false)` 与 `setAudioOffloadPreferences(AUDIO_OFFLOAD_MODE_DISABLED)` 两条候选，命中即用，编译期零依赖；普通音质走非 offload 路径没有损失。
-- 96 MiB 高码率缓冲（20s/90s/5s/10s）保留，12.3 Mbps 源约 66 秒余量，不再因带宽估计偏低反复 underrun。
+插入时机与顺序：
 
-网易云音质标签、插入曲库的无感探测与全部早期改动一律不动。
+- **搜索**：插入歌曲按 `level` 升序（0 最前）置于结果**最前**，且不受本机结果取 20 条截断；搜歌名、歌手名、专辑名、在线查到的标准名都能命中；
+- **专辑详情页 / 歌手详情页**：首次加载与缓存命中都执行 `InsertLib.merge(kind, id, base)`，按真实 id 匹配、按 level 升序接在原有曲目前、置顶去重；缓存里仍只存网易云原始曲目，翻页 offset 不受影响。
+
+## ③ 炸音：这次把数据链路也一起查了
+
+前面几版都在音频输出链上打转，这版补上三个更靠前的根因，且**仍然严格不降幅、不降位深**：
+
+1. **直链不再强升 https**。`playLinks` 可能给只支持 `http://` 的自建 / CDN 源，resolver 以前无条件改成 `https://`，拿到 403 / 证书错误页 / HTML 后被 ExoPlayer 当音频解，就是持续爆裂的「炸音」。现在**原样使用**（Manifest 早已开启 `usesCleartextTraffic`），探测用的也是同一地址。
+2. **确定性关闭 offload 与 AudioTrack 重采样**。`DefaultAudioSink.Builder` 上反射 `setEnableAudioOffload(false)`；`disableAudioOffload` 改用 `declaredClasses` 找 `Builder`（原来拼 `$Builder` 字符串可能找不到）；`setEnableAudioTrackPlaybackParams(false)` 让倍速 / 变调交给 media3 的 PCM 处理器，不让设备 DSP 在 192 kHz float 链上重采样。
+3. **本地大文件不进 SimpleCache**。资料库现在能扫出几百 MB 的 192 kHz / 32-bit float WAV，`CacheDataSource` 边读边往缓存写，seek 或缓存空间不足时数据容易错位。新增 `LocalDirectDataSourceFactory`：`file://` / `content://` 直接读上游，网络直链仍走原缓存，离线播放能力不变。
+4. **采样率钳到设备支持的值**。`PcmDirectAudioProcessor` 读 `AudioTrack.getNativeOutputSampleRate()`，输入采样率超过设备原生值时按整数倍抽帧（每组取第一帧，**不做平均、不做缩放、不对样本做任何运算**），输出采样率同步除以同一倍数 —— 时长、音调、位深、电平、每个有效样本的数值全部不变；普通 44.1/48 kHz 的 `ratio=1`，链路零变化。192000 Hz → 48000 Hz（4×）后 AudioTrack 不再被要求播它不支持的规格，这是「依旧严重炸音」最可能的设备侧根因。超过 0 dBFS 的浮点样本仍原样保留，只把 NaN/±Inf 这类非音频样本置 0。
+5. 96 MiB 高码率缓冲、显式 `setEnableFloatOutput(true)`、链首透明直通全部保留。
 
 ## 说明与取舍
 
-- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。
-- `MANAGE_EXTERNAL_STORAGE` 是系统敏感权限，**必须由用户在系统设置里手动打开**，App 只能引导；Android 11+ 的 `Android/data` 仍受系统限制，个别目录读不到时逐目录容错跳过。
-- WMA / APE 能否**播放**取决于设备是否带对应解码器（media3 不内置这两种 decoder）；扫描、读元信息、分类、加入歌单不受影响，缺解码器的会在播放时报错。
-- 「直出」的边界：App 层完全不碰样本，但 media3 / 系统音频层若因设备不支持 192 kHz 的浮点 AudioTrack 而做重采样，由系统决定，本 App 不主动降位深或削波。若个别设备仍有兼容性问题，请实机反馈具体机型与文件格式。
-- 26.12.21 及更早改动全部保留。
+- 你附的文档解析服务仍报「请求失败」，沙盒直连 `index.json` 返回 **403**，本地 Gradle 分发同样 403 —— 本次**未读取真实索引、未做实机联网 / 画面 / 听感验收**，以 CI 编译＋签名校验为准。在线补全依赖该网易云接口可用且能按歌名搜到；搜不到的歌仍按 json 原值进曲库，只是不能按专辑/歌手详情页插入。
+- 采样率钳制只改采样率，不改位深、不改幅度、不改声道、不改样本值；抽帧是整数倍取帧而非重采样滤波，超高频会有轻微混叠，但相比「完全播不了 / 爆裂」是可用的折中。若设备原生采样率查询返回异常按 48 kHz 兜底。
+- 歌曲 / 专辑 / 歌手名等资料信息仍不翻译；网易云音质标签继续按原样显示；26.12.22 及更早改动全部保留。
 
-等效验证 7 组：Manifest 三项权限与 legacy 声明、权限状态机（引导 / 授权重扫 / 不重复弹 / 前台补扫）、全盘递归模拟（7 格式 + 深层目录 + 外置 SD + 无权限目录 + 非音频过滤）、四层元信息兜底、PCM 直通逐值不变（含 >0 dBFS，仅 NaN/Inf 置 0）、链路配置（浮点输出 / offload / 96MiB）、无感与早期改动未动 + 9 文件括号平衡。
+等效验证 5 组：返回栈状态机（所有专辑 → 专辑详情 → 返回恢复列表 → 再返回回概览 → 再返回退出）、逐首在线补全把 `"000"` 换成真实 id 并按 level 合并 / 四种关键词命中、直链与 offload / PlaybackParams / 本地缓存旁路 / 采样率抽帧时长与样本值不变、无感与早期改动未动、8 个文件括号平衡。

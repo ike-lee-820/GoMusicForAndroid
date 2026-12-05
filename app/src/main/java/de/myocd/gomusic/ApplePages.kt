@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -132,6 +133,7 @@ fun AppleArtistPage(vm: MainViewModel, s: Screen.Artist) {
 /** 网易云专辑 / 歌手详情页同样套用参考图 */
 @Composable
 fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
+    val go = LocalGo.current
     LaunchedEffect(s.kind, s.id) {
         vm.ensureNmPage(s)
         if (s.kind == "artist") {
@@ -144,6 +146,15 @@ fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
     // 26.12.2：只认属于当前 id 的封面，避免上一页的图串到新页面
     val cover = (vm.nmPageCover.takeIf { vm.nmPageCoverFor == s.id } ?: s.cover)
     val songs = vm.nmPageSongs
+    // 26.12.15：首屏歌曲还没回来时给一个明确的加载动画，不再白屏干等。
+    // 歌曲 / 详情 / 专辑 / 简介 / 关注 / 相似歌手已由同一波协程并发发出。
+    if ((s.kind == "artist" || s.kind == "album") &&
+        vm.nmPageLoading && songs.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = go.primary)
+        }
+        return
+    }
     if (s.kind != "artist" && s.kind != "album") {
         // 歌单页不在本次改版范围内，保留原来的列表样式
         NmSongsPage(vm, s)
@@ -346,9 +357,8 @@ private fun AppleArtistBody(
     var menu by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
     var showCover by remember { mutableStateOf(false) }
-    // 26.12.2：热门歌曲默认 20 首，可展开全部
-    var showAllSongs by remember { mutableStateOf(false) }
-    val topSongs = if (showAllSongs) songs else songs.take(20)
+    // 26.12.15：0 概览 / 1 所有歌曲 / 2 所有专辑（可点每张进专辑详情）
+    var view by remember { mutableStateOf(0) }
     val followed = artistId > 0L && artistId in vm.artistFollowed
 
     Column(Modifier.fillMaxSize()) {
@@ -376,7 +386,9 @@ private fun AppleArtistBody(
                 }
             }
         })
+        ArtistViewTabs(view, songs.size, albums.size) { view = it }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            if (view == 0) {
             item {
                 Box(
                     Modifier.fillMaxWidth().height(280.dp)
@@ -423,26 +435,27 @@ private fun AppleArtistBody(
                     }
                 }
             }
-            // Top Songs
+            // Top Songs（概览仍只显示 20 首，全部移到「所有歌曲」视图）
             if (songs.isNotEmpty()) {
                 item { AppleSectionTitle("热门歌曲") }
-                itemsIndexed(topSongs, key = { _, s -> "top${s.ssid}" }) { i, song ->
+                itemsIndexed(songs.take(20), key = { _, s -> "top${s.ssid}" }) { i, song ->
                     AppleNumberedSong(vm, i + 1, song, songs)
                 }
                 if (songs.size > 20) {
                     item {
                         Txt(
-                            if (showAllSongs) "收起" else "显示全部 ${songs.size} 首",
+                            "查看所有 ${songs.size} 首歌曲 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                                .clickable { showAllSongs = !showAllSongs },
+                                .clickable { view = 1 },
                         )
                     }
                 }
             }
-            // Essential Albums / Albums
+            // 26.12.15：原来重复的「专辑」LazyRow 删除，只留一个专辑区，
+            // 标题带「查看全部」进入所有专辑视图；点单张封面直接进专辑详情。
             if (albums.isNotEmpty()) {
-                item { AppleSectionTitle("精选专辑") }
+                item { AppleSectionTitle("专辑 · ${albums.size} 张") }
                 item {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -457,20 +470,15 @@ private fun AppleArtistBody(
                         }
                     }
                 }
-                item { AppleSectionTitle("专辑") }
+            }
+            if (albums.size > 10) {
                 item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        items(albums.take(12), key = { "al${it.nmId}${it.title}" }) { g ->
-                            Column(Modifier.width(126.dp).clickable { onAlbum(g) }) {
-                                Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
-                                Spacer(Modifier.height(6.dp))
-                                Txt(g.title, 12, maxLines = 1)
-                            }
-                        }
-                    }
+                    Txt(
+                        "查看所有 ${albums.size} 张专辑 ›",
+                        13, color = go.primary, weight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                            .clickable { view = 2 },
+                    )
                 }
             }
             // 关于
@@ -505,6 +513,31 @@ private fun AppleArtistBody(
                     }
                 }
             }
+            } else if (view == 1) {
+                // 26.12.15：所有歌曲列表（不再只 20 首）
+                item { AppleSectionTitle("所有歌曲 · ${songs.size} 首") }
+                itemsIndexed(songs, key = { _, x -> "all${x.ssid}" }) { i, song ->
+                    AppleNumberedSong(vm, i + 1, song, songs)
+                }
+            } else {
+                // 26.12.15：所有专辑列表，两列网格，点任意一张进专辑详情
+                item { AppleSectionTitle("所有专辑 · ${albums.size} 张") }
+                items(albums.chunked(2), key = { r -> r.joinToString { it.title } }) { row ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        row.forEach { g ->
+                            Column(Modifier.weight(1f).clickable { onAlbum(g) }) {
+                                Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
+                                Spacer(Modifier.height(6.dp))
+                                Txt(g.title, 13, maxLines = 1)
+                            }
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
         }
     }
     if (showIntro) {
@@ -512,6 +545,26 @@ private fun AppleArtistBody(
     }
     if (showCover) {
         CoverViewer(cover, name, vm) { showCover = false }
+    }
+}
+
+/** 26.12.15：歌手页三视图切换（概览 / 所有歌曲 / 所有专辑） */
+@Composable
+private fun ArtistViewTabs(view: Int, songCount: Int, albumCount: Int, onView: (Int) -> Unit) {
+    val go = LocalGo.current
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        listOf("概览", "所有歌曲 $songCount", "所有专辑 $albumCount").forEachIndexed { i, t ->
+            val sel = view == i
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(if (sel) go.primary else go.surfaceHi)
+                    .clickable { onView(i) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) { Txt(t, 12, color = if (sel) Color(0xFF1A1A1A) else go.muted) }
+        }
     }
 }
 

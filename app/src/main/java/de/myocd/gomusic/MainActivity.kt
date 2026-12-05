@@ -122,6 +122,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // 26.12.15：每次进入 / 回到前台都和网易云做一次全量强同步
+        // （云端没有的本地歌单新建上传、本地没有的云端歌单下载、两边都有的合并）。
+        vm.onAppForeground()
+    }
+
     override fun onResume() {
         super.onResume()
         // 从系统电池优化设置页返回后，重新读一次白名单状态

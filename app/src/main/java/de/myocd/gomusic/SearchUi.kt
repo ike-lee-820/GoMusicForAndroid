@@ -47,8 +47,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import android.content.res.Configuration
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -78,7 +80,17 @@ fun SearchPage(vm: MainViewModel) {
     BoxWithConstraints(
         Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 20.dp),
     ) {
-        val land = maxWidth > maxHeight * 1.15f
+        // 26.12.15：平板上 IME 弹出时 adjustResize 会缩小窗口，maxHeight 随之
+        // 变小；以前用 `maxWidth > maxHeight * 1.15f` 判横屏，键盘一起身 land
+        // 立刻翻转，header() 从「双栏侧列」被移到「单栏顶列」——BasicTextField
+        // 节点销毁重建，IME 收到变化的 EditorInfo / restartInput 直接闪退
+        // （应用进程还在）。改用 configuration 判定：软键盘不改 orientation 与
+        // screenWidth/HeightDp，布局树在键盘弹出时保持稳定。
+        val cfg = LocalConfiguration.current
+        val land = remember(cfg.orientation, cfg.screenWidthDp, cfg.screenHeightDp) {
+            cfg.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+                cfg.screenWidthDp > cfg.screenHeightDp * 1.15f
+        }
         val sideWidth = minOf(320.dp, maxWidth * 0.34f)
 
         val header: @Composable ColumnScope.() -> Unit = {

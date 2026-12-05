@@ -1247,8 +1247,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             showNmLogin = true
         } else {
             refreshNmAccount()
-            autoSyncDone = false
-            autoSyncNmPlaylists()
+            lastAutoSyncAt = 0L
+            autoSyncNmPlaylists(forceNow = true)
         }
     }
 
@@ -1269,8 +1269,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         homeLoaded = false
         showNmLogin = false
         // 26.11.66：启动时若还没登录，那次自动同步没跑；登录成功后立刻补一次
-        autoSyncDone = false
-        autoSyncNmPlaylists()
+        lastAutoSyncAt = 0L
+        autoSyncNmPlaylists(forceNow = true)
         viewModelScope.launch(Dispatchers.IO) {
             val n = name?.takeIf { it.isNotBlank() }
                 ?: runCatching { Netease.accountName() }.getOrNull()
@@ -1675,6 +1675,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             // 26.12.2：歌曲 / 头像 / 专辑列表三个请求并行，不再等歌曲回来才发后两个
+            // 26.12.15：首屏全部请求同一波并发 —— 歌曲 / 歌手详情 / 专辑列表 /
+            // 专辑所属歌手（以前这个要等 bundle 回来才另起协程，白等一轮 RTT）。
+            // 歌手页的简介 / 关注 / 相似歌手由同页 LaunchedEffect 同时启动的
+            // loadArtistPage 并发发出，专辑页简介同理，互不串行等待。
+            var subOut: String? = null
             val bundle: Triple<List<Song>, Group?, List<Group>?> =
                 withContext(Dispatchers.IO) {
                     coroutineScope {
@@ -1691,9 +1696,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                                 runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, 0) }
                                     .getOrDefault(emptyList())
                             } else null
+                        val subArtist: kotlinx.coroutines.Deferred<String?>? =
+                            if (kind == "album" && nmPageSubtitle.isBlank()) async {
+                                runCatching { Netease.albumArtist(id) }.getOrNull()
+                            } else null
+                        subOut = subArtist?.await()
                         Triple(songs.await(), detail?.await(), albums?.await())
                     }
                 }
+            // 回到主线程再写 Compose state，避免 IO 线程直接改快照状态
+            if (nmPageSubtitle.isBlank() && !subOut.isNullOrBlank())
+                nmPageSubtitle = subOut
             val l = bundle.first
             keepNetease(l)
             nmPageSongs = l
@@ -1702,14 +1715,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             nmPageLoading = false
             if (kind != "artist") {
                 nmPageCache[ck] = l to emptyList()
-                if (kind == "album" && nmPageSubtitle.isBlank()) {
-                    launch {
-                        val a = withContext(Dispatchers.IO) {
-                            runCatching { Netease.albumArtist(id) }.getOrNull()
-                        }
-                        if (!a.isNullOrBlank()) nmPageSubtitle = a
-                    }
-                }
+                // 26.12.15：专辑所属歌手已在第一波并发里补好，不再另起一轮请求
             } else {
                 val d = bundle.second
                 if (d?.cover != null && nmPageCoverFor == id) nmPageCover = d.cover
@@ -2285,6 +2291,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             l.map { it.ssid }.distinct(),
         )
         savePl(playlists + p)
+        // 26.12.15：资料库新建的歌单也要在云端建出来（dev: 且无在线 id 的歌不参与）
+        uploadLocalPlaylist(p.id)
         libraryClearSelection()
         toast("已新建歌单「${p.name}」，共 ${p.songs.size} 首")
         return true
@@ -3498,7 +3506,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 Netease.searchAllStream(k) { songs, albums, artists ->
                     if (seq != searchSeq) return@searchAllStream
                     val cur = aggregate
-                        ?: Netease.Aggregate(local, emptyList(), emptyList())
+                        ?: Netease.Aggregate(local, emptyList(), emptyList(),
+                            playlists = emptyList())
                     val newSongs = if (songs != null) {
                         (local + songs).distinctBy { it.ssid }
                     } else cur.songs
@@ -3510,7 +3519,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         if (newAlbums.isEmpty()) newAlbums = fallbackAlbums
                         if (newArtists.isEmpty()) newArtists = fallbackArtists
                     }
-                    aggregate = Netease.Aggregate(newSongs, newAlbums, newArtists)
+                    // 26.12.15：以前这里用 3 参构造重建，把已经回来的歌单结果
+                    // 直接抹成 emptyList —— 歌单那一路明明搜到了却永远显示空。
+                    aggregate = Netease.Aggregate(
+                        newSongs, newAlbums, newArtists, cur.playlists)
                     // 26.11.66：歌曲一路回来就后台补封面，不占首屏、不串行等详情。
                     // /search 的 al.picUrl 经常为空，enrichResult=false 时更是整批没图，
                     // 这才是「最佳匹配和后续结果都不显示图片」的根因。
@@ -3586,7 +3598,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (!g.cover.isNullOrBlank()) g
                 else artistCovers[g.title]?.cover?.let { g.copy(cover = it) } ?: g
             }
-            aggregate = Netease.Aggregate(songs, albums, artists)
+            // 26.12.15：补封面时同样要保住歌单结果
+            aggregate = Netease.Aggregate(songs, albums, artists, cur.playlists)
             putAggregateCache(k, aggregate!!)
         }
     }
@@ -4411,11 +4424,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 把一个本地 ssid 尽量解析成网易云歌曲 id：本地歌按歌名+歌手搜索映射 */
     private fun resolveUploadId(ssid: String, index: Map<String, Song>): Long {
-        // 26.11.101：资料库扫描出的设备音频（dev:）一律不上传云端歌单
-        if (LocalAudio.isDevice(ssid)) return 0L
+        val song = index[ssid]
+        // 26.12.15：「只有本地资料库歌曲、且没有在线 id」才不参与线上同步。
+        // dev: 歌曲若已按歌名+歌手补到网易云 id（Song.nmId / localMeta），
+        // 仍然可以上传；完全查不到 id 的纯本地文件一律跳过，不拿去云端对账。
+        if (LocalAudio.isDevice(ssid)) {
+            val online = song?.nmId?.takeIf { it > 0L }
+                ?: runCatching { LocalLib.localMeta(app, ssid)?.nmId?.takeIf { it > 0L } }.getOrNull()
+                ?: 0L
+            return online
+        }
         neteaseIdOf(ssid)?.let { if (it > 0L) return it }
+        // 下载 / 导入但 ssid 不是 nm_ 前缀的歌，文件标签里往往带着真实 nmId
+        song?.nmId?.takeIf { it > 0L }?.let { return it }
         uploadIdCache[ssid]?.let { return it }
-        val s = index[ssid] ?: return 0L
+        val s = song ?: return 0L
         val id = runCatching { Netease.resolveSongId(s.title, s.artist) }.getOrDefault(0L)
         if (id > 0L) uploadIdCache[ssid] = id
         return id
@@ -4438,7 +4461,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 同步状态：true 表示正在同步，界面上给个转圈 */
     var nmSyncing by mutableStateOf(false); private set
-    private var autoSyncDone = false
+    /** 26.12.15：不再「一次会话只跑一次」，改为按时间节流；每次回到前台
+     * 由 [onAppForeground] 强制重跑一次全量强同步（30s 内不重复）。 */
+    private var lastAutoSyncAt = 0L
+    private var lastForegroundAt = 0L
     /** 26.11.91：同步进行中又点了「强制全部同步」→ 排队再跑一次，不再直接丢弃 */
     private var pendingForceSync = false
 
@@ -4450,12 +4476,28 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun canSyncCloud(): Boolean = nmOn && prefs.nmCookie.isNotBlank()
 
-    /** 进入应用时静默同步一次；手动按钮仍走 syncNmPlaylists() */
-    private fun autoSyncNmPlaylists() {
-        if (!canSyncCloud() || autoSyncDone) return
-        autoSyncDone = true
+    /** 进入应用时静默强同步；手动按钮仍走 syncNmPlaylists() */
+    private fun autoSyncNmPlaylists(forceNow: Boolean = false) {
+        if (!canSyncCloud() || nmSyncing) return
+        val now = System.currentTimeMillis()
+        if (!forceNow && now - lastAutoSyncAt < 30_000L) return
+        lastAutoSyncAt = now
         // 26.11.91：静默同步也走强制全量，指纹不再拦住本地改动
         syncNmPlaylists(quiet = true, force = true)
+    }
+
+    /**
+     * 26.12.15：每次「进入 app / 回到前台」都和网易云强同步一次。
+     * 云端没有的本地歌单新建并上传、云端有而本地没有的下载到本地、
+     * 两边都有的曲目取并集后上传并写回本地。30s 节流避免权限弹窗 /
+     * 设置页来回切换时反复打全量请求。
+     */
+    fun onAppForeground() {
+        if (!canSyncCloud() || offline) return
+        val now = System.currentTimeMillis()
+        if (now - lastForegroundAt < 30_000L) return
+        lastForegroundAt = now
+        autoSyncNmPlaylists(forceNow = true)
     }
 
     /**
@@ -4856,7 +4898,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         savePl(playlists.map { q ->
             if (q.id == id) q.copy(songs = (q.songs + ssids).distinct()) else q
         })
-        syncNmAdd(p, ssids)
+        reconcilePlaylistToCloud(id)
         toast("已加入歌单")
     }
 
@@ -4931,6 +4973,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 与已有歌单重名时，给导入的这个改名，不动原有歌单
         val p = Playlist(UUID.randomUUID().toString(), uniqueName(snap.name.ifBlank { "导入的歌单" }), ids)
         savePl(playlists + p)
+        // 26.12.15：还原字符导入的新歌单同样「以本地为准」同步到网易云
+        uploadLocalPlaylist(p.id)
         toast("已导入：${p.name}（${ids.size} 首）")
         return true
     }
@@ -5010,48 +5054,56 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val x = l.removeAt(from)
         l.add(to, x)
         savePl(playlists.map { if (it.id == id) it.copy(songs = l) else it })
-        // 26.11.66：/song/order/update 要的是整张歌单的目标顺序，不是被移动的那一首
-        if (p.nmId > 0L && !p.cloudReadOnly && canSyncCloud()) {
-            val ids = l.mapNotNull { neteaseIdOf(it) }.filter { it > 0L }
-            if (ids.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) {
-                runCatching { Netease.songOrder(p.nmId, ids) }
-            }
-        }
+        // 26.12.15：歌曲顺序变更同样「以本地为准」整张对账，不再只发半份顺序
+        reconcilePlaylistToCloud(id)
     }
 
     fun removeFromPl(id: String, ssid: String) {
         val p = playlists.firstOrNull { it.id == id } ?: return
         savePl(playlists.map { q -> if (q.id == id) q.copy(songs = q.songs - ssid) else q })
-        syncNmRemove(p, listOf(ssid))
+        reconcilePlaylistToCloud(id)
     }
 
     /**
-     * 本地歌单删歌后，把删掉的那几首同步到网易云歌单。
+     * 26.12.15：任何本地歌单改动（加歌 / 删歌 / 改顺序 / 改封面 / 改名 /
+     * 删除 / 还原字符导入 / 资料库新建）一律**以本地为准**推到网易云。
      *
-     * 只处理网易云来源的歌：本地曲库的歌在网易云那边不存在，
-     * 传过去要么被忽略、要么报错，所以直接跳过。
+     * 流程：本地曲目 → 网易云 id 列表；拉一次云端曲目做集合对账：
+     *  · 本地有云端没有 → add；
+     *  · 云端有本地没有 → del；
+     *  · 顺序按本地列表 songOrder 对齐；
+     *  · 云端拉取失败（返回空）时只 add / 对齐，**绝不误删云端整张歌单**；
+     *  · 纯本地资料库歌曲（dev: 且查不到在线 id）解析为 0，不参与以上任何一步。
+     * 云端还没有这张歌单（nmId<=0）时先 create 并上传全部，再回填 nmId。
+     * 收藏 / 订阅歌单（cloudReadOnly）不允许写，保持本地可编辑、云端不同步。
      */
-    private fun syncNmRemove(p: Playlist, ssids: List<String>) {
-        if (p.nmId <= 0L || p.cloudReadOnly || !canSyncCloud()) return
-        val ids = ssids.mapNotNull { neteaseIdOf(it) }.filter { it > 0L }.distinct()
-        if (ids.isEmpty()) return
+    private fun reconcilePlaylistToCloud(id: String) {
+        if (!canSyncCloud()) return
+        val cur = playlists.firstOrNull { it.id == id } ?: return
+        if (cur.nmId <= 0L) { uploadLocalPlaylist(id); return }
+        if (cur.cloudReadOnly) return
+        val pid = cur.nmId
+        val localSsids = cur.songs
         viewModelScope.launch(Dispatchers.IO) {
-            val ok = runCatching { Netease.playlistDel(p.nmId, ids) }.getOrDefault(false)
-            withContext(Dispatchers.Main) { if (!ok) toast("网易云歌单未同步删除（本地已删）") }
-        }
-    }
-
-    /**
-     * 本地歌单加歌后，把新增的那几首同步到网易云歌单。
-     * 同样只同步网易云来源的歌（见 [syncNmRemove]）。
-     */
-    private fun syncNmAdd(p: Playlist, ssids: List<String>) {
-        if (p.nmId <= 0L || p.cloudReadOnly || !canSyncCloud()) return
-        val ids = ssids.mapNotNull { neteaseIdOf(it) }.filter { it > 0L }.distinct()
-        if (ids.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val ok = runCatching { Netease.playlistAdd(p.nmId, ids) }.getOrDefault(false)
-            withContext(Dispatchers.Main) { if (!ok) toast("网易云歌单未同步添加（本地已加）") }
+            Netease.cookie = prefs.nmCookie
+            val index = withContext(Dispatchers.Main) {
+                songsByIds(localSsids).associateBy { it.ssid }
+            }
+            val (localIds, miss) = resolveUploadIds(localSsids, index)
+            val cloud = runCatching { Netease.playlistSongs(pid) }.getOrDefault(emptyList())
+            val cloudIds = cloud.mapNotNull {
+                neteaseIdOf(it.ssid) ?: it.nmId.takeIf { v -> v > 0L }
+            }.filter { it > 0L }.toSet()
+            val localSet = localIds.toSet()
+            val toAdd = localIds.filter { it !in cloudIds }.distinct()
+            // cloud 为空可能只是接口失败；只有确实拉到内容才敢删多出来的歌
+            val toDel = if (cloud.isNotEmpty()) cloudIds.filter { it !in localSet } else emptyList()
+            if (toAdd.isNotEmpty()) runCatching { Netease.playlistAddBatch(pid, toAdd) }
+            if (toDel.isNotEmpty()) runCatching { Netease.playlistDel(pid, toDel) }
+            // /song/order/update 要整张的目标顺序；有歌映射不到 id 时发半份
+            // 会把云端其它歌挤掉，所以只在全部可映射时对齐。
+            if (miss == 0 && localIds.size >= 2)
+                runCatching { Netease.songOrder(pid, localIds) }
         }
     }
 

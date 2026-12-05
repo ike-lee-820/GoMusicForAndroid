@@ -422,7 +422,19 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 26.12.2：这张封面属于哪个详情页 id，避免上一页的图串到新页面 */
     var nmPageCoverFor by mutableStateOf(0L); private set
     /** 详情页内容缓存：kind/id -> (歌曲, 专辑)，返回上层时直接复用，不再重复请求 */
-    private val nmPageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<List<Song>, List<Group>>>()
+    /**
+     * 26.12.16：缓存里连**封面 / 副标题 / 已翻到的页数**一起存。
+     * 以前只存 songs+albums，第二次打开命中缓存时 nmPageCover 仍是
+     * clearNmPage() 清过的 null，歌手头像就再也加载不出来；副标题同理。
+     */
+    private data class NmPageSnapshot(
+        val songs: List<Song>,
+        val albums: List<Group>,
+        val cover: String?,
+        val subtitle: String,
+    )
+    private val nmPageCache =
+        java.util.concurrent.ConcurrentHashMap<String, NmPageSnapshot>()
     /** 页头副标题：专辑显示歌手名，歌手显示「网易云歌手」 */
     var nmPageSubtitle by mutableStateOf(""); private set
     /** 播放历史（最近在前） */
@@ -1663,14 +1675,32 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 命中缓存：直接用，不再发请求（返回上层时尤其有用）
         val hit = nmPageCache[ck]
         if (hit != null) {
-            nmPageSongs = hit.first
-            nmPageAlbums = hit.second
+            nmPageSongs = hit.songs
+            nmPageAlbums = hit.albums
             nmPageLoading = false
             nmPageAlbumsLoading = false
-            nmPageSongOffset = if (kind == "artist") hit.first.size.coerceAtLeast(NM_PAGE_SIZE) else 0
-            nmPageAlbumOffset = hit.second.size.coerceAtLeast(NM_PAGE_SIZE)
-            nmPageSongsHasMore = kind == "artist" && hit.first.size >= NM_PAGE_SIZE
-            nmPageAlbumsHasMore = hit.second.size >= NM_PAGE_SIZE
+            nmPageSongOffset = if (kind == "artist") hit.songs.size.coerceAtLeast(NM_PAGE_SIZE) else 0
+            nmPageAlbumOffset = hit.albums.size.coerceAtLeast(NM_PAGE_SIZE)
+            nmPageSongsHasMore = kind == "artist" && hit.songs.size >= NM_PAGE_SIZE
+            nmPageAlbumsHasMore = hit.albums.size >= NM_PAGE_SIZE
+            // 26.12.16：第二次打开也要有图。clearNmPage 只清内存状态，
+            // 真实头像 / 歌手名一直留在缓存里。
+            if (nmPageCoverFor == id && !hit.cover.isNullOrBlank())
+                nmPageCover = hit.cover
+            if (hit.subtitle.isNotBlank()) nmPageSubtitle = hit.subtitle
+            // 快照没带封面（第一次没等详情回来就退出）：后台补一次，不改变布局
+            if (kind == "artist" && hit.cover.isNullOrBlank()) {
+                viewModelScope.launch {
+                    val c = withContext(Dispatchers.IO) {
+                        runCatching { Netease.artistDetail(id)?.cover }.getOrNull()
+                    }
+                    if (!c.isNullOrBlank() && nmPageCoverFor == id) {
+                        nmPageCover = c
+                        // 用当前快照写回，别把期间已经翻到的页覆盖掉
+                        nmPageCache[ck]?.let { snap -> nmPageCache[ck] = snap.copy(cover = c) }
+                    }
+                }
+            }
             return
         }
         viewModelScope.launch {
@@ -1714,7 +1744,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             nmPageSongsHasMore = kind == "artist" && l.size >= NM_PAGE_SIZE
             nmPageLoading = false
             if (kind != "artist") {
-                nmPageCache[ck] = l to emptyList()
+                nmPageCache[ck] = NmPageSnapshot(
+                    l, emptyList(),
+                    nmPageCover.takeIf { nmPageCoverFor == id }, nmPageSubtitle)
                 // 26.12.15：专辑所属歌手已在第一波并发里补好，不再另起一轮请求
             } else {
                 val d = bundle.second
@@ -1724,7 +1756,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 nmPageAlbumOffset = NM_PAGE_SIZE
                 nmPageAlbumsHasMore = al.size >= NM_PAGE_SIZE
                 nmPageAlbumsLoading = false
-                nmPageCache[ck] = l to al
+                nmPageCache[ck] = NmPageSnapshot(
+                    l, al, nmPageCover.takeIf { nmPageCoverFor == id }, nmPageSubtitle)
             }
         }
     }
@@ -1756,6 +1789,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     nmPageSongs = nmPageSongs + real
                     nmPageSongOffset = off + NM_PAGE_SIZE
                     nmPageSongsHasMore = real.isNotEmpty()
+                    // 26.12.16：翻过的页也进缓存，第二次打开不用从第一页重来
+                    nmPageCache["${g.nmKind}/${g.nmId}"]?.let { snap ->
+                        nmPageCache["${g.nmKind}/${g.nmId}"] = snap.copy(songs = nmPageSongs)
+                    }
                 } else {
                     val add = withContext(Dispatchers.IO) {
                         runCatching { Netease.artistAlbums(id, NM_PAGE_SIZE, off) }.getOrDefault(emptyList())
@@ -1765,6 +1802,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     nmPageAlbums = nmPageAlbums + real
                     nmPageAlbumOffset = off + NM_PAGE_SIZE
                     nmPageAlbumsHasMore = real.isNotEmpty()
+                    nmPageCache["${g.nmKind}/${g.nmId}"]?.let { snap ->
+                        nmPageCache["${g.nmKind}/${g.nmId}"] = snap.copy(albums = nmPageAlbums)
+                    }
                 }
             } catch (e: Throwable) {
                 if (e is kotlinx.coroutines.CancellationException) throw e

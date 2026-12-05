@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +47,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -143,9 +145,13 @@ fun AppleNmDetailPage(vm: MainViewModel, s: Screen.NmSongs) {
             vm.loadIntro(Screen.AlbumIntro(s.id, s.title, s.cover, s.artist))
         }
     }
-    // 26.12.2：只认属于当前 id 的封面，避免上一页的图串到新页面
-    val cover = (vm.nmPageCover.takeIf { vm.nmPageCoverFor == s.id } ?: s.cover)
     val songs = vm.nmPageSongs
+    // 26.12.2：只认属于当前 id 的封面，避免上一页的图串到新页面。
+    // 26.12.16：缓存命中会恢复真实头像；万一仍为空，再退搜索卡封面，
+    // 最后用已加载歌曲的封面兜底 —— 第二次打开不再出现整块灰图。
+    val cover = (vm.nmPageCover.takeIf { vm.nmPageCoverFor == s.id }
+        ?: s.cover
+        ?: songs.firstNotNullOfOrNull { it.coverUrl })
     // 26.12.15：首屏歌曲还没回来时给一个明确的加载动画，不再白屏干等。
     // 歌曲 / 详情 / 专辑 / 简介 / 关注 / 相似歌手已由同一波协程并发发出。
     if ((s.kind == "artist" || s.kind == "album") &&
@@ -357,8 +363,12 @@ private fun AppleArtistBody(
     var menu by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
     var showCover by remember { mutableStateOf(false) }
-    // 26.12.15：0 概览 / 1 所有歌曲 / 2 所有专辑（可点每张进专辑详情）
-    var view by remember { mutableStateOf(0) }
+    // 26.12.16：顶部「概览 / 所有歌曲 / 所有专辑」切换按钮已删除。
+    // 0 = 概览（原样），1 / 2 = 从热歌区 / 专辑区下方的文字入口进入的全量列表。
+    var fullView by remember { mutableStateOf(0) }
+    // 只有网易云歌手详情页才有后续页可翻；本地歌手页本来就是全量
+    val canPage = artistId > 0L &&
+        vm.nmPage?.nmId == artistId && vm.nmPage?.nmKind == "artist"
     val followed = artistId > 0L && artistId in vm.artistFollowed
 
     Column(Modifier.fillMaxSize()) {
@@ -386,158 +396,139 @@ private fun AppleArtistBody(
                 }
             }
         })
-        ArtistViewTabs(view, songs.size, albums.size) { view = it }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-            if (view == 0) {
-            item {
-                Box(
-                    Modifier.fillMaxWidth().height(280.dp)
-                        .combinedClickable(
-                            onClick = { showCover = true },
-                            onLongClick = {
-                                scope.launch {
-                                    val ok = withContext(Dispatchers.IO) {
-                                        saveHdCover(ctx, cover, name)
-                                    }
-                                    vm.toast(if (ok) "已保存高清封面" else "没有可用的封面原图")
-                                }
-                            },
-                        ),
-                ) {
-                    AsyncImage(
-                        model = cover?.let { hdCoverUrl(it, 1500) } ?: cover,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+        if (fullView == 0) {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                item {
                     Box(
-                        Modifier.fillMaxSize().background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.15f),
-                                    Color.Black.copy(alpha = 0.75f))
+                        Modifier.fillMaxWidth().height(280.dp)
+                            .combinedClickable(
+                                onClick = { showCover = true },
+                                onLongClick = {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            saveHdCover(ctx, cover, name)
+                                        }
+                                        vm.toast(if (ok) "已保存高清封面" else "没有可用的封面原图")
+                                    }
+                                },
+                            ),
+                    ) {
+                        AsyncImage(
+                            model = cover?.let { hdCoverUrl(it, 1500) } ?: cover,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        Box(
+                            Modifier.fillMaxSize().background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.15f),
+                                        Color.Black.copy(alpha = 0.75f))
+                                )
                             )
                         )
-                    )
-                    Column(
-                        Modifier.align(Alignment.BottomStart).padding(horizontal = 20.dp, vertical = 16.dp),
-                    ) {
-                        Txt(name, 28, color = Color.White, weight = FontWeight.Bold, maxLines = 2)
-                        Spacer(Modifier.height(10.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            GoButton("播放", icon = Icons.Outlined.PlayArrow, primary = true) {
-                                if (songs.isNotEmpty()) vm.playSongs(songs, 0)
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            GoButton("随机播放", icon = Icons.Outlined.Shuffle) {
-                                if (songs.isNotEmpty()) vm.playSongs(songs.shuffled(), 0)
+                        Column(
+                            Modifier.align(Alignment.BottomStart)
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                        ) {
+                            Txt(name, 28, color = Color.White, weight = FontWeight.Bold, maxLines = 2)
+                            Spacer(Modifier.height(10.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                GoButton("播放", icon = Icons.Outlined.PlayArrow, primary = true) {
+                                    if (songs.isNotEmpty()) vm.playSongs(songs, 0)
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                GoButton("随机播放", icon = Icons.Outlined.Shuffle) {
+                                    if (songs.isNotEmpty()) vm.playSongs(songs.shuffled(), 0)
+                                }
                             }
                         }
                     }
                 }
-            }
-            // Top Songs（概览仍只显示 20 首，全部移到「所有歌曲」视图）
-            if (songs.isNotEmpty()) {
-                item { AppleSectionTitle("热门歌曲") }
-                itemsIndexed(songs.take(20), key = { _, s -> "top${s.ssid}" }) { i, song ->
-                    AppleNumberedSong(vm, i + 1, song, songs)
-                }
-                if (songs.size > 20) {
+                // Top Songs：概览只放 20 首；入口放在这一区**下方**
+                if (songs.isNotEmpty()) {
+                    item { AppleSectionTitle("热门歌曲") }
+                    itemsIndexed(songs.take(20), key = { _, s -> "top${s.ssid}" }) { i, song ->
+                        AppleNumberedSong(vm, i + 1, song, songs)
+                    }
+                    // 26.12.16：第一页正好 20 首，旧版 `> 20` 才显示入口，
+                    // 用户根本看不到「查看所有歌曲」。现在始终显示，进入后
+                    // 滑到底会继续请求下一页。
                     item {
                         Txt(
                             "查看所有 ${songs.size} 首歌曲 ›",
                             13, color = go.primary, weight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                                .clickable { view = 1 },
+                                .clickable { fullView = 1 },
                         )
                     }
                 }
-            }
-            // 26.12.15：原来重复的「专辑」LazyRow 删除，只留一个专辑区，
-            // 标题带「查看全部」进入所有专辑视图；点单张封面直接进专辑详情。
-            if (albums.isNotEmpty()) {
-                item { AppleSectionTitle("专辑 · ${albums.size} 张") }
+                // 26.12.15：重复的「专辑」LazyRow 已删，只留一个专辑区；
+                // 26.12.16：入口不再要求 >10 张，进入后触底继续翻页。
+                if (albums.isNotEmpty()) {
+                    item { AppleSectionTitle("专辑 · ${albums.size} 张") }
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(albums.take(10), key = { "ea${it.nmId}${it.title}" }) { g ->
+                                Column(Modifier.width(150.dp).clickable { onAlbum(g) }) {
+                                    Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
+                                    Spacer(Modifier.height(6.dp))
+                                    Txt(g.title, 13, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Txt(
+                            "查看所有 ${albums.size} 张专辑 ›",
+                            13, color = go.primary, weight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                                .clickable { fullView = 2 },
+                        )
+                    }
+                }
+                // 关于
                 item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        items(albums.take(10), key = { "ea${it.nmId}${it.title}" }) { g ->
-                            Column(Modifier.width(150.dp).clickable { onAlbum(g) }) {
-                                Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
-                                Spacer(Modifier.height(6.dp))
-                                Txt(g.title, 13, maxLines = 1)
+                    AppleSectionTitle("关于")
+                    Column(Modifier.padding(horizontal = 20.dp)) {
+                        Txt(intro.ifBlank { "暂无简介" }, 13, color = go.muted, maxLines = 3)
+                        Spacer(Modifier.height(6.dp))
+                        Txt("更多", 13, color = go.primary,
+                            modifier = Modifier.clickable { showIntro = true })
+                    }
+                }
+                // 相似歌手
+                if (vm.artistSimilar.isNotEmpty()) {
+                    item { AppleSectionTitle("相似歌手") }
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(vm.artistSimilar, key = { "sim${it.id}" }) { b ->
+                                Column(
+                                    Modifier.width(84.dp).clickable { onSimilar(b) },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Cover(b.cover, Modifier.size(84.dp).clip(CircleShape), 42.dp,
+                                        circle = true, hd = true)
+                                    Spacer(Modifier.height(6.dp))
+                                    Txt(b.name, 12, maxLines = 1, align = TextAlign.Center)
+                                }
                             }
                         }
                     }
                 }
             }
-            if (albums.size > 10) {
-                item {
-                    Txt(
-                        "查看所有 ${albums.size} 张专辑 ›",
-                        13, color = go.primary, weight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                            .clickable { view = 2 },
-                    )
-                }
-            }
-            // 关于
-            item {
-                AppleSectionTitle("关于")
-                Column(Modifier.padding(horizontal = 20.dp)) {
-                    Txt(intro.ifBlank { "暂无简介" }, 13, color = go.muted, maxLines = 3)
-                    Spacer(Modifier.height(6.dp))
-                    Txt("更多", 13, color = go.primary,
-                        modifier = Modifier.clickable { showIntro = true })
-                }
-            }
-            // 相似歌手
-            if (vm.artistSimilar.isNotEmpty()) {
-                item { AppleSectionTitle("相似歌手") }
-                item {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        items(vm.artistSimilar, key = { "sim${it.id}" }) { b ->
-                            Column(
-                                Modifier.width(84.dp).clickable { onSimilar(b) },
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Cover(b.cover, Modifier.size(84.dp).clip(CircleShape), 42.dp,
-                                    circle = true, hd = true)
-                                Spacer(Modifier.height(6.dp))
-                                Txt(b.name, 12, maxLines = 1, align = TextAlign.Center)
-                            }
-                        }
-                    }
-                }
-            }
-            } else if (view == 1) {
-                // 26.12.15：所有歌曲列表（不再只 20 首）
-                item { AppleSectionTitle("所有歌曲 · ${songs.size} 首") }
-                itemsIndexed(songs, key = { _, x -> "all${x.ssid}" }) { i, song ->
-                    AppleNumberedSong(vm, i + 1, song, songs)
-                }
-            } else {
-                // 26.12.15：所有专辑列表，两列网格，点任意一张进专辑详情
-                item { AppleSectionTitle("所有专辑 · ${albums.size} 张") }
-                items(albums.chunked(2), key = { r -> r.joinToString { it.title } }) { row ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        row.forEach { g ->
-                            Column(Modifier.weight(1f).clickable { onAlbum(g) }) {
-                                Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
-                                Spacer(Modifier.height(6.dp))
-                                Txt(g.title, 13, maxLines = 1)
-                            }
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
+        } else {
+            ArtistFullListPager(
+                vm = vm, mode = fullView, songs = songs, albums = albums,
+                onAlbum = onAlbum, canPage = canPage,
+                onBack = { fullView = 0 },
+            )
         }
     }
     if (showIntro) {
@@ -548,22 +539,97 @@ private fun AppleArtistBody(
     }
 }
 
-/** 26.12.15：歌手页三视图切换（概览 / 所有歌曲 / 所有专辑） */
+/**
+ * 26.12.16：「查看所有歌曲 / 查看所有专辑」的全量列表。
+ *
+ * 顶部只有一行「‹ 返回」，不再有切换按钮；列表滑到底自动调用
+ * [MainViewModel.loadMoreNmPage] 继续请求下一页，底部给加载中 / 已到底状态。
+ * 本地歌手页（canPage=false）本来就是全量，不触发翻页。
+ */
 @Composable
-private fun ArtistViewTabs(view: Int, songCount: Int, albumCount: Int, onView: (Int) -> Unit) {
+private fun ArtistFullListPager(
+    vm: MainViewModel,
+    mode: Int,
+    songs: List<Song>,
+    albums: List<Group>,
+    onAlbum: (Group) -> Unit,
+    canPage: Boolean,
+    onBack: () -> Unit,
+) {
     val go = LocalGo.current
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        listOf("概览", "所有歌曲 $songCount", "所有专辑 $albumCount").forEachIndexed { i, t ->
-            val sel = view == i
-            Box(
-                Modifier.clip(RoundedCornerShape(50))
-                    .background(if (sel) go.primary else go.surfaceHi)
-                    .clickable { onView(i) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) { Txt(t, 12, color = if (sel) Color(0xFF1A1A1A) else go.muted) }
+    val listState = rememberLazyListState()
+    val count = if (mode == 1) songs.size else albums.size
+    val hasMore = if (mode == 1) vm.nmPageSongsHasMore else vm.nmPageAlbumsHasMore
+    val loadingMore = vm.nmPageLoadingMore
+    val pagerKind = if (mode == 1) 0 else 1
+    val atBottom by remember(mode, count) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 3
+        }
+    }
+    // 触底 → 下一页。key 里带 count：新页回来后列表变长会重新判定，
+    // 配合 hasMore / loadingMore 守卫，不会无限连发，也不会「不请求了」。
+    LaunchedEffect(atBottom, count, mode) {
+        if (atBottom && canPage && hasMore && !vm.nmPageLoadingMore) {
+            vm.loadMoreNmPage(pagerKind)
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Txt("‹ 返回", 15, color = go.primary, weight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { onBack() })
+            Spacer(Modifier.weight(1f))
+            Txt(
+                if (mode == 1) "所有歌曲 · ${songs.size} 首" else "所有专辑 · ${albums.size} 张",
+                13, color = go.muted,
+            )
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
+            if (mode == 1) {
+                itemsIndexed(songs, key = { _, x -> "all${x.ssid}" }) { i, song ->
+                    AppleNumberedSong(vm, i + 1, song, songs)
+                }
+            } else {
+                items(albums.chunked(2),
+                    key = { r -> r.joinToString { "${it.nmId}${it.title}" } }) { row ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        row.forEach { g ->
+                            Column(Modifier.weight(1f).clickable { onAlbum(g) }) {
+                                Cover(g.cover,
+                                    Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
+                                Spacer(Modifier.height(6.dp))
+                                Txt(g.title, 13, maxLines = 1)
+                            }
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            item {
+                Box(
+                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        loadingMore -> CircularProgressIndicator(
+                            color = go.primary, modifier = Modifier.size(22.dp))
+                        canPage && hasMore -> Txt("上拉加载更多…", 12, color = go.muted)
+                        else -> Txt("已显示全部", 12, color = go.muted)
+                    }
+                }
+            }
         }
     }
 }

@@ -6133,7 +6133,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     var lastBytes = 0L
                     var lastTime = System.currentTimeMillis()
                     val r = runCatching {
-                        LocalLib.download(app, t.song, t.quality) { got, size ->
+                        // 26.12.39：download 新增 urlOverride / audioSource 后，
+                        // trailing lambda 会被当成最后一个 File? 参数，必须显式命名。
+                        LocalLib.download(app, t.song, t.quality, onProgress = { got, size ->
                             val now = System.currentTimeMillis()
                             val dt = now - lastTime
                             if (dt < 400 && got < size) return@download
@@ -6150,7 +6152,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                                     if (size > 0) "${Noti.size(got)} / ${Noti.size(size)}" else Noti.size(got),
                                 )
                             }
-                        }
+                        })
                     }
                     withContext(Dispatchers.Main) {
                         val cur = downloadTasks.firstOrNull { it.id == t.id }

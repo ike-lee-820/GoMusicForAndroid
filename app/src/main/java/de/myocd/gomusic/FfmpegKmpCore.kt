@@ -59,10 +59,9 @@ fun buildKernelRenderersFactory(
     )
     // DefaultRenderersFactory 没有公开的 setAudioProcessors，音效链要通过
     // AudioSink 注入；1.4.1 的 buildAudioSink 是三参数版本。
-    // 26.12.20：闸门挂在最前面 —— 让解码器直接吐原始 float/24/32-bit PCM，
-    // 由 PcmGuardAudioProcessor 限幅转成 16-bit，再交给均衡器/环绕。
-    // 这样 192kHz 32-bit float 不会以浮点格式直送 AudioTrack（炸音主因）。
-    val guard = PcmGuardAudioProcessor()
+    // 26.12.21：撤销 26.12.20 的 16-bit 转换闸门 —— 24/32-bit（含 32-bit
+    // float）一律**原样直出、不降位深、不降幅/不限幅**。均衡器与环绕本身
+    // 只处理 16-bit，遇到高位深会自动返回 NOT_SET 旁路，不会动一个字节。
     val f = object : DefaultRenderersFactory(ctx) {
         @Suppress("DEPRECATION")
         protected override fun buildAudioSink(
@@ -72,11 +71,13 @@ fun buildKernelRenderersFactory(
         ): AudioSink = DefaultAudioSink.Builder(context)
             .setEnableFloatOutput(enableFloatOutput)
             .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf<AudioProcessor>(guard, eq, surround))
+            .setAudioProcessors(arrayOf<AudioProcessor>(eq, surround))
             .build()
     }
-    // 允许解码输出浮点：反正闸门会立刻转成 16-bit；不让解码器自己转，
-    // 避免 libavcodec/MediaCodec 在 float→int 时溢出 wrap 成爆裂声。
+    // 允许解码器把 32-bit float 原样交给音频输出：不让 media3 内部那条
+    // float→16-bit 转换（不 clamp，>0 dBFS 样本会整数溢出 wrap 成爆裂声）
+    // 介入。float 直出时由系统 AudioTrack 处理超范围样本，不会产生整数
+    // wrap；24/32-bit 整型同样不做任何位深/电平处理。
     f.setEnableAudioFloatOutput(true)
     f.setExtensionRendererMode(
         if (ffmpeg) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER

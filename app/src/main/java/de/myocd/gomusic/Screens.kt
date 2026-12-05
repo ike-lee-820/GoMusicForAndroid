@@ -1610,7 +1610,7 @@ fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Txt(vm.insertDownloadLabel(pick.songs, lv), 15,
+                            Txt(vm.downloadLevelLabel(pick.songs, lv), 15,
                                 Modifier.weight(1f), color = go.on)
                             Txt(
                                 "$n/${pick.songs.size} 首可用" +
@@ -2378,13 +2378,17 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
             val menuLevels = if (InsertLib.isInsert(vm.curSsid))
                 InsertLib.levels(vm.curSsid!!).ifEmpty { NM_LEVELS } else NM_LEVELS
             menuLevels.forEach { lv ->
+                // 26.12.21：网易云档位名绝对按原样；只有插入歌曲才换成
+                // 直链探测出的实际规格（用户说过插入音乐的音质不一定对）。
+                val lvLabel = if (InsertLib.isInsert(vm.curSsid))
+                    vm.insertLevelLabel(vm.curSsid, lv, false) else nmLevelLabel(lv)
                 val ok = lv !in absent
                 val sel = lv == cur
                 DropdownMenuItem(
                     text = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Txt(
-                                vm.insertLevelLabel(vm.curSsid, lv), 14,
+                                lvLabel, 14,
                                 color = when {
                                     !ok -> go.muted.copy(alpha = 0.45f)
                                     sel -> go.primary
@@ -2402,11 +2406,11 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
                     onClick = {
                         open = false
                         when {
-                            !ok -> vm.toast("这首歌没有${vm.insertLevelLabel(vm.curSsid, lv, false)}的音源")
+                            !ok -> vm.toast("这首歌没有${lvLabel}的音源")
                             sel -> Unit
                             else -> {
                                 vm.updateQuality(lv)
-                                vm.toast("已切换到${vm.insertLevelLabel(vm.curSsid, lv, false)}")
+                                vm.toast("已切换到${lvLabel}")
                             }
                         }
                     },

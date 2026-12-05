@@ -275,10 +275,11 @@ class PlaybackService : MediaSessionService() {
         // prioritizeTimeOverSizeThresholds 让它优先凑够时间长度而不是数据量，
         // 弱网下也能尽快开始播放并持续缓冲
         val loadControl = DefaultLoadControl.Builder()
-            // 26.12.20：12.3 Mbps 的 192kHz/32-bit float PCM 每秒约 1.5MB。
-            // 旧配置的 targetBufferBytes 由带宽估计推算，初始估计常只有 1~2Mbps，
-            // 60s 缓冲只给十几 MB，高码率源会反复 underrun → 断续 + 炸音。
-            // 固定 96MB 上限（约 62s @12.3Mbps），并放宽时间阈值与起播缓冲。
+            // 26.12.21：24/32-bit 直出后不再做任何重采样，高码率源更要防
+            // underrun。12.3 Mbps 的 192kHz/32-bit float PCM 每秒约 1.5MB，
+            // 旧配置的 targetBufferBytes 由带宽估计推算（初始常只有 1~2Mbps），
+            // 60s 缓冲只给十几 MB → 反复断流、听起来像炸音。
+            // 固定 96MiB（约 66s @12.3Mbps），并放宽时间阈值与起播缓冲。
             .setBufferDurationsMs(20_000, 90_000, 5_000, 10_000)
             .setTargetBufferBytes(96 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)

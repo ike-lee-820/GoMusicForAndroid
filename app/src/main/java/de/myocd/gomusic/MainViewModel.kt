@@ -1347,7 +1347,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 播放器音质菜单 / toast 用的实际规格标签 */
+    /**
+     * 26.12.21：网易云 / 本地歌曲的音质标签**绝对按原样**（nmLevelLabel），
+     * 不受插入曲库任何探测影响；只有插入歌曲才用直链探测出的实际规格。
+     */
     fun insertLevelLabel(ssid: String?, lv: String, compact: Boolean = true): String {
         if (ssid == null || !InsertLib.isInsert(ssid)) return nmLevelLabel(lv)
         val key = "$ssid|$lv"
@@ -1356,10 +1359,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         else "检测中…"
     }
 
-    /** 下载弹窗用的实际规格标签（宽版） */
-    fun insertDownloadLabel(songs: List<Song>, lv: String): String {
-        val ins = songs.firstOrNull { InsertLib.isInsert(it.ssid) } ?: return nmLevelLabel(lv)
-        return insertLevelLabel(ins.ssid, lv, compact = false)
+    /**
+     * 下载弹窗：只要这批里**有网易云/本地歌曲**，档位名一律走
+     * nmLevelLabel（网易云音质绝对正确，不能被插入歌曲的规格带偏）。
+     * 只有整批全是插入歌曲时，才显示直链探测出的实际规格。
+     */
+    fun downloadLevelLabel(songs: List<Song>, lv: String): String {
+        val ins = songs.filter { InsertLib.isInsert(it.ssid) }
+        if (ins.isEmpty() || ins.size != songs.size) return nmLevelLabel(lv)
+        return insertLevelLabel(ins.first().ssid, lv, compact = false)
     }
 
     /** 按 albumId / artistId 补出名字与封面，只补缺失的、最多各 20 个 */
@@ -4041,6 +4049,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 网易云歌曲走网易云档位（curLevel），本地曲库走 quality，两套都转中文。
      */
     val qualityDisplay: String get() = when {
+        // 26.12.21：网易云 / 本地分支保持 26.12.19 原样，绝不掺入实际探测
         InsertLib.isInsert(curSsid) -> {
             val real = InsertLib.playUrlWithLevel(curSsid!!, curLevel)?.second ?: curLevel
             val cached = insertQuality["$curSsid|$real"]
@@ -5549,10 +5558,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
             }
             if (downloadPick !== pick) return@launch  // 用户关了或重开了弹窗
+            // 26.12.21：混合选中时**不**把插入歌曲的档位并进探测结果 ——
+            // 网易云的档位列表与「N/M 首可用」必须完全由网易云自己的探测决定。
             val count = NM_LEVELS.associateWith { lv -> probes.count { lv in it.ok } }
-                .toMutableMap()
-            // 混合选中时把这批直链歌曲提供的档位一并列出
-            insLevels.forEach { lv -> count[lv] = (count[lv] ?: 0) + insSongs.size }
             val unknown = NM_LEVELS.count { lv -> probes.any { lv in it.unknown } }
             val blocked = probes.any { it.blocked }
             val levels = NM_LEVELS.filter { (count[it] ?: 0) > 0 }

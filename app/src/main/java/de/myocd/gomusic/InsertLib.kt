@@ -194,20 +194,8 @@ object InsertLib {
         return KNOWN.filter { it in keys } + keys.filter { it !in KNOWN }.sorted()
     }
 
-    /**
-     * 26.12.20：音质以**实际直链**为准，不再信索引里写死的中文标签。
-     * 索引里的 audioQuality 可能变动 / 与真实文件不符，标签一律来自
-     * [probeQuality] 的探测结果（UI 通过 ViewModel 的 state 读取）。
-     */
-    fun label(ssid: String?, q: String): String =
-        ssid?.let { playUrlWithLevel(it, q)?.first?.let { u -> probeCache[u]?.second?.label(true) } }
-            ?: nmLevelLabel(q)
-
-    /** 给下载弹窗用：这批歌里第一个索引条目的实际规格 */
-    fun labelFor(songs: List<Song>, q: String): String =
-        songs.firstOrNull { isInsert(it.ssid) }
-            ?.let { playUrlWithLevel(it.ssid, q)?.first?.let { u -> probeCache[u]?.second?.label(false) } }
-            ?: nmLevelLabel(q)
+    // 26.12.21：音质标签统一由 ViewModel 的探测 state 提供；网易云歌曲
+    // 走 nmLevelLabel 原样，插入歌曲走这里探测出的实际规格。
 
     // ------------------------------------------------------------ 实际音质探测
 

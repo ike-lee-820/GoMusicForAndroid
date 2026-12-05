@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object LocalCastServer {
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // 流式转发，不设读取超时
         .followRedirects(true)

@@ -1006,6 +1006,7 @@ object Netease {
      * dispatcher，同步一跑整首歌起播就变慢。这里物理隔开，且只发一次不重试。
      */
     private val syncClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
@@ -1018,6 +1019,7 @@ object Netease {
 
     /** 取播放地址专用客户端：短超时。取地址要快，失败就换下一种，不能干等 */
     private val urlClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         // 26.11.69：一档拿不到就尽快换下一档，别让一次 HTTP 抖动拖住整首歌
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
@@ -1040,6 +1042,7 @@ object Netease {
      * 要等半天」最实在的根因。这里真正把预取链路分到独立的调度池与连接池。
      */
     private val prefetchClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(4, TimeUnit.SECONDS)
@@ -1052,6 +1055,7 @@ object Netease {
 
     /** 歌词专用客户端：/lyric/new、/lyric 不再和取地址抢连接 */
     private val lyricClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
         .callTimeout(5, TimeUnit.SECONDS)

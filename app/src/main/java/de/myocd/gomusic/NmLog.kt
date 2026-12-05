@@ -3,33 +3,39 @@ package de.myocd.gomusic
 import android.content.Context
 
 /**
- * 26.11.87：日志输出已按要求整体移除。
+ * 26.11.87 起日志默认全关；26.12.26 起改为「开发者模式」的可选落盘。
  *
- * 旧实现会把每条网易云请求 / 响应摘要写进 Download/gomusic/log/，
- * 还会起一条常驻写线程。现在保留同名空壳，让上百个调用点无需改动，
- * 但**不再创建文件、不再启动线程、不再输出任何内容**（连崩溃栈也不写）。
+ * 这里保留同名空壳签名，让上百个调用点无需改动：
+ *  - 未开启开发者模式 / 未打开「输出网络日志」时，全部方法直接返回，
+ *    不创建文件、不启动线程、不写任何内容；
+ *  - 开启后 note / req / res / err / crash 都写进
+ *    Download/gomusic/log/gomusic-network.log，与 OkHttp 拦截器共用同一文件。
  */
 object NmLog {
 
-    fun init(@Suppress("UNUSED_PARAMETER") ctx: Context) { /* no-op */ }
+    fun init(ctx: Context) { DevLog.init(ctx) }
 
-    fun path(): String = ""
+    fun path(): String = DevLog.path()
 
-    fun installCrashHandler(@Suppress("UNUSED_PARAMETER") ctx: Context) { /* no-op */ }
+    fun installCrashHandler(ctx: Context) { DevLog.installCrashHandler(ctx) }
 
-    fun caught(@Suppress("UNUSED_PARAMETER") where: String, @Suppress("UNUSED_PARAMETER") e: Throwable) { /* no-op */ }
+    fun caught(where: String, e: Throwable) {
+        DevLog.note("[$where] ${e.javaClass.simpleName}: ${e.message}")
+    }
 
-    fun req(@Suppress("UNUSED_PARAMETER") url: String) { /* no-op */ }
+    fun req(url: String) { DevLog.note("[REQ] $url") }
 
-    fun res(
-        @Suppress("UNUSED_PARAMETER") url: String,
-        @Suppress("UNUSED_PARAMETER") code: Int?,
-        @Suppress("UNUSED_PARAMETER") body: String?,
-    ) { /* no-op */ }
+    fun res(url: String, code: Int?, body: String?) {
+        DevLog.note("[RES] $url code=$code body=${body.orEmpty()}")
+    }
 
-    fun err(@Suppress("UNUSED_PARAMETER") url: String, @Suppress("UNUSED_PARAMETER") e: Throwable) { /* no-op */ }
+    fun err(url: String, e: Throwable) {
+        DevLog.note("[ERR] $url ${e.javaClass.simpleName}: ${e.message}")
+    }
 
-    fun note(@Suppress("UNUSED_PARAMETER") s: String) { /* no-op */ }
+    fun note(s: String) { DevLog.note(s) }
 
-    fun crash(@Suppress("UNUSED_PARAMETER") t: Throwable, @Suppress("UNUSED_PARAMETER") where: String = "") { /* no-op */ }
+    fun crash(t: Throwable, where: String = "") {
+        DevLog.sync("\n!!! CRASH $where\n${t.stackTraceToString()}\n")
+    }
 }

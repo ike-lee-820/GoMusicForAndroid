@@ -116,7 +116,7 @@ fun RecorderScreen(vm: MainViewModel) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val url = song?.coverUrl ?: return@runCatching null
-                val c = OkHttpClient()
+                val c = OkHttpClient.Builder().devLogged().build()
                 val req = Request.Builder().url(url).build()
                 c.newCall(req).execute().use { r ->
                     r.body?.byteStream()?.use { BitmapFactory.decodeStream(it) }

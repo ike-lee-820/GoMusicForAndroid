@@ -42,6 +42,7 @@ object Updater {
      * 另外去掉 Connection: close，保持连接复用。
      */
     private val client: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
         .writeTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)

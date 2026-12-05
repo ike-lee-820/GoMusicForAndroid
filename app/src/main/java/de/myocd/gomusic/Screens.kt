@@ -3409,7 +3409,10 @@ fun SettingsSheet(vm: MainViewModel) {
         0xFF81C784, 0xFF4DD0E1, 0xFF64B5F6, 0xFFF48FB1,
     ).map { Color(it) }
     // 打开设置页时读一次当前状态（从系统电池设置返回由 Activity 的 onResume 负责刷新）
-    LaunchedEffect(Unit) { vm.refreshBatteryExempt() }
+    LaunchedEffect(Unit) {
+        vm.refreshBatteryExempt()
+        vm.refreshDevLogInfo()
+    }
     GoSheet({ vm.showSettings = false }, "设置") {
         // 26.12.2：设置页背景与顶部标题栏同色（go.surface），不再用分组灰/播放器黑
         Column(
@@ -3793,6 +3796,63 @@ fun SettingsSheet(vm: MainViewModel) {
                 GoButton("清除搜索缓存") { vm.clearSearchCache() }
             }
             VS(8)
+
+            // ---------- 26.12.26：开发者模式（连点「我的」五次后才出现） ----------
+            if (vm.devMode) {
+                VS(16)
+                IosSectionTitle("开发者模式")
+                VS(8)
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(go.surface)
+                        .clickable { vm.setDevLogEnabled(!vm.devLogEnabled) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Txt("输出网络日志", 14, weight = FontWeight.Medium)
+                        Txt("全部 URL / 参数 / 请求头 / 响应正文 → Download/gomusic/log",
+                            12, color = go.muted)
+                    }
+                    Switch(
+                        checked = vm.devLogEnabled,
+                        onCheckedChange = { vm.setDevLogEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = OnPrimary,
+                            checkedTrackColor = go.primary,
+                            uncheckedThumbColor = go.muted,
+                            uncheckedTrackColor = go.surfaceHi,
+                        ),
+                    )
+                }
+                VS(8)
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(go.surface).padding(12.dp),
+                ) {
+                    Txt("目录：${DevLog.dirText()}", 12, color = go.muted)
+                    Txt("文件：${vm.devLogPath}", 12, color = go.muted)
+                    Txt("大小：${vm.devLogSizeText}（单个文件不设上限、不轮转）",
+                        12, color = go.muted)
+                    Txt("状态：${if (vm.devLogEnabled) "记录中" else "已停止（文件保留）"}",
+                        12, color = go.muted)
+                }
+                VS(8)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    GoButton("清空日志") { vm.clearDevLog() }
+                    HS(8)
+                    GoButton("刷新") { vm.refreshDevLogInfo() }
+                    HS(8)
+                    GoButton("关闭开发者模式") { vm.setDevMode(false) }
+                }
+                VS(8)
+                Txt(
+                    "日志含完整 URL、参数、Cookie 与响应正文，可能包含凭据，请勿外传；" +
+                        "音频 / 封面 / APK 等二进制流只记 URL 与状态，不把字节写进文本日志。",
+                    12, color = go.muted,
+                )
+                VS(8)
+            }
         }
     }
     if (confirmClear) {

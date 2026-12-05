@@ -239,6 +239,7 @@ object Http {
      * 并发从默认 5 提到 16，批量取地址不排队。
      */
     val client: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)

@@ -91,10 +91,18 @@ fun HigPageHeader(
     vm: MainViewModel,
     go: GoColors,
     title: String,
+    /** 26.12.26：仅「我的」页传入 —— 连点五次大标题开启开发者模式。
+     *  必须排在 [extra] 之前：其它页面用 trailing lambda 传 extra，
+     *  若放最后会把那段 RowScope lambda 误当成点击回调。 */
+    onTitleClick: (() -> Unit)? = null,
     extra: @Composable RowScope.() -> Unit = {},
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        HigPageTitle(title, go)
+        HigPageTitle(
+            title, go,
+            if (onTitleClick != null) Modifier.clickable { onTitleClick.invoke() }
+            else Modifier,
+        )
         Spacer(Modifier.weight(1f))
         extra()
         HigSettingAction(vm, go)

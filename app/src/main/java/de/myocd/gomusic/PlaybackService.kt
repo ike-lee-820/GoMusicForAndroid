@@ -220,6 +220,7 @@ class PlaybackService : MediaSessionService() {
                     // 持续爆裂的「炸音」。Manifest 已开启 usesCleartextTraffic，
                     // http 直链可正常播放；Detector 探测用的也正是这个原地址。
                     val raw = ins.first
+                    DevLog.media(raw, "插入曲库直链 档位=${ins.second}")
                     NmLog.note("解析到音源：${ins.second} -> $raw")
                     PlayCache.noteUrl(raw)
                     spec.withUri(Uri.parse(raw))
@@ -251,6 +252,7 @@ class PlaybackService : MediaSessionService() {
                     // 网易云 CDN 校验 Referer / UA，缺了会返回 403。
                     // 以前只在「已登录」时带，未登录用户拿到地址也全被 403 ——
                     // 这是「所有在线歌曲无法播放」的另一个根因。现在一律带。
+                    DevLog.media(url, "网易云 id=$nid 音质=$q 请求头=$NM_HEADERS")
                     NmLog.note("解析到播放地址：$url（网易云 id=$nid）")
                     // 交给 CacheDataSource：边播边缓存，播完即整首落盘。
                     // 切歌或换音质时 PlayCache.noteUrl 会清掉上一份

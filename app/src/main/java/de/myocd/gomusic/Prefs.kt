@@ -501,6 +501,18 @@ class Prefs(ctx: Context) {
     }
 
 
+    // ---------- 26.12.26：开发者模式 ----------
+
+    /** 「我的」页连点五次大标题开启；设置里可关闭 */
+    var devMode: Boolean
+        get() = sp.getBoolean("dev_mode_v1", false)
+        set(v) { sp.edit().putBoolean("dev_mode_v1", v).apply() }
+
+    /** 开发者模式内：把全部网络请求/响应写进 Download/gomusic/log */
+    var devLogToFile: Boolean
+        get() = sp.getBoolean("dev_log_to_file_v1", false)
+        set(v) { sp.edit().putBoolean("dev_log_to_file_v1", v).apply() }
+
     // ---------- 26.11.87：歌单原始封面（用于「复原封面」） ----------
 
     /** 歌单 id -> 更换封面之前的原始封面 URL / 本地 uri */

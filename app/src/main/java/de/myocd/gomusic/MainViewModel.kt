@@ -1483,6 +1483,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         L10n.choose(prefs.appLang)
         // 26.12.18：插入曲库索引持久化在 Prefs，启动即恢复（服务被回收重建时同理）
         InsertLib.ensure(app)
+        // 26.12.26：开发者模式日志开关按 Prefs 恢复（默认全关，不写文件不启线程）
+        DevLog.init(app)
+        refreshDevLogInfo()
     }
 
     fun setNmEnabled(on: Boolean) {
@@ -2162,6 +2165,49 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 这个开关只能在系统设置里由用户手动改，应用无法自己打开。
      */
     var batteryExempt by mutableStateOf(true); private set
+
+    // ---------- 26.12.26：开发者模式 ----------
+
+    /** 「我的」页连点五次大标题开启；设置里可管理 / 关闭 */
+    var devMode by mutableStateOf(prefs.devMode); private set
+    /** 是否把全部网络请求/响应写进 Download/gomusic/log */
+    var devLogEnabled by mutableStateOf(prefs.devLogToFile); private set
+    var devLogPath by mutableStateOf(""); private set
+    var devLogSizeText by mutableStateOf("0 B"); private set
+
+    fun enableDevMode() { setDevMode(true) }
+
+    fun setDevMode(on: Boolean) {
+        devMode = on
+        prefs.devMode = on
+        if (!on && devLogEnabled) setDevLogEnabled(false)
+        else {
+            DevLog.setEnabled(app, on && devLogEnabled)
+            refreshDevLogInfo()
+        }
+        toast(if (on) "开发者模式已开启，可在设置中管理" else "开发者模式已关闭")
+    }
+
+    fun setDevLogEnabled(on: Boolean) {
+        val eff = on && devMode
+        devLogEnabled = eff
+        prefs.devLogToFile = eff
+        DevLog.setEnabled(app, eff)
+        refreshDevLogInfo()
+        toast(if (eff) "已开始记录网络日志：${DevLog.dirText()}"
+        else "已停止记录网络日志，文件已保留")
+    }
+
+    fun clearDevLog() {
+        DevLog.clear(app)
+        refreshDevLogInfo()
+        toast("日志已清空")
+    }
+
+    fun refreshDevLogInfo() {
+        devLogPath = DevLog.path().ifBlank { DevLog.dirText() }
+        devLogSizeText = DevLog.sizeText()
+    }
 
     /** 重新读一次电池优化状态（设置页打开、从系统设置返回时调） */
     fun refreshBatteryExempt() {

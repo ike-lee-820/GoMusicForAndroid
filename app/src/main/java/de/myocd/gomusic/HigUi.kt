@@ -172,6 +172,9 @@ fun NavRail3(vm: MainViewModel, startInset: Dp = 0.dp) {
 fun MinePage(vm: MainViewModel) {
     val go = LocalGo.current
     var detail by remember { mutableStateOf<Int?>(null) }
+    // 26.12.26：2 秒内连点五次「我的」大标题开启开发者模式（时间窗滑动，
+    // 慢点不会累积；开启后仍可再点，只是提示已开启）。
+    val titleTaps = remember { mutableStateListOf<Long>() }
     val liked = remember(vm.favorites, vm.snapshots, vm.songMap) {
         vm.favorites.mapNotNull { id ->
             vm.songMap[id] ?: vm.snapshots[id] ?: vm.historySongs.firstOrNull { it.ssid == id }
@@ -183,7 +186,17 @@ fun MinePage(vm: MainViewModel) {
             .padding(horizontal = 20.dp),
     ) {
         // 26.11.82：与搜索 / 主页 / 私信 / 播客共用同一套大标题与设置按钮
-        HigPageHeader(vm, go, "我的")
+        HigPageHeader(vm, go, "我的", onTitleClick = {
+            val now = android.os.SystemClock.elapsedRealtime()
+            titleTaps.add(now)
+            while (titleTaps.isNotEmpty() && now - titleTaps.first() > 2_000L) {
+                titleTaps.removeAt(0)
+            }
+            if (titleTaps.size >= 5) {
+                titleTaps.clear()
+                vm.enableDevMode()
+            }
+        })
         Spacer(Modifier.height(18.dp))
         MineSection("我的歌单", "查看全部", go, onMore = { detail = 3 }) {
             MineCardRow(vm.playlists.map { it.name to it.cover }, go) {

@@ -45,6 +45,7 @@ private const val AVT = "urn:schemas-upnp-org:service:AVTransport:1"
 
 object DlnaCast {
     private val http = OkHttpClient.Builder()
+        .devLogged()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)

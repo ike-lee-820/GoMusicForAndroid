@@ -212,8 +212,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var insertBusy = false
     // 26.12.20：音质以实际直链为准。key = "$ssid|$档位"，value=null 表示探测失败。
     // 探测全程静默、无 toast、无提示，用户只看到最终规格文字变化。
-    var insertQuality by mutableStateOf<Map<String, InsertLib.Quality?>>(emptyMap()); private set
-    var insertCurrentQuality by mutableStateOf<InsertLib.Quality?>(null); private set
+    /**
+     * 26.12.42：插入曲库当前档位只在会话内保存，不写 prefs.nmLevel
+     * （那会污染网易云音质设置）。curLevel 对插入歌从这里取。
+     */
+    var insertLevelState by mutableStateOf(""); private set
     var showEq by mutableStateOf(false)
     var eqConfig by mutableStateOf(runCatching { prefs.eqConfig }.getOrDefault(EQ_FLAT))
         private set
@@ -1471,60 +1474,27 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 26.12.20：并发探测这些歌每个档位直链的**真实**音质（Range 读文件头）。
-     * 索引里的 audioQuality 只是占位，实际音质可能变动，标签一律以探测为准。
-     * 失败静默，不弹任何提示；结果写进 Compose state，UI 自动重组。
+     * 26.12.42：不再 Range 探测插入歌的真实码率。索引 `audioQuality` /
+     * `playLinks` 就是唯一真相，探测既多打请求又让标签与索引不一致。
+     * 保留空函数，老调用点不会编译失败；所有调用点已移除。
      */
-    fun probeInsertQualities(ssids: List<String>) {
-        val ids = ssids.filter { InsertLib.isInsert(it) }.distinct()
-        if (ids.isEmpty() || offline) return
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                coroutineScope {
-                    val pairs = ids.flatMap { ssid ->
-                        InsertLib.levels(ssid).map { lv -> ssid to lv }
-                    }
-                    val defs = ArrayList<Pair<String, kotlinx.coroutines.Deferred<InsertLib.Quality?>>>()
-                    for ((ssid, lv) in pairs) {
-                        defs += ("$ssid|$lv") to async { InsertLib.probeQuality(ssid, lv) }
-                    }
-                    val out = LinkedHashMap<String, InsertLib.Quality?>()
-                    for ((k, d) in defs) out[k] = d.await()
-                    out
-                }
-            }
-            insertQuality = insertQuality + res
-            val cid = curSsid
-            if (cid != null && InsertLib.isInsert(cid)) {
-                val real = InsertLib.playUrlWithLevel(cid, curLevel)?.second ?: curLevel
-                val key = "$cid|$real"
-                // 下载弹窗探测的是别的歌，别把当前播放已探到的规格清成 null
-                if (res.containsKey(key)) insertCurrentQuality = res[key]
-            }
-        }
-    }
+    fun probeInsertQualities(ssids: List<String>) { }
 
-    /**
-     * 26.12.21：网易云 / 本地歌曲的音质标签**绝对按原样**（nmLevelLabel），
-     * 不受插入曲库任何探测影响；只有插入歌曲才用直链探测出的实际规格。
-     */
-    fun insertLevelLabel(ssid: String?, lv: String, compact: Boolean = true): String {
-        if (ssid == null || !InsertLib.isInsert(ssid)) return nmLevelLabel(lv)
-        val key = "$ssid|$lv"
-        return if (insertQuality.containsKey(key))
-            insertQuality[key]?.label(compact) ?: "实际音质未知"
-        else "检测中…"
-    }
+    /** 26.12.42：插入歌曲档位名直接取索引 audioQuality 的中文名 */
+    fun insertLevelLabel(ssid: String?, lv: String, compact: Boolean = true): String =
+        if (ssid != null && InsertLib.isInsert(ssid)) InsertLib.levelLabel(ssid, lv)
+        else nmLevelLabel(lv)
 
     /**
      * 下载弹窗：只要这批里**有网易云/本地歌曲**，档位名一律走
-     * nmLevelLabel（网易云音质绝对正确，不能被插入歌曲的规格带偏）。
-     * 只有整批全是插入歌曲时，才显示直链探测出的实际规格。
+     * nmLevelLabel（网易云音质绝对正确，不能被插入歌曲带偏）。
+     * 只有整批全是插入歌曲时，才用索引 audioQuality 里的中文名。
      */
     fun downloadLevelLabel(songs: List<Song>, lv: String): String {
         val ins = songs.filter { InsertLib.isInsert(it.ssid) }
         if (ins.isEmpty() || ins.size != songs.size) return nmLevelLabel(lv)
-        return insertLevelLabel(ins.first().ssid, lv, compact = false)
+        // 26.12.42：全是插入歌时直接用索引给的音质名，不探测、不套固定档位
+        return InsertLib.levelLabelOf(ins.map { it.ssid }, lv)
     }
 
     /**
@@ -3400,12 +3370,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 只靠 prefs 的话，replaceMediaItem 拿到的是同一个 uri，
      * ExoPlayer 认为没变化，于是「音质切了，音源还是原来那份」。
      */
+    /** 26.12.42：插入歌的初始播放档位只取索引里真实存在的那几档 */
+    private fun toItemLevel(ssid: String): String {
+        if (!InsertLib.isInsert(ssid)) return prefs.nmLevel
+        val lv = InsertLib.levels(ssid)
+        return insertLevelState.takeIf { it in lv }
+            ?: lv.firstOrNull()
+            ?: prefs.nmLevel
+    }
+
     private fun toItem(s: Song): MediaItem {
         // 26.11.34：系统送进来的本地音频直接用文件 Uri，不走占位地址，
         // 也就不会去服务端取地址 / 探测音质。其余歌曲仍按音质参数解析。
         val uri = s.audioUri?.takeIf { it.isNotBlank() }
             ?.let { runCatching { Uri.parse(it) }.getOrNull() }
-            ?: Uri.parse("gomusic:///${s.ssid}?q=${quality}&nl=${prefs.nmLevel}")
+            ?: Uri.parse(
+                "gomusic:///${s.ssid}?q=${quality}&nl=${toItemLevel(s.ssid)}"
+            )
         return MediaItem.Builder()
             .setMediaId(s.ssid)
             .setUri(uri)
@@ -4453,9 +4434,20 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 26.11.81：切成 Compose 状态，切档位时播放器上的中文名才会立刻刷新 */
     var nmLevelState by mutableStateOf(prefs.nmLevel); private set
 
-    /** 当前网易云歌曲实际用的档位：菜单里高亮这一项 */
-    val curLevel: String get() =
-        nmLevelState.takeIf { it.isNotBlank() } ?: nmLevelOfQuality(quality)
+    /**
+     * 26.12.42：插入歌曲只认索引里有的档位 —— 全局 nmLevel（可能是
+     * jymaster 之类）不该高亮一个这首歌根本不存在的档位，也不能拿去取地址。
+     */
+    val curLevel: String get() {
+        val ins = curSsid?.takeIf { InsertLib.isInsert(it) }
+        if (ins != null) {
+            val lv = InsertLib.levels(ins)
+            return insertLevelState.takeIf { it in lv }
+                ?: lv.firstOrNull()
+                ?: (nmLevelState.takeIf { it.isNotBlank() } ?: nmLevelOfQuality(quality))
+        }
+        return nmLevelState.takeIf { it.isNotBlank() } ?: nmLevelOfQuality(quality)
+    }
 
     /**
      * 26.11.81：播放器进度条下方显示当前音质的中文名，随切歌 / 切档位实时变化。
@@ -4466,22 +4458,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val qualityDisplay: String get() = when {
         // 26.12.21：网易云 / 本地分支保持 26.12.19 原样，绝不掺入实际探测
         InsertLib.isInsert(curSsid) -> {
+            // 26.12.42：直接显示索引给的音质名，用实际命中的档位（缺档降级后）
             val real = InsertLib.playUrlWithLevel(curSsid!!, curLevel)?.second ?: curLevel
-            val cached = insertQuality["$curSsid|$real"]
-            when {
-                insertCurrentQuality != null -> insertCurrentQuality!!.label(true)
-                insertQuality.containsKey("$curSsid|$real") ->
-                    cached?.label(true) ?: "实际音质未知"
-                else -> "检测中…"
-            }
+            InsertLib.levelLabel(curSsid!!, real)
         }
         nmQualityMode -> nmLevelLabel(curLevel)
         else -> qualityLabel(quality)
     }
 
     fun updateQuality(k: String) {
-        // 网易云歌曲：档位存到 nmLevel，不动本地的 quality
-        if (k in NM_LEVELS) {
+        // 26.12.42：插入歌的档位写会话 state（不污染网易云 nmLevel），
+        // 即使这个档位不在 NM_LEVELS（source/max/ultra…）也能真正切过去
+        val ins = InsertLib.isInsert(curSsid)
+        if (ins) {
+            if (k == curLevel) return
+            insertLevelState = k
+        } else if (k in NM_LEVELS) {
             if (k == curLevel) return
             prefs.nmLevel = k
             nmLevelState = k
@@ -4497,7 +4489,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val old = c.getMediaItemAt(i)
             // 只改 uri 上的音质参数、保留原有元数据：
             // 之前要回头查 songsByIds 找 Song，查不到就静默放弃、什么都不发生
-            val uri = "gomusic:///${old.mediaId}?q=$quality&nl=${prefs.nmLevel}"
+            // 插入歌用会话档位，网易云 / 本地仍用 prefs.nmLevel
+            val nl = if (ins) insertLevelState else prefs.nmLevel
+            val uri = "gomusic:///${old.mediaId}?q=$quality&nl=$nl"
             val item = old.buildUpon().setUri(Uri.parse(uri)).build()
             val wasPlaying = c.isPlaying
             c.replaceMediaItem(i, item)
@@ -4596,13 +4590,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 c.getMediaItemAt(at).mediaId else ""
             val nextSsid = if (at + 1 in 0 until c.mediaItemCount)
                 c.getMediaItemAt(at + 1).mediaId else ""
-            PreCache.onQueue(app, curSsid, nextSsid, quality, p.nmLevel.takeIf { it.isNotBlank() })
+            // 注意：这里的 curSsid 是队列当前项的局部变量，不是 VM 属性
+            val queueLevel = if (InsertLib.isInsert(curSsid)) {
+                val lv = InsertLib.levels(curSsid)
+                insertLevelState.takeIf { it in lv } ?: lv.firstOrNull()
+            } else p.nmLevel.takeIf { it.isNotBlank() }
+            PreCache.onQueue(app, curSsid, nextSsid, quality, queueLevel)
             // 26.12.39：开关打开时，把当前 + 下一首另存为下载目录单文件。
             // 走 PreCache 导出的整首字节，零额外带宽；没准备好时才回退网络。
             if (p.listenCache) {
                 ListenSave.onQueue(
                     app, curSsid, nextSsid, quality,
-                    p.nmLevel.takeIf { it.isNotBlank() },
+                    queueLevel,
                     songs.toList(),
                     ::onListenSaved,
                 )
@@ -4878,9 +4877,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 songMap[id]?.coverUrl ?: item?.mediaMetadata?.artworkUri?.toString()
             )
             qualities = InsertLib.levels(id)
-            // 26.12.20：切到这首歌时静默探测各档位真实音质（不阻塞起播）
-            insertCurrentQuality = null
-            probeInsertQualities(listOf(id))
+            // 26.12.42：档位与音质名全部来自索引，不再切歌时 Range 探测
             qualitiesAbsent = emptySet()
             lyricJob = viewModelScope.launch {
                 val (lrc, yrc) = withContext(Dispatchers.IO) { InsertLib.lyricTracks(id) }
@@ -6050,15 +6047,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 26.12.18：插入曲库的档位直接来自 playLinks，不用打网易云探测；
             // 全是插入歌曲时立刻列出，不显示「正在查询」。
             if (insLevels.isNotEmpty() && ids.isEmpty()) {
-                // 26.12.20：以实际直链为准，探测每个档位的真实规格
-                probeInsertQualities(insSongs.map { it.ssid })
-                val levels = NM_LEVELS.filter { it in insLevels }
-                    .ifEmpty { insLevels }
+                // 26.12.42：全是插入歌时档位**只**来自各自 playLinks，
+                // 不再按 NM_LEVELS 过滤（会吞掉 source/max/ultra 这类档），
+                // 也不再退回固定全档；索引没给的档位一个都不显示。
+                val levels = insLevels
                 downloadLevelCount = levels.associateWith { lv ->
                     insSongs.count { lv in InsertLib.levels(it.ssid) }
                 }
                 downloadLevels = levels
-                downloadLevelsNote = "已确认 ${levels.size} 个实际可用档位"
+                downloadLevelsNote = "索引提供 ${levels.size} 个音质档位"
                 return@launch
             }
             val probes = withContext(Dispatchers.IO) {
@@ -6092,8 +6089,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 用户主动选择：不探测了，按常用档位下载（明确标注未确认） */
     fun downloadFallbackLevels() {
-        downloadLevels = NM_LEVELS.take(5)
-        downloadLevelsNote = "未确认档位，按常用档位下载；服务端缺档时自动降档"
+        val pick = downloadPick
+        val ins = pick?.songs?.filter { InsertLib.isInsert(it.ssid) }.orEmpty()
+        if (pick != null && ins.isNotEmpty() && ins.size == pick.songs.size) {
+            // 26.12.42：插入歌「常用档位」也只能是索引真的给过的，
+            // 不能拿 NM_LEVELS.take(5) 冒充
+            val levels = ins.flatMap { InsertLib.levels(it.ssid) }.distinct()
+            downloadLevels = levels
+            downloadLevelCount = levels.associateWith { lv ->
+                ins.count { lv in InsertLib.levels(it.ssid) }
+            }
+            downloadLevelsNote = "索引提供 ${levels.size} 个音质档位"
+        } else {
+            downloadLevels = NM_LEVELS.take(5)
+            downloadLevelsNote = "未确认档位，按常用档位下载；服务端缺档时自动降档"
+        }
     }
 
     /** ③④ 选完档位：只下网易云歌曲，按所选档位下载 */

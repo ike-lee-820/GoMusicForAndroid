@@ -1567,10 +1567,6 @@ fun ConfirmDialog(text: String, onDismiss: () -> Unit, onOk: () -> Unit) {
 fun DownloadQualitySheet(vm: MainViewModel, pick: MainViewModel.DownloadPick) {
     val go = LocalGo.current
     val levels = vm.downloadLevels
-    // 26.12.20：索引歌曲每个档位的真实规格以直链为准，静默探测后自动刷新标签
-    androidx.compose.runtime.LaunchedEffect(pick) {
-        vm.probeInsertQualities(pick.songs.map { it.ssid })
-    }
     GoSheet({ vm.closeDownloadPick() }, "下载 · 选择音质") {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -2371,20 +2367,19 @@ fun QualityMenu(vm: MainViewModel, tint: Color = LocalGo.current.on) {
         PIconBtn("quality", "音质", size = PlayerIconSpec.Func, tint = tint) {
             // 打开菜单才探测：探测要十几个请求，切歌时跑它会拖慢起播
             vm.probeQualities()
-            // 26.12.20：索引歌曲的实际音质以直链为准，打开菜单时静默重探
-            vm.curSsid?.let { vm.probeInsertQualities(listOf(it)) }
+            // 26.12.42：插入歌的档位与名称直接读索引，打开菜单不再发探测请求
             open = true
         }
         DropdownMenu(open, { open = false }) {
             // 26.12.18：插入曲库只列 playLinks 真正提供的档位，标签用索引里的中文名
-            val menuLevels = if (InsertLib.isInsert(vm.curSsid))
-                InsertLib.levels(vm.curSsid!!).ifEmpty { NM_LEVELS } else NM_LEVELS
+            // 26.12.42：插入歌只列 playLinks 里真实存在的档位，
+            // 没有固定全档兜底；网易云仍用 NM_LEVELS（音质绝对正确，不动）。
+            val ins = InsertLib.isInsert(vm.curSsid)
+            val menuLevels = if (ins) InsertLib.levels(vm.curSsid!!) else NM_LEVELS
             menuLevels.forEach { lv ->
-                // 26.12.21：网易云档位名绝对按原样；只有插入歌曲才换成
-                // 直链探测出的实际规格（用户说过插入音乐的音质不一定对）。
-                val lvLabel = if (InsertLib.isInsert(vm.curSsid))
-                    vm.insertLevelLabel(vm.curSsid, lv, false) else nmLevelLabel(lv)
-                val ok = lv !in absent
+                val lvLabel = if (ins) InsertLib.levelLabel(vm.curSsid!!, lv)
+                    else nmLevelLabel(lv)
+                val ok = ins || lv !in absent
                 val sel = lv == cur
                 DropdownMenuItem(
                     text = {

@@ -808,18 +808,26 @@ private fun PlayerMoreSheet(vm: MainViewModel, s: Song?, onClose: () -> Unit) {
                     if (subPage == 1) {
                         if (!vm.nmQualityMode) {
                         } else {
-                            NM_LEVELS.forEach { lv ->
-                                val ok = lv !in vm.qualitiesAbsent
+                            // 26.12.42：插入歌只列索引 playLinks 实际给的档位，
+                            // 不套用网易云固定全档；网易云分支完全不动
+                            val insMenu = InsertLib.isInsert(vm.curSsid)
+                            val menuLevels = if (insMenu)
+                                InsertLib.levels(vm.curSsid!!) else NM_LEVELS
+                            fun menuLabel(lv: String): String =
+                                if (insMenu) InsertLib.levelLabel(vm.curSsid!!, lv)
+                                else nmLevelLabel(lv)
+                            menuLevels.forEach { lv ->
+                                val ok = insMenu || lv !in vm.qualitiesAbsent
                                 val sel = lv == vm.curLevel
                                 Row(
                                     Modifier.fillMaxWidth().height(58.dp)
                                         .clickable {
                                             when {
-                                                !ok -> vm.toast("这首歌没有${nmLevelLabel(lv)}的音源")
+                                                !ok -> vm.toast("这首歌没有${menuLabel(lv)}的音源")
                                                 sel -> onClose()
                                                 else -> {
                                                     vm.updateQuality(lv)
-                                                    vm.toast("已切换到${nmLevelLabel(lv)}")
+                                                    vm.toast("已切换到${menuLabel(lv)}")
                                                     onClose()
                                                 }
                                             }
@@ -828,7 +836,7 @@ private fun PlayerMoreSheet(vm: MainViewModel, s: Song?, onClose: () -> Unit) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        nmLevelLabel(lv), fontSize = 17.sp,
+                                        menuLabel(lv), fontSize = 17.sp,
                                         color = when {
                                             !ok -> go.muted.copy(alpha = 0.45f)
                                             sel -> go.primary

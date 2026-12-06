@@ -1,63 +1,55 @@
-# GoMusic 26.12.41
+# GoMusic 26.12.42
 
-versionCode 245 / versionName `26.12.41`。**修「本地歌词试读失败、乱读」与「插入歌曲无法识别」**，按你给的新索引结构适配。
+versionCode 246 / versionName `26.12.42`。**插入曲库音质不再固定，直接按索引给的档位显示。**
 
-## ① 插入歌曲无法识别
+## 问题
 
-新例子是**数组**，且值后面带说明性注释：
+你给的例子里 `playLinks` 只有 `standard / higher / exhigh / lossless / hires`，`audioQuality` 给了对应中文名。但 App 里几处仍在用写死的固定档位表：
 
-```json
-"songName": "因为爱情",(搜索时如果插入歌名包含歌词就展示)
-"albumId": "6355",(专辑id，发现是该专辑详情页立即插入到第一首)
-"artistId": "2116",(歌手id插入歌手详情页)
-"lyrics": "...歌词json链接"
-```
-
-`repairJson` 会把字符串外的 `(…)` 和中文当成 JSON 语法原样输出，kotlinx 直接抛异常 → 整份索引 0 条 →  songs 里一首插入歌都没有。之前 26.12.37 只修了漏逗号 / 单引号，没覆盖注释。
-
-**改法**：新增 `stripJsonComments()`，在字符串外剥 `//` 行注释、`/* */` 块注释、`(…)` 与 `（…）` 括号说明；字符串内的 `http://`、TTML 的 `<p>(…)</p>`、歌词正文括号一律不碰。`parseRoots` 的整体解析与分段解析都用剥注释后的原文；`looksLikeIndex` 补 `lyrics` 结构信号；歌词字段除 `lyrics_ttml` / `ttml` 外认 `lyrics`、`lyric`、`lyricUrl`、`lyricsUrl`、`lyric_json`、`lyricJson`。
-
-数组、`albumId` / `artistId` 按 id 并入专辑 / 歌手详情页并**置于第一首**（`merge` 原有置顶逻辑不变），`level` 缺省按 0；搜索仍按歌名包含关键词展示。
-
-## ② 本地歌词试读失败、乱读
-
-两条根因：
-
-**歌词链接返回的是 JSON**。新索引用 `lyrics` 给一个歌词文件 URL，旧 `lyricTracks()` 只会 `parseTtml()`（要求内容含 `<p`）。链接若返回网易云 `/lyric`、`/lyric/new` 那类 JSON，一行都解析不出来；某些路径还会把 JSON 当纯文本逐行补时间轴铺到歌词页 —— 就是「乱读」。
-
-新增统一 `lyricTracks()`，按内容判别：
-
-| 内容 | 处理 |
+| 位置 | 旧行为 |
 |---|---|
-| TTML（含 `<p`） | 原有 `parseTtml`，逐字 span 时间轴保留 |
-| JSON（`/lyric`、`/lyric/new`、`{"lyrics":"…"}`） | 抽 `yrc` / `lrc` / `lyric` / `lyrics` / `text` / `content`；有字级 yrc 原文就直接交给 `WordLyricParser`，否则按行生成整行 YRC |
-| 普通 LRC / 纯文本 | `LyricNormalize` 归一化，无时间戳补递增轴 |
-| 识别不出的 JSON | 丢弃，绝不原样显示 |
+| 播放器「音质」子页 (`HigPlayer`) | `NM_LEVELS.forEach` —— 10 档全列，`jymaster`、`sky` 这些插入歌根本没有的也显示 |
+| `QualityMenu` | 插入歌 `InsertLib.levels(...).ifEmpty { NM_LEVELS }`，空档位时退回全档 |
+| 下载弹窗（全是插入歌） | `NM_LEVELS.filter { it in insLevels }` —— 索引给的 `source` / `max` / `ultra` 这类私有档**会被吞掉**，只剩 NM_LEVELS 里那几个 |
+| 「仍按常用档位下载」 | `NM_LEVELS.take(5)` —— 又列一遍固定 5 档 |
+| 档位名 | 插入歌用 Range 探测出的 `12.3M · 192k/32f`，不是索引里的「无损 / Hi-Res」 |
 
-URL 内容**成功才缓存**（HTML 错误页 / 空响应不缓存，下轮还能重试）；启动后台静默预取（6 并发、最多 24 条，不阻塞首帧）。`matchesAlias()` 增加**歌词文本命中搜索**：歌词里的词也能搜到这首插入歌，且搜索时绝不发网络请求。
+## 改法
 
-**本地文件读取乱码**。同名 `.lrc` 只认 UTF-8 BOM 和「UTF-8 解出 `\uFFFD` 就退 GBK」，UTF-16LE/BE BOM、无 BOM 的 GB18030 / Big5 会解出满屏控制字符；容器标签窗口里的二进制碎片解出乱码后也被逐行补时间轴。新增 `LocalLyricText`：
+**档位唯一来源 = 索引 `playLinks` 的键**。`InsertLib.levels()` 只把 keys 按已知顺序排一下，不补任何档位、不按 `NM_LEVELS` 过滤：
 
-- BOM（UTF-8 / UTF-16LE / UTF-16BE）优先，其余按乱码评分在 UTF-8 / GB18030 / GBK / Big5 / Windows-1252 里挑最像人读文本的一份；
-- `sanitize()` 删控制字符、二进制碎片行、LRC 元数据行 `[ar:]` / `[ti:]` / `[offset:]` …、JSON 结构行；**YRC 逐字行必须保留**，否则本地逐字时间轴会被误删；
-- 接进同名 `.lrc`、ID3 `enc=0` 解码、下载歌词文件 `readText`、歌词缓存命中判定与 `TagLyrics.candidates`。
+- 播放器音质子页、`QualityMenu`、下载弹窗、「常用档位」兜底全部改用它；
+- 插入歌 `qualitiesAbsent` 不再参与置灰（列表本身就是实际有的）；
+- `levels()` 为空时菜单就是空的，**不再退回 `NM_LEVELS`**；
+- 含 `source` / `max` / `ultra` 的旧索引照样完整列出。
+
+**档位名直接看索引 `audioQuality`**：新增 `InsertLib.levelLabel(ssid, lv)` / `levelLabelOf(...)`，返回「标准 / 较高 / 极高 / 无损 / Hi-Res」，索引没写标签就显示档位 key 本身。不再用 `nmLevelLabel`（那是网易云固定码率名），也不再显示 Range 探测规格。
+
+**探测全停**：`probeInsertQualities()` 改成空实现，切歌、打开音质菜单、打开下载弹窗都不再对每条直链发 Range 请求 —— 索引就是唯一真相，也少一批网络请求。进度条下方当前音质、下载弹窗标签同步改成索引中文名。
+
+**切换档位真正生效且不串味**：新增会话内 `insertLevelState`：
+
+- `curLevel` 对插入歌只认 `InsertLib.levels()` 里有的档位，全局 `nmLevel=jymaster` 时自动落到索引第一档，不会高亮一个不存在的档位；
+- `updateQuality()` 对插入歌唱会话 state 并写进 uri `nl`，PlaybackService 据此 `playUrlWithLevel` 取对应直链；即使档位不在 `NM_LEVELS`（`source` / `max` / `ultra`）也能切；
+- **不写 `prefs.nmLevel`**，网易云音质设置不被污染；`toItemLevel()` 给初始播放 uri、`PreCache` / `ListenSave` 的档位参数同步跟随。
+
+**网易云音质绝对正确，一行未动**：`NM_LEVELS`、`nmLevelLabel`、`availableLevels`、`updateQuality` 非插入分支、混合选中下载仍走 `nmLevelLabel`。
 
 ## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| 你给的数组 + 括号注释示例 | 解析 1 条，id / 歌名 / 5 档直链 / albumId / artistId / lyrics 全在 ✅ |
-| 字符串内 `(Live)`、`http://…(2)`、TTML `<p>(前奏)</p>` | 全部保留，不被当注释剥掉 ✅ |
-| `//` 与 `/* */` 注释、纯 JSON 数组 | 都能解析 ✅ |
-| 歌词链接 5 种返回形态（含 `/lyric/new`、纯文本） | 都出标准 LRC + YRC ✅ |
-| UTF-8 BOM / UTF-16LE / GBK / UTF-8 同名 .lrc | 都解出正确中文 ✅ |
-| 元数据行 / 二进制碎片 / JSON 行 | 删掉，LRC 与 YRC 行保留 ✅ |
-| 歌词内容命中搜索 | 「爱情」「风经过」命中，无关词不命中 ✅ |
+| 本次例子 5 档 | 菜单/下载只列这 5 档，`jymaster`/`sky` 等不出现 ✅ |
+| 含 `source`/`max`/`ultra` 的旧例子 | 8 档完整列出，不被 `NM_LEVELS` 吞 ✅ |
+| 标签 | 标准/较高/极高/无损/Hi-Res，自定义档中文名直出 ✅ |
+| 下载弹窗 + 常用档位兜底 | 只列索引档位 ✅ |
+| 全局 nmLevel=jymaster 播插入歌 | 自动落到 standard，切换 hires / ultra 生效且 `prefs.nmLevel` 不变 ✅ |
+| 网易云 `curLevel` / 切档 / NM_LEVELS | 原样 ✅ |
+| 混合选中下载 | 仍以 `nmLevelLabel` 为准 ✅ |
 
 ## 说明
 
-- 你附的 5 个音频链接解析服务全部「请求失败」，沙盒直连该域仍 403，**没读到真实索引、没做实机插入/播放/搜索验收**，实现按示例结构 + 常见歌词 JSON 变体写的，以 CI 编译＋签名校验为准。若真实索引不带注释，剥注释逻辑对严格 JSON 完全无副作用。
-- 歌词链接若需要登录 / 特定 Referer 才能取，预取与播放时会静默失败显示「暂无歌词」，缓存不会写入错误页；把能打开时的源码前 500 字符发我可继续适配。
-- 离线曲库仍无感：无设置入口、无提示、启动加载失败静默沿用旧索引。插入歌的 `lyrics` 链接只在播放 / 后台预取时拉，搜索不联网。
-- 「搜索歌词」目前对**已缓存/内嵌**歌词文本生效；链接歌词在后台预取完成后才参与匹配。若你那句注释的意思只是「歌名包含搜索词就展示」，这条本来就一直支持。
-- 26.12.40 的熄屏歌词快照、26.12.39 的资料库视频过滤，以及更早改动全部保留。
+- 索引里 `audioQuality` 没写中文名的档位会显示档位 key（如 `source`），不编造音质；补齐索引里的标签即可显示中文。
+- 缺档降级播放仍保留：请求某档而 `playLinks` 没给时 `playUrlWithLevel` 会向相邻档找一条可用直链，进度条下方显示的是**实际命中**那档的索引名称。这是内部容错，不额外显示档位。
+- 沙盒直连该域仍 403，**未读取真实索引、未做实机画面/播放验收**，以 CI 编译＋签名校验为准。
+- 26.12.41 的插入索引注释解析 / 歌词链接、26.12.40 的熄屏歌词快照，以及更早改动全部保留。

@@ -634,14 +634,30 @@ object InsertLib {
 
     // ------------------------------------------------------------ 音质 / 播放
 
-    /** 这首歌实际提供的档位（按已知档位顺序排，未知档位排后面） */
+    /**
+     * 26.12.42：这首歌**实际提供**的档位，完全来自索引 `playLinks` 的键。
+     * 不补固定档位、不按 NM_LEVELS 过滤（索引给的 source/max/ultra 也照列），
+     * 只按已知顺序排一下；索引里没有的档位一个都不显示。
+     */
     fun levels(ssid: String): List<String> {
         val keys = entry(ssid)?.playLinks?.keys ?: return emptyList()
         return KNOWN.filter { it in keys } + keys.filter { it !in KNOWN }.sorted()
     }
 
-    // 26.12.21：音质标签统一由 ViewModel 的探测 state 提供；网易云歌曲
-    // 走 nmLevelLabel 原样，插入歌曲走这里探测出的实际规格。
+    /**
+     * 26.12.42：档位名直接用索引 `audioQuality` 里的中文名（标准 / 无损 /
+     * Hi-Res…）。不再用写死的 nmLevelLabel，也不再显示 Range 探测出的码率规格
+     * —— 索引写什么就显示什么，没写标签就显示档位 key 本身。
+     */
+    fun levelLabel(ssid: String, lv: String): String {
+        val e = entry(ssid) ?: return lv
+        return e.audioQuality[lv]?.takeIf { it.isNotBlank() }?.trim() ?: lv
+    }
+
+    /** 多首插入歌混合下载时，取第一首给了中文名的标签 */
+    fun levelLabelOf(ssids: List<String>, lv: String): String =
+        ssids.asSequence().map { levelLabel(it, lv) }
+            .firstOrNull { it != lv } ?: lv
 
     // ------------------------------------------------------------ 实际音质探测
 

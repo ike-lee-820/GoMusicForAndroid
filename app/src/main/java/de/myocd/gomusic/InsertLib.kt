@@ -412,7 +412,7 @@ object InsertLib {
     /** 后台预取歌词链接（静默、限并发，失败不提示），让「歌词命中搜索」尽快可用 */
     fun prefetchLyricUrls(entries: List<Entry> = items) {
         val urls = entries.map { it.ttml }
-            .filter { it.startsWith("http") && it !in lyricUrlCache }
+            .filter { it.startsWith("http") && !lyricUrlCache.containsKey(it) }
             .distinct().take(24)
         if (urls.isEmpty()) return
         val scope = kotlinx.coroutines.CoroutineScope(

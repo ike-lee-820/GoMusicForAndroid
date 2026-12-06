@@ -300,6 +300,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (offline) return
         offline = true
         songs = LocalLib.songs(app, prefs.downloads)
+        // 26.12.40：离线要改读本地标签歌词，不能让上一首的在线歌词状态卡住
+        restoreLyricForCurrent("网络断开", force = true)
         toast("网络已断开，进入离线模式")
     }
 
@@ -775,6 +777,81 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private var lyricJob: Job? = null
     /** 正在为哪一首加载歌词（与 lyricSsid 分开：后者是「已加载好」的那首） */
     private var lyricLoadingFor: String? = null
+    /** 26.12.40：刚从磁盘快照恢复、播放器尚未接管的歌曲 id */
+    private var snapshotSsid: String? = null
+    private var lastLyricRestoreAt = 0L
+
+    /**
+     * 26.12.40：VM 重建（熄屏 / Doze / 进程被回收）后先读磁盘快照立刻出词。
+     *
+     * 关键：**不写 lyricSsid** —— 那样 attach → onItem 会以为「这首歌已加载好」
+     * 直接 return，逐字时间轴 / 罗马音永远补不回来。快照只负责让歌词页不空白，
+     * 完整模型由后面的 onItem 重新联网（或读本地标签）拿到后覆盖。
+     *
+     * 30 分钟内的快照还会恢复歌词页开关，熄屏前正在看歌词、点亮后仍在原处。
+     */
+    private fun restoreLyricFromSnapshot() {
+        val snap = LyricSnapshot.read(app) ?: return
+        val clean = LyricNormalize.normalize(snap.lrc)
+        if (clean.isBlank()) return
+        snapshotSsid = snap.ssid
+        curSsid = snap.ssid
+        lyric = lyricLines(clean)
+        installWordLyric(null, snap.ssid, clean, persist = false)
+        lyricLoading = false
+        lyricSsid = null
+        lyricLoadingFor = null
+        if (LyricSnapshot.uiFresh(snap)) {
+            showLyrics = snap.showLyrics
+            showLyricsSheet = snap.showLyricsSheet
+            // 熄屏前若停在播放器的歌词分页，点亮后仍在原处
+            showPlayer = snap.showPlayer
+            playerPage = snap.playerPage
+        }
+        NmLog.note("歌词快照恢复：${snap.ssid} ${lyric.size} 行")
+    }
+
+    /**
+     * 26.12.40：按当前 online / offline 状态重新取一次当前歌曲的歌词。
+     *
+     * 熄屏时网络回调会把 offline 翻转、冷启动时 load() 与 MediaController
+     * 连接是并发的；以前 load() 会无条件清空 lyric / wordLyric 并取消
+     * lyricJob，却不重新加载 —— 歌词就此永久空白，直到切歌。
+     * 这里统一负责「清标记 → 重新走 onItem」，且只在 controller 已就绪时做。
+     */
+    private fun restoreLyricForCurrent(reason: String, force: Boolean = false) {
+        val id = curSsid ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastLyricRestoreAt < 1_500L) return
+        val item = controller?.currentMediaItem ?: run {
+            // 播放器还没连上：保留快照歌词，attach() 自己会调 onItem
+            NmLog.note("歌词恢复[$reason]：播放器未就绪，等待连接")
+            return
+        }
+        lastLyricRestoreAt = now
+        lyricJob?.cancel()
+        lyricLoadingFor = null
+        lyricSsid = null
+        val same = item.mediaId == id
+        NmLog.note("歌词恢复[$reason]：id=$id same=$same")
+        onItem(item, false, keepVisible = same && lyric.isNotEmpty())
+    }
+
+    /** 26.12.40：每次回前台（onStart / 点亮屏幕）检查歌词是否还活着 */
+    private fun ensureLyricAfterForeground() {
+        val id = curSsid ?: return
+        if (lyricJob?.isActive == true && lyricLoadingFor == id) return
+        if (lyricSsid == id && lyric.isNotEmpty()) return
+        restoreLyricForCurrent("回前台", force = true)
+    }
+
+    /** 26.12.40：熄屏 / 退到后台时记下歌词页开关，VM 重建后能回到原处 */
+    fun onAppBackground() {
+        // 同步写几 KB：熄屏后进程可能立刻被回收，异步协程来不及落盘
+        runCatching {
+            LyricSnapshot.writeUi(app, showLyrics, showLyricsSheet, showPlayer, playerPage)
+        }
+    }
     var qualities by mutableStateOf<List<String>>(emptyList()); private set
     /** 确认没有音源的档位：菜单里置灰。请求失败没探出来的不算在内 */
     var qualitiesAbsent by mutableStateOf<Set<String>>(emptySet()); private set
@@ -985,11 +1062,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 翻译结果已经持久化在 transCache，切歌回来 / 重开应用后 wordLyric 是重新
      * 解析的，必须把缓存译文重新贴一次，否则「翻译完下次又不显示」。
      */
-    private fun installWordLyric(w: WordLyric?, id: String, lrc: String) {
+    private fun installWordLyric(
+        w: WordLyric?, id: String, lrc: String, persist: Boolean = true,
+    ) {
         wordLyricSsid = id
         // 26.12.10：显示层最后一道防线 —— 绝不让结构化文本进逐字模型
         val safe = LyricNormalize.normalize(lrc)
         wordLyric = w ?: WordLyricParser.parse(lrc = safe)
+        // 26.12.40：落一份持久快照，进程被回收后 VM 重建也能立刻出词。
+        // 写文件放 IO；持久化译文贴在下面，不影响这里的文本快照。
+        if (persist) viewModelScope.launch(Dispatchers.IO) {
+            LyricSnapshot.writeLyrics(app, id, safe)
+        }
         val cached = transCache[id]?.map {
             // 26.12.10：旧版可能把一整段 JSON「歌词」翻好存进译文缓存，
             // 贴回去又是一屏 JSON；结构化文本一律清成空行。
@@ -1209,13 +1293,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 26.12.34：进离线立刻停掉整首预缓存，别在没网时空转 8 秒读超时
             if (!online) { PreCache.cancel(); ListenSave.cancel() }
             if (!online) {
-                // 26.11.99：清掉「在线加载超时」留下的空歌词缓存，否则切回
-                // 同一首歌时 onItem 的 id == lyricSsid 会直接复用那份空结果。
-                lyricJob?.cancel()
-                lyric = emptyList()
-                wordLyric = null
-                lyricSsid = null
-                lyricLoadingFor = null
+                // 26.12.40：以前这里无条件清空 lyric / wordLyric 并取消 lyricJob，
+                // 却不重新加载 —— 熄屏 WLAN 休眠 / Doze 触发一次网络回调，歌词
+                // 就永久空白；冷启动时还会把 attach 刚发起的加载任务一起取消。
+                // 现在改为「清标记 + 按离线分支重取」，已有的词先留着不闪屏，
+                // 由 onItem(keepVisible=true) 后台换成文件内嵌歌词。
+                restoreLyricForCurrent("离线重取", force = true)
             }
             songs = withContext(Dispatchers.IO) {
                 if (online) buildLocalLibrary() else LocalLib.songs(app, prefs.downloads)
@@ -1223,6 +1306,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             loading = false
             if (wasOffline && online) {
                 toast("网络已恢复，已退出离线模式")
+                // 26.12.40：离线期间用本地 LRC 顶着，联网后把逐字 / 罗马音补回来
+                restoreLyricForCurrent("联网恢复", force = true)
                 // 26.11.100：离线期间曲库可能变过，恢复联网时清掉旧搜索结果，
                 // 有搜索词就立刻重搜一次，避免停留在离线前那批旧歌上。
                 if (query.isNotBlank()) forceRefreshSearch()
@@ -4585,18 +4670,29 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         onItem(item, false)
     }
 
-    private fun onItem(item: MediaItem?, count: Boolean) {
+    private fun onItem(item: MediaItem?, count: Boolean, keepVisible: Boolean = false) {
         val id = item?.mediaId?.takeIf { it.isNotEmpty() }
         curSsid = id
         curIndex = controller?.currentMediaItemIndex ?: 0
         if (id == null) {
+            // 26.12.40：服务被回收 / 控制器队列还没恢复时，别把刚从磁盘
+            // 快照恢复出来的歌词抹掉；等 attach 拿到真实 MediaItem 再接管。
+            val keepSnap = snapshotSsid != null && lyric.isNotEmpty()
+            if (keepSnap) {
+                curSsid = snapshotSsid
+                lyricLoading = false
+                return
+            }
             lyric = emptyList()
+            wordLyric = null
             lyricLoading = false
             lyricSsid = null
             qualities = emptyList()
             qualitiesAbsent = emptySet()
             return
         }
+        // 一旦拿到真实曲目，快照阶段结束
+        snapshotSsid = null
         // 同一首歌（切音质后会再次走到这里）：歌词不用重来、也不该重复计播放。
         //
         // 但必须同时确认歌词确实已经加载好了 —— 只判 id == lyricSsid 会卡死：
@@ -4616,9 +4712,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (id == lyricLoadingFor) return
         lyricJob?.cancel()
         lyricLoadingFor = id
-        lyric = emptyList()
-        // 逐字模型必须跟着切歌清掉，否则会残留上一首的 YRC 时间轴
-        wordLyric = null
+        // 26.12.40：restore 重取同一首歌时先留着旧词，加载完整体覆盖，
+        // 不出现「熄屏回来一点开歌词就白屏」。切歌时 keepVisible=false 照旧清空。
+        if (!keepVisible) {
+            lyric = emptyList()
+            // 逐字模型必须跟着切歌清掉，否则会残留上一首的 YRC 时间轴
+            wordLyric = null
+        }
         lyricLoading = true
         qualities = emptyList()
         qualitiesAbsent = emptySet()
@@ -5136,6 +5236,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     fun onAppForeground() {
         checkStoragePermissionGain()
+        // 26.12.40：点亮屏幕 / 回前台先看歌词是否还在；空了就按当前网络重取
+        runCatching { ensureLyricAfterForeground() }
         runCatching { probeRoutes() }
         runCatching { autoInsertLib() }
         runCatching { replayPendingDeletes() }
@@ -6528,6 +6630,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // 放在最后：初始化顺序依赖上面的属性
     init {
+        // 26.12.40：必须在 load() / MediaController 连接之前恢复歌词，
+        // 否则熄屏回来先白屏，等网络判定与控制器连接都好了才出词。
+        runCatching { restoreLyricFromSnapshot() }
         runCatching { connectivity?.registerDefaultNetworkCallback(netCallback) }
         // 26.12.9：启动读缓存 + 全量扫描一次，之后不再自动刷新
         loadLibraryAtStart()

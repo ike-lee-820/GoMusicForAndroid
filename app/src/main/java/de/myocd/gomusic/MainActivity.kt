@@ -147,6 +147,13 @@ class MainActivity : ComponentActivity() {
         vm.onAppForeground()
     }
 
+    override fun onStop() {
+        // 26.12.40：熄屏 / 切后台时记下歌词页开关与当前词，进程被回收后
+        // VM 重建能回到原处，而不是歌词空白 + 歌词页被关掉
+        runCatching { vm.onAppBackground() }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // 每一项独立兜底，任何一项失败都不影响其余

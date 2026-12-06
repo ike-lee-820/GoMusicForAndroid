@@ -1,106 +1,71 @@
-# GoMusic 26.12.39
+# GoMusic 26.12.40
 
-versionCode 243 / versionName `26.12.39`。
+versionCode 244 / versionName `26.12.40`。**修「熄屏后打开歌词会丢失」。**
 
-**本版含两项修复**：① 纠正「边听边缓存」的含义（另存到下载目录的正式单文件）；② **资料库不再把视频扫进来**。两项都在同一个未发布版本里，装这一个 APK 即可。
+## 根因
 
-**26.12.38 我把「缓存」理解错了**：做成了 `cacheDir/playcache` 里的播放缓存，会被设置里「清除缓存」清掉。你要的是**保存到歌曲下载目录、不会被缓存清理的正式文件**。这版按这个口径重做。
+三条叠在一起，全在 `MainViewModel` 的歌词状态上：
 
-## 现在的「边听边缓存」
+1. **熄屏 WLAN 休眠 / Doze → 网络回调 → 清词不重取**。
+   `onLost` / `onCapabilitiesChanged` 会触发 `load()` 或 `enterOffline()`；`load()` 判 `!online` 时执行
+   ```
+   lyricJob?.cancel(); lyric = emptyList(); wordLyric = null
+   lyricSsid = null; lyricLoadingFor = null
+   ```
+   这原本只是想清掉「在线超时留下的空歌词缓存」，但**连已经显示好的歌词一起清了**，而且清完没有任何重新加载 —— `onItem` 只在连接播放器 / 切歌时触发，熄屏回前台不会再调。于是歌词永久空白，直到切下一首。
 
-**设置 → 存储 → 边听边缓存**，默认**关闭**，打开才生效（符合「可在设置打开」）。开关下面显示保存目录 `Download/GoMusic/音乐`。
+2. **冷启动竞态**：`init` 里 `load()`（异步判网）与 `MediaController.buildAsync()` 并发。`attach → onItem` 可能先开始加载歌词，随后 `load()` 的协程恢复、判为离线，把刚启动的 `lyricJob` 取消并清空所有标记 —— 歌词彻底丢失。熄屏后系统回收 Activity / 进程再点亮，正好命中这条。
 
-打开后，播放时静默地把**整首当前 + 整首下一首**串行另存为：
+3. **联网恢复不补词**：离线期间用文件内嵌 LRC 顶着，`lyricSsid` 已写成当前 id，联网后 `onItem` 直接 return，逐字时间轴 / 罗马音回不来。
 
-- `Download/GoMusic/音乐/` 下的**单个音频文件**，歌名/歌手/专辑/封面/六轨歌词全部内嵌（沿用 26.11.98 的 FLAC Vorbis / MP3 ID3 单文件链路）
-- 登记进下载记录，出现在「已下载」和资料库
-- **不在 cacheDir**：设置里「清除缓存」、系统「清除缓存」都清不掉；只有「清空下载」会删
-- 不进下载任务队列、不弹通知、不吐 toast，正常听歌无感
+另外 `showLyrics` / `showLyricsSheet` / `showPlayer` / `playerPage` 都是纯内存 state，Activity 一重建就回到封面页 —— 视觉上也是「歌词没了」。
 
-默认关的原因：不擅自往你的下载目录写文件。旧设备没有这个 key 也是关。
+## 修复
 
-## 零额外带宽
+### 持久快照，进程被杀也能立刻出词
 
-不做「播放一遍 + 再下载一遍」：
+新增 `LyricSnapshot`，写到 **`filesDir/lyric_snapshot.json`**（不是 `cacheDir`，设置里「清除缓存」清不掉）：
 
-1. `PreCache` 把整首从 SimpleCache 读到 EOF 时，**顺手把同一份完整字节**写到 `cacheDir/listenraw/<直链 SHA-256>.bin`；只有完整读到 EOF 才 rename 成正式中间文件，中断 / 800MB 上限截断一律删掉，不会拿半首歌打坏文件。
-2. `ListenSave` 把它交给 `LocalLib.download` 新增的 `audioSource` 参数，直接复制 + 打标签落盘；同时传 `urlOverride`，**连取地址请求都不发**。
-3. 中间产物没准备好（刚起播、被清过缓存）才回退网络下载，仍用已知直链。
+- `installWordLyric()` 每次装词时落一份「当前 ssid + 归一化 LRC + 时间」；
+- `MainActivity.onStop()`（熄屏 / 切后台）**同步**记下 `showLyrics` / `showLyricsSheet` / `showPlayer` / `playerPage`，进程立刻被杀也来得及写；
+- VM `init` **最先** `restoreLyricFromSnapshot()`：恢复行级歌词（`WordLyricParser.parse(lrc=...)`，高亮滚动照常）与页面开关，30 分钟内的快照才恢复页面状态，隔天启动不会突然弹歌词页；
+- **故意不写 `lyricSsid`** —— 否则 attach 的 `onItem` 以为「已加载好」直接 return，逐字/罗马音永远补不回来。快照只负责不空白，完整模型由 `onItem` 后台重新拿到后覆盖；
+- 快照里 LRC 为空（无歌词的歌）直接作废，不会重启后显示上一首的词。
 
-导出时仍会补一次封面与歌词（曲库 `Song` 常不带封面、歌词必须写进标签），其余补名 / 补 id 请求跳过。
+### 清状态就必须重取
 
-## 与播放缓存解耦
+新增 `restoreLyricForCurrent(reason, force)`：取消旧任务、清 `lyricSsid`/`lyricLoadingFor`，按**当前** online/offline 重新走一次 `onItem(item, false)`；controller 还没连上就什么都不做，等 `attach()` 自己调 `onItem`；1.5 秒内重复原因去重。
 
-撤销 26.12.38 对播放 SimpleCache 的开关控制：`LocalDirectDataSourceFactory` / `PlaybackService` / `PreCache` 恢复 26.12.34 常开行为，本地 `file://`/`content://` 音源仍永远直通（26.12.23 防高位深 WAV 炸音不变）。
+接入四处：
 
-| | 播放内部 SimpleCache | 边听边缓存产物 |
-|---|---|---|
-| 位置 | `cacheDir/playcache` | `Download/GoMusic/音乐/` |
-| 用途 | 播放加速、切歌命中 | 用户可见正式文件 |
-| 「清除缓存」 | 清掉 | **不受影响** |
-| 受开关控制 | 否，常开 | 是 |
+| 位置 | 行为 |
+|---|---|
+| `load()` 判离线 | 不再清空歌词，改「离线重取」读文件内嵌词 |
+| `load()` 联网恢复 | 重新取在线逐字 / 罗马音 |
+| `enterOffline()` | 立刻切到本地标签歌词 |
+| `onAppForeground()`（onStart / 点亮屏幕） | 歌词为空 / 标记不一致 / 任务已死就重取；已好则跳过，不重复打请求 |
 
-## 跳过与取消
-
-- 跳过：已下载同档位、设备本地文件、离线、同轮进行中；拿不到直链也跳过（下次切歌重试）
-- 关闭开关 / 切到离线 / 服务销毁：取消正在进行的另存任务，**已写好的文件保留**
-- 打开开关：立刻对当前 + 下一首排队，不用等切歌
+`onItem` 配套：新增 `keepVisible`（同一首重取时**先留着旧词不闪屏**，加载完整体覆盖；切歌仍照旧清空）、`onItem(null)` 在控制器队列还没恢复时保留刚恢复的快照词、`snapshotSsid` 标记接管时机。
 
 ## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| 默认 / 旧设备无 key | 关 ✓ |
-| 「清除缓存」清掉 listenraw | 下载目录文件完好 ✓ |
-| 开关关 / 已下载 / 本地文件 / 进行中 | 四类跳过 ✓ |
-| raw 完整 → audioSource | 零额外带宽 ✓ |
-| raw 缺失 / 截断 | urlOverride + 网络回退 ✓ |
-| 完整 EOF / 中断 / 截断 | 只有第一种产出 raw ✓ |
-| 单文件 + 元信息内嵌 + 下载记录 | ✓ |
-
-
-## 资料库不再把视频扫进来
-
-**根因**：`LocalLibrary` / `LocalAudio` 各有一份 `AUDIO_EXT`，里面混进了 **`mp4`、`3gp`** 这类视频容器。26.12.22 的「完全扫描所有文件」按扩展名收文件，`MediaMetadataRetriever` 又能从 mp4 里读出标题、专辑、封面，于是视频被组装成一首正常 `Song` 进了资料库。另外资料库「导入音频」的 SAF 带了 `application/octet-stream`，文件选择器里选到视频也不会被拦。
-
-**新增 `AudioTypes.kt`，全项目收成一处判定**
-
-- 音频白名单：你点名的 **MP3 / WMA / WAV / APE / FLAC / OGG / AAC 全在**，另含 m4a / m4b / opus / aiff / dsf / dff / wv / tta / mka / caf / ac3 / mid 等；**去掉全部视频容器**。
-- 视频黑名单：`mp4 m4v mov mkv webm avi flv f4v wmv asf mpg mpeg ts m2ts 3gp 3g2 rmvb vob ogv …`。
-- `isVideoRef()` 是**保守黑名单**：只拦能从 Uri / 显示名里明确认出视频扩展的，`content://media/external/audio/media/12345` 这种没有扩展名的系统音频 id 一律保留，不会误删正常歌曲。
-- `hasExt()`：部分 ROM 的 `DISPLAY_NAME` 不带扩展名，这时不按扩展名拒绝，交给 MIME 与统一闸门 —— 比改之前更宽容，不会丢歌。
-
-**四路汇总全部加闸门**
-
-| 入口 | 过滤 |
-|---|---|
-| ① MediaStore | 增查 `MIME_TYPE`，`video/*` 直接跳过；有扩展名的显示名必须命中音频白名单 |
-| ② 已下载 | `add()` 统一闸门 + 下载插入前判 `rec.audio` |
-| ③ 手动导入 | 按 `DISPLAY_NAME` 过滤；历史里存过的视频 Uri 扫描时跳过；SAF 去掉 `application/octet-stream` |
-| ④ 全盘递归 | `isAudioName()` 走统一白名单，`mp4` 不再命中 |
-
-`songOfUri()`、`insertLibrarySongs()`、`LocalAudio.urisFrom()`（系统分享 / 打开方式）也接同一判定，视频即使被标成音频 MIME 或用「打开方式」送进来也拒绝。
-
-**旧缓存里的视频一次清干净**
-
-- `readCache()` 回读时先滤掉可识别的视频条目；
-- 缓存文件升到 **`library_cache_v2.json`**，26.12.9 起的 v1 整体不读 —— 启动本来就会跑一次全量扫描，直接重建一份干净的缓存。「从资料库移除」的 hidden 集合在 Prefs 里，不受影响。
-
-### 等效验证（资料库）
-
-| 场景 | 结果 |
-|---|---|
-| 7 种点名格式 | 全部仍收 ✅ |
-| 18 种视频容器 / jpg·txt·apk·pdf·zip | 全部拒收 ✅ |
-| MediaStore 里 mp4 被标成 `audio/mp4` | 按名字拒 ✅ |
-| MediaStore `DISPLAY_NAME` 无扩展名 + `audio/*` | 收（不误杀）✅ |
-| 手动导入 video.mp4 / 文件选择器 | 拒 ✅ |
-| `content://…/media/12345` 无扩展名 | 保留 ✅ |
-| 旧 v1 缓存 | 整体失效，启动重建 ✅ |
+| 熄屏前歌词页状态 | 全部落盘 ✅ |
+| 熄屏中网络断开 | 离线本地词重取，词仍在 ✅ |
+| 进程回收 → VM 重建 | 立刻出词，`lyricSsid=null` 待补逐字 ✅ |
+| 冷启动 `load()` 判离线、控制器未连上 | 不清词、等 attach ✅ |
+| 只熄屏不杀进程、回前台 | 已好不重取；被清空则自动重取 ✅ |
+| 离线本地词 → 联网 | 重新取在线逐字 ✅ |
+| 切歌 | 旧词不残留，快照换成新歌 ✅ |
+| 无歌词歌曲 | 快照作废，不串上一首 ✅ |
+| 「清除缓存」 | 快照完好 ✅ |
+| 30 分钟外启动 | 只恢复文本，不自动弹歌词页 ✅ |
 
 ## 说明
 
-- 你这次附的 50 个链接解析服务全部「请求失败」，沙盒直连这些域仍 403；**未做实机播放 / 画面 / 文件管理验收**，以 CI 编译＋签名校验为准。
-- 中间产物 `listenraw` 在 cacheDir，清缓存会删掉，但那只是导出用的副本，最终文件已在下载目录；清掉后下一首自动回退网络补。
-- 保存的是你正在听的那个音质档位；同一首歌换音质会再存一份（与「已下载」多档位行为一致）。
-- 26.12.38 的设置入口、26.12.37 的离线曲库宽容解析、26.12.34 的整首预缓存，以及更早改动全部保留。
+- 恢复出来的是**行级 LRC**（高亮、滚动、译文都在），逐字扫光 / 罗马音要等 `onItem` 重新拉一次（联网歌几百毫秒，离线歌读文件标签）。不是「回退」，是先把页面填上再升级。
+- 快照在 `filesDir`，只有卸载 App / 清除应用数据才会没；没歌词的歌会主动作废。
+- 页面开关只在 30 分钟内的快照恢复，避免隔天打开 App 突然停在歌词页。
+- 沙盒接口与索引地址仍 403，**未做实机熄屏 / 画面验收**，以 CI 编译＋签名校验为准；建议实机验证「熄屏 → 等 1 分钟 → 点亮 → 打开歌词」。
+- 26.12.39 的资料库视频过滤与边听边缓存、26.12.38 的设置开关，以及更早改动全部保留。

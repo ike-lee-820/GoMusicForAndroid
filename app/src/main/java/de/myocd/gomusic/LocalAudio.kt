@@ -8,7 +8,6 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
-import java.nio.charset.Charset
 import java.security.MessageDigest
 
 /**
@@ -87,11 +86,10 @@ object LocalAudio {
         val f = file ?: runCatching { uri.path?.let(::File) }.getOrNull() ?: return null
         val lrc = File(f.parentFile, f.nameWithoutExtension + ".lrc")
         if (!lrc.isFile) return null
-        val b = lrc.readBytes()
-        val body = if (b.size >= 3 && b[0] == 0xEF.toByte() &&
-            b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) b.copyOfRange(3, b.size) else b
-        val u = String(body, Charsets.UTF_8)
-        return if ('\uFFFD' in u) runCatching { String(body, Charset.forName("GBK")) }.getOrDefault(u) else u
+        // 26.12.41：UTF-16 / GB18030 / Big5 与乱码过滤统一交给文本层，
+        // 以前只认 UTF-8 BOM + GBK，UTF-16 的 .lrc 会解出满屏控制字符「乱读」
+        return runCatching { LocalLyricText.sanitize(LocalLyricText.decode(lrc.readBytes())) }
+            .getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     private fun lyricFile(ctx: Context, id: String): File =
@@ -123,7 +121,10 @@ object LocalAudio {
         val tracks = runCatching { TagLyrics.all(ctx, uri, 0L, file) }.getOrDefault(LyricRaw())
         val sidecar = sidecarLrc(uri, file)
         val lrc = runCatching {
-            val n = LyricNormalize.normalize(sidecar ?: tracks.lrc)
+            // 26.12.41：容器标签解出的二进制碎片 / 元数据行先滤掉，
+            // 再归一化；否则乱码会被逐行补时间轴铺到歌词页
+            val source = LocalLyricText.sanitize(sidecar ?: tracks.lrc)
+            val n = LyricNormalize.normalize(source)
             // 同名 .lrc 可能只有纯文本，补上递增时间轴才能进滚动歌词
             if (n.isNotBlank() && !LRC_TAG.containsMatchIn(n)) timedPlain(n) else n
         }.getOrDefault("").takeIf { it.isNotBlank() }.orEmpty()
@@ -143,9 +144,11 @@ object LocalAudio {
     fun loadLyric(ctx: Context, id: String, audioUri: String?, file: File? = null): String {
         val cached = lyricOf(ctx, id)
         if (cached.isNotBlank()) {
-            // 26.12.10：旧版可能把 YRC / JSON 原文整段缓存成「纯文本歌词」，
-            // 归一化后为空说明这份缓存是坏的，删掉重读。
-            val n = LyricNormalize.normalize(cached)
+            // 26.12.10：旧版可能把 YRC / JSON 原文整段缓存成「纯文本歌词」。
+            // 26.12.41：先按统一文本层滤乱码再归一化，旧缓存里的二进制
+            // 碎片不会被当成歌词返回（「试读失败 / 乱读」）。
+            val safe = LocalLyricText.sanitize(cached)
+            val n = LyricNormalize.normalize(safe)
             if (n.isNotBlank() && LRC_TAG.containsMatchIn(n)) return n
             clearLyric(ctx, id)
         }

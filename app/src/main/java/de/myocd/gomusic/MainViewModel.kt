@@ -1421,6 +1421,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 prefs.insertLibAt = System.currentTimeMillis()
                 songs = withContext(Dispatchers.IO) { buildLocalLibrary() }
                 NmLog.note("离线曲库：已落盘 ${raw.length} 字符 / ${entries.size} 条，曲库共 ${songs.size} 首")
+                // 26.12.41：歌词是链接时后台静默预取（限并发、不阻塞首帧），
+                // 之后「歌词内容命中搜索」与播放取词都直接读缓存
+                runCatching { InsertLib.prefetchLyricUrls(entries) }
                 synchronized(aggregateCache) { aggregateCache.clear() }
                 nmPageCache.clear()
 

@@ -1,71 +1,63 @@
-# GoMusic 26.12.40
+# GoMusic 26.12.41
 
-versionCode 244 / versionName `26.12.40`。**修「熄屏后打开歌词会丢失」。**
+versionCode 245 / versionName `26.12.41`。**修「本地歌词试读失败、乱读」与「插入歌曲无法识别」**，按你给的新索引结构适配。
 
-## 根因
+## ① 插入歌曲无法识别
 
-三条叠在一起，全在 `MainViewModel` 的歌词状态上：
+新例子是**数组**，且值后面带说明性注释：
 
-1. **熄屏 WLAN 休眠 / Doze → 网络回调 → 清词不重取**。
-   `onLost` / `onCapabilitiesChanged` 会触发 `load()` 或 `enterOffline()`；`load()` 判 `!online` 时执行
-   ```
-   lyricJob?.cancel(); lyric = emptyList(); wordLyric = null
-   lyricSsid = null; lyricLoadingFor = null
-   ```
-   这原本只是想清掉「在线超时留下的空歌词缓存」，但**连已经显示好的歌词一起清了**，而且清完没有任何重新加载 —— `onItem` 只在连接播放器 / 切歌时触发，熄屏回前台不会再调。于是歌词永久空白，直到切下一首。
+```json
+"songName": "因为爱情",(搜索时如果插入歌名包含歌词就展示)
+"albumId": "6355",(专辑id，发现是该专辑详情页立即插入到第一首)
+"artistId": "2116",(歌手id插入歌手详情页)
+"lyrics": "...歌词json链接"
+```
 
-2. **冷启动竞态**：`init` 里 `load()`（异步判网）与 `MediaController.buildAsync()` 并发。`attach → onItem` 可能先开始加载歌词，随后 `load()` 的协程恢复、判为离线，把刚启动的 `lyricJob` 取消并清空所有标记 —— 歌词彻底丢失。熄屏后系统回收 Activity / 进程再点亮，正好命中这条。
+`repairJson` 会把字符串外的 `(…)` 和中文当成 JSON 语法原样输出，kotlinx 直接抛异常 → 整份索引 0 条 →  songs 里一首插入歌都没有。之前 26.12.37 只修了漏逗号 / 单引号，没覆盖注释。
 
-3. **联网恢复不补词**：离线期间用文件内嵌 LRC 顶着，`lyricSsid` 已写成当前 id，联网后 `onItem` 直接 return，逐字时间轴 / 罗马音回不来。
+**改法**：新增 `stripJsonComments()`，在字符串外剥 `//` 行注释、`/* */` 块注释、`(…)` 与 `（…）` 括号说明；字符串内的 `http://`、TTML 的 `<p>(…)</p>`、歌词正文括号一律不碰。`parseRoots` 的整体解析与分段解析都用剥注释后的原文；`looksLikeIndex` 补 `lyrics` 结构信号；歌词字段除 `lyrics_ttml` / `ttml` 外认 `lyrics`、`lyric`、`lyricUrl`、`lyricsUrl`、`lyric_json`、`lyricJson`。
 
-另外 `showLyrics` / `showLyricsSheet` / `showPlayer` / `playerPage` 都是纯内存 state，Activity 一重建就回到封面页 —— 视觉上也是「歌词没了」。
+数组、`albumId` / `artistId` 按 id 并入专辑 / 歌手详情页并**置于第一首**（`merge` 原有置顶逻辑不变），`level` 缺省按 0；搜索仍按歌名包含关键词展示。
 
-## 修复
+## ② 本地歌词试读失败、乱读
 
-### 持久快照，进程被杀也能立刻出词
+两条根因：
 
-新增 `LyricSnapshot`，写到 **`filesDir/lyric_snapshot.json`**（不是 `cacheDir`，设置里「清除缓存」清不掉）：
+**歌词链接返回的是 JSON**。新索引用 `lyrics` 给一个歌词文件 URL，旧 `lyricTracks()` 只会 `parseTtml()`（要求内容含 `<p`）。链接若返回网易云 `/lyric`、`/lyric/new` 那类 JSON，一行都解析不出来；某些路径还会把 JSON 当纯文本逐行补时间轴铺到歌词页 —— 就是「乱读」。
 
-- `installWordLyric()` 每次装词时落一份「当前 ssid + 归一化 LRC + 时间」；
-- `MainActivity.onStop()`（熄屏 / 切后台）**同步**记下 `showLyrics` / `showLyricsSheet` / `showPlayer` / `playerPage`，进程立刻被杀也来得及写；
-- VM `init` **最先** `restoreLyricFromSnapshot()`：恢复行级歌词（`WordLyricParser.parse(lrc=...)`，高亮滚动照常）与页面开关，30 分钟内的快照才恢复页面状态，隔天启动不会突然弹歌词页；
-- **故意不写 `lyricSsid`** —— 否则 attach 的 `onItem` 以为「已加载好」直接 return，逐字/罗马音永远补不回来。快照只负责不空白，完整模型由 `onItem` 后台重新拿到后覆盖；
-- 快照里 LRC 为空（无歌词的歌）直接作废，不会重启后显示上一首的词。
+新增统一 `lyricTracks()`，按内容判别：
 
-### 清状态就必须重取
-
-新增 `restoreLyricForCurrent(reason, force)`：取消旧任务、清 `lyricSsid`/`lyricLoadingFor`，按**当前** online/offline 重新走一次 `onItem(item, false)`；controller 还没连上就什么都不做，等 `attach()` 自己调 `onItem`；1.5 秒内重复原因去重。
-
-接入四处：
-
-| 位置 | 行为 |
+| 内容 | 处理 |
 |---|---|
-| `load()` 判离线 | 不再清空歌词，改「离线重取」读文件内嵌词 |
-| `load()` 联网恢复 | 重新取在线逐字 / 罗马音 |
-| `enterOffline()` | 立刻切到本地标签歌词 |
-| `onAppForeground()`（onStart / 点亮屏幕） | 歌词为空 / 标记不一致 / 任务已死就重取；已好则跳过，不重复打请求 |
+| TTML（含 `<p`） | 原有 `parseTtml`，逐字 span 时间轴保留 |
+| JSON（`/lyric`、`/lyric/new`、`{"lyrics":"…"}`） | 抽 `yrc` / `lrc` / `lyric` / `lyrics` / `text` / `content`；有字级 yrc 原文就直接交给 `WordLyricParser`，否则按行生成整行 YRC |
+| 普通 LRC / 纯文本 | `LyricNormalize` 归一化，无时间戳补递增轴 |
+| 识别不出的 JSON | 丢弃，绝不原样显示 |
 
-`onItem` 配套：新增 `keepVisible`（同一首重取时**先留着旧词不闪屏**，加载完整体覆盖；切歌仍照旧清空）、`onItem(null)` 在控制器队列还没恢复时保留刚恢复的快照词、`snapshotSsid` 标记接管时机。
+URL 内容**成功才缓存**（HTML 错误页 / 空响应不缓存，下轮还能重试）；启动后台静默预取（6 并发、最多 24 条，不阻塞首帧）。`matchesAlias()` 增加**歌词文本命中搜索**：歌词里的词也能搜到这首插入歌，且搜索时绝不发网络请求。
+
+**本地文件读取乱码**。同名 `.lrc` 只认 UTF-8 BOM 和「UTF-8 解出 `\uFFFD` 就退 GBK」，UTF-16LE/BE BOM、无 BOM 的 GB18030 / Big5 会解出满屏控制字符；容器标签窗口里的二进制碎片解出乱码后也被逐行补时间轴。新增 `LocalLyricText`：
+
+- BOM（UTF-8 / UTF-16LE / UTF-16BE）优先，其余按乱码评分在 UTF-8 / GB18030 / GBK / Big5 / Windows-1252 里挑最像人读文本的一份；
+- `sanitize()` 删控制字符、二进制碎片行、LRC 元数据行 `[ar:]` / `[ti:]` / `[offset:]` …、JSON 结构行；**YRC 逐字行必须保留**，否则本地逐字时间轴会被误删；
+- 接进同名 `.lrc`、ID3 `enc=0` 解码、下载歌词文件 `readText`、歌词缓存命中判定与 `TagLyrics.candidates`。
 
 ## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| 熄屏前歌词页状态 | 全部落盘 ✅ |
-| 熄屏中网络断开 | 离线本地词重取，词仍在 ✅ |
-| 进程回收 → VM 重建 | 立刻出词，`lyricSsid=null` 待补逐字 ✅ |
-| 冷启动 `load()` 判离线、控制器未连上 | 不清词、等 attach ✅ |
-| 只熄屏不杀进程、回前台 | 已好不重取；被清空则自动重取 ✅ |
-| 离线本地词 → 联网 | 重新取在线逐字 ✅ |
-| 切歌 | 旧词不残留，快照换成新歌 ✅ |
-| 无歌词歌曲 | 快照作废，不串上一首 ✅ |
-| 「清除缓存」 | 快照完好 ✅ |
-| 30 分钟外启动 | 只恢复文本，不自动弹歌词页 ✅ |
+| 你给的数组 + 括号注释示例 | 解析 1 条，id / 歌名 / 5 档直链 / albumId / artistId / lyrics 全在 ✅ |
+| 字符串内 `(Live)`、`http://…(2)`、TTML `<p>(前奏)</p>` | 全部保留，不被当注释剥掉 ✅ |
+| `//` 与 `/* */` 注释、纯 JSON 数组 | 都能解析 ✅ |
+| 歌词链接 5 种返回形态（含 `/lyric/new`、纯文本） | 都出标准 LRC + YRC ✅ |
+| UTF-8 BOM / UTF-16LE / GBK / UTF-8 同名 .lrc | 都解出正确中文 ✅ |
+| 元数据行 / 二进制碎片 / JSON 行 | 删掉，LRC 与 YRC 行保留 ✅ |
+| 歌词内容命中搜索 | 「爱情」「风经过」命中，无关词不命中 ✅ |
 
 ## 说明
 
-- 恢复出来的是**行级 LRC**（高亮、滚动、译文都在），逐字扫光 / 罗马音要等 `onItem` 重新拉一次（联网歌几百毫秒，离线歌读文件标签）。不是「回退」，是先把页面填上再升级。
-- 快照在 `filesDir`，只有卸载 App / 清除应用数据才会没；没歌词的歌会主动作废。
-- 页面开关只在 30 分钟内的快照恢复，避免隔天打开 App 突然停在歌词页。
-- 沙盒接口与索引地址仍 403，**未做实机熄屏 / 画面验收**，以 CI 编译＋签名校验为准；建议实机验证「熄屏 → 等 1 分钟 → 点亮 → 打开歌词」。
-- 26.12.39 的资料库视频过滤与边听边缓存、26.12.38 的设置开关，以及更早改动全部保留。
+- 你附的 5 个音频链接解析服务全部「请求失败」，沙盒直连该域仍 403，**没读到真实索引、没做实机插入/播放/搜索验收**，实现按示例结构 + 常见歌词 JSON 变体写的，以 CI 编译＋签名校验为准。若真实索引不带注释，剥注释逻辑对严格 JSON 完全无副作用。
+- 歌词链接若需要登录 / 特定 Referer 才能取，预取与播放时会静默失败显示「暂无歌词」，缓存不会写入错误页；把能打开时的源码前 500 字符发我可继续适配。
+- 离线曲库仍无感：无设置入口、无提示、启动加载失败静默沿用旧索引。插入歌的 `lyrics` 链接只在播放 / 后台预取时拉，搜索不联网。
+- 「搜索歌词」目前对**已缓存/内嵌**歌词文本生效；链接歌词在后台预取完成后才参与匹配。若你那句注释的意思只是「歌名包含搜索词就展示」，这条本来就一直支持。
+- 26.12.40 的熄屏歌词快照、26.12.39 的资料库视频过滤，以及更早改动全部保留。

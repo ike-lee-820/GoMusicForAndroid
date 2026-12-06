@@ -599,7 +599,8 @@ object LocalLib {
             } else {
                 u.path?.let { File(it).takeIf { f -> f.exists() }?.readBytes() }
             }
-            bytes?.decodeToString() ?: ""
+            // 26.12.41：旧歌词文件可能是 GBK / UTF-16，统一按 BOM + 乱码评分解码
+            bytes?.let { LocalLyricText.decode(it) } ?: ""
         }.getOrDefault("")
     }
 

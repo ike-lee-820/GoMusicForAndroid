@@ -93,7 +93,8 @@ object TagLyrics {
         // 26.12.10：所有候选先归一化 —— yrc / JSON 解析成 LRC，制作信息行
         // 与识别不出的结构化数据直接丢弃；绝不给一段 JSON 补时间轴。
         return out.mapNotNull { c ->
-            val n = LyricNormalize.normalize(c.text)
+            // 26.12.41：标签窗口里的二进制碎片解出乱码不能直接当歌词
+            val n = LyricNormalize.normalize(LocalLyricText.sanitize(c.text))
             if (n.isBlank()) return@mapNotNull null
             val timed = c.timed || LRC.containsMatchIn(n)
             val rank = when {
@@ -356,10 +357,8 @@ object TagLyrics {
             }
             2 -> String(x, Charsets.UTF_16BE)
             3 -> String(x, Charsets.UTF_8)
-            else -> {
-                val u = String(x, Charsets.UTF_8)
-                if ('\uFFFD' in u) String(x, Charset.forName("GBK")) else u
-            }
+            // 26.12.41：ID3 enc=0 常是 GBK / GB18030，统一按乱码评分挑编码
+            else -> LocalLyricText.decode(x)
         }
     } catch (e: Exception) {
         String(x, Charsets.UTF_8)

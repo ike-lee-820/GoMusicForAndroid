@@ -3,6 +3,7 @@ package de.myocd.gomusic
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -201,8 +202,61 @@ object InsertLib {
     /** 结构信号，不做 JSON 解析 —— 容错原文必须能过这一关 */
     private fun looksLikeIndex(s: String): Boolean = listOf(
         "songName", "playLinks", "playlinks", "audioQuality",
-        "lyrics_ttml", "albumId", "artistId", "songs", "tracks", "music",
+        "lyrics_ttml", "lyrics", "albumId", "artistId",
+        "songs", "tracks", "music",
     ).any { s.contains(it, ignoreCase = true) }
+
+    /**
+     * 26.12.41：索引源码里带**说明性注释**时整份解析会失败 —— 用户示例里
+     * 值后面直接跟 `(专辑id，发现是该专辑详情页立即插入到第一首)` 这种半角/
+     * 全角括号注释，repairJson 会把括号和中文当成 JSON 语法的一部分输出，
+     * kotlinx 直接抛异常 → 0 条 → 「插入歌曲无法识别」。
+     *
+     * 只在**字符串外**剥注释：`//` 行注释、`/* */` 块注释、`(…)` / `（…）`
+     * 括号说明。URL（字符串内的 `http://`）、TTML 里的 `<p>(…)</p>`、
+     * 歌词正文里的括号一律不碰。
+     */
+    private fun stripJsonComments(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var inStr = false
+        var quote = '\u0000'
+        var esc = false
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (inStr) {
+                out.append(c)
+                if (esc) { esc = false; i++; continue }
+                if (c == '\\') { esc = true; i++; continue }
+                if (c == quote) inStr = false
+                i++; continue
+            }
+            when {
+                c == '"' || c == '\'' -> { inStr = true; quote = c; out.append(c); i++ }
+                c == '/' && i + 1 < raw.length && raw[i + 1] == '/' -> {
+                    while (i < raw.length && raw[i] != '\n') i++
+                }
+                c == '/' && i + 1 < raw.length && raw[i + 1] == '*' -> {
+                    i += 2
+                    while (i + 1 < raw.length && !(raw[i] == '*' && raw[i + 1] == '/')) i++
+                    i = (i + 2).coerceAtMost(raw.length)
+                }
+                c == '(' || c == '（' -> {
+                    val close = if (c == '(') ')' else '）'
+                    i++
+                    var depth = 1
+                    while (i < raw.length && depth > 0) {
+                        if (raw[i] == c) depth++
+                        else if (raw[i] == close) depth--
+                        i++
+                    }
+                    // 注释前的逗号保留；若注释后面紧跟新字段，repairJson 会补逗号
+                }
+                else -> { out.append(c); i++ }
+            }
+        }
+        return out.toString()
+    }
 
     /** HTML 源码里查看/复制常见的实体还原；&amp; 必须放最后避免二次解 */
     private fun htmlUnescape(s: String): String = s
@@ -330,11 +384,46 @@ object InsertLib {
     fun hasOnlineMeta(id: String): Boolean =
         namesFromJson()["s$id"]?.isNotBlank() == true
 
-    /** 搜索匹配：除标题/歌手/专辑外，也认在线查到的标准歌名 */
+    /**
+     * 26.12.41：搜索匹配除标题 / 歌手 / 专辑 / 在线别名外，也认**歌词文本**。
+     * 歌词是内嵌文本或已经拉过的链接内容时直接参与匹配，不在这里发网络请求
+     * （搜索每敲一个字都会调，绝不能阻塞）。
+     */
     fun matchesAlias(ssid: String, k: String): Boolean {
         if (k.isBlank()) return false
         val e = entry(ssid) ?: return false
-        return e.searchAlias.contains(k, true)
+        if (e.searchAlias.contains(k, true)) return true
+        return lyricForSearch(ssid).contains(k, true)
+    }
+
+    /** 歌词链接内容只在成功时缓存，播放切歌 / 搜索都能复用，不重复下载 */
+    private val lyricUrlCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 供搜索用的歌词纯文本：绝不做网络请求 */
+    private fun lyricForSearch(ssid: String): String {
+        val raw = entry(ssid)?.ttml.orEmpty()
+        if (raw.isBlank()) return ""
+        val body = if (raw.startsWith("http")) lyricUrlCache[raw].orEmpty() else raw
+        if (body.isBlank()) return ""
+        return runCatching { LyricNormalize.normalize(body) }
+            .getOrDefault(body).lines().joinToString(" ") { it.trim() }
+    }
+
+    /** 后台预取歌词链接（静默、限并发，失败不提示），让「歌词命中搜索」尽快可用 */
+    fun prefetchLyricUrls(entries: List<Entry> = items) {
+        val urls = entries.map { it.ttml }
+            .filter { it.startsWith("http") && it !in lyricUrlCache }
+            .distinct().take(24)
+        if (urls.isEmpty()) return
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()
+        )
+        val sem = kotlinx.coroutines.sync.Semaphore(6)
+        urls.forEach { u -> scope.launch {
+            sem.acquire()
+            try { runCatching { fetchLyricUrl(u) }.getOrNull() }
+            finally { sem.release() }
+        } }
     }
 
     /** 按 level 升序（0 最前）给搜索结果排序 */
@@ -348,7 +437,8 @@ object InsertLib {
      * 单引号改双引号、漏逗号补逗号、丢尾逗号。合法 JSON 原样不变。
      */
     private fun repairJson(raw: String): String {
-        val s = raw.trim().removePrefix("\uFEFF")
+        // 26.12.41：先剥掉字符串外的说明注释，再修单引号 / 漏逗号 / 尾逗号
+        val s = stripJsonComments(raw).trim().removePrefix("\uFEFF")
         val out = StringBuilder(s.length + 32)
         var inStr = false
         var quote = '"'
@@ -395,17 +485,29 @@ object InsertLib {
 
     /** 整体解析优先；失败再按顶层 JSON 值切段（NDJSON / 多对象连排） */
     private fun parseRoots(raw: String): List<JsonElement> {
+        // 26.12.41：剥注释后的原文也要参与整体解析与分段，避免「带注释的
+        // 索引整体解析失败、分段又用未剥注释的原文」导致两种都失败。
+        val cleaned = stripJsonComments(raw)
         runCatching { Http.json.decodeFromString<JsonElement>(repairJson(raw)) }
+            .getOrNull()?.let { return listOf(it) }
+        runCatching { Http.json.decodeFromString<JsonElement>(cleaned) }
             .getOrNull()?.let { return listOf(it) }
         runCatching { Http.json.decodeFromString<JsonElement>(raw) }
             .getOrNull()?.let { return listOf(it) }
         val out = ArrayList<JsonElement>()
-        for (chunk in splitTopLevelJson(raw)) {
+        for (chunk in splitTopLevelJson(cleaned)) {
             val e = runCatching { Http.json.decodeFromString<JsonElement>(repairJson(chunk)) }
                 .getOrNull()
                 ?: runCatching { Http.json.decodeFromString<JsonElement>(chunk) }.getOrNull()
             if (e != null) out += e
         }
+        if (out.isEmpty())
+            for (chunk in splitTopLevelJson(raw)) {
+                val e = runCatching { Http.json.decodeFromString<JsonElement>(repairJson(chunk)) }
+                    .getOrNull()
+                    ?: runCatching { Http.json.decodeFromString<JsonElement>(chunk) }.getOrNull()
+                if (e != null) out += e
+            }
         return out
     }
 
@@ -494,7 +596,10 @@ object InsertLib {
                 albumId = albumId,
                 artistId = artistId,
                 level = lvl,
-                ttml = str(o, "lyrics_ttml", "lyricsTtml", "ttml", "lyric_ttml", "lyrics"),
+                // 26.12.41：新索引用 `lyrics`，可能是内嵌 TTML/LRC，
+                // 也可能是一个指向歌词 JSON / LRC 的链接
+                ttml = str(o, "lyrics_ttml", "lyricsTtml", "ttml", "lyric_ttml",
+                    "lyrics", "lyric", "lyricUrl", "lyricsUrl", "lyric_json", "lyricJson"),
                 artistName = str(o, "artistName", "artist", "singer", "arName")
                     .ifBlank { names["r$artistId"].orEmpty() },
                 albumName = str(o, "albumName", "album", "alName")
@@ -854,16 +959,33 @@ object InsertLib {
 
     // ------------------------------------------------------------ TTML 歌词
 
-    /** lyrics_ttml 可能是内嵌文本，也可能是一个 URL；调用点在 IO 线程 */
+    /** lyrics_ttml / lyrics 可能是内嵌文本，也可能是歌词文件 URL；调用点在 IO 线程 */
     fun ttml(ssid: String): String {
         val raw = entry(ssid)?.ttml.orEmpty()
-        if (raw.isBlank()) return ""
-        if (!raw.startsWith("http")) return raw
-        return runCatching {
-            Http.client.newCall(Request.Builder().url(raw).build()).execute().use { r ->
-                if (!r.isSuccessful) "" else r.body?.string().orEmpty()
-            }
-        }.getOrDefault("")
+        if (raw.isBlank() || !raw.startsWith("http")) return raw
+        lyricUrlCache[raw]?.let { return it }
+        return fetchLyricUrl(raw)
+    }
+
+    private fun fetchLyricUrl(url: String): String = runCatching {
+        Http.client.newCall(
+            Request.Builder().url(url).header("User-Agent", INDEX_UA).build()
+        ).execute().use { r ->
+            if (!r.isSuccessful) return ""
+            val body = r.body?.string().orEmpty()
+            // 26.12.41：HTML 错误页 / 空响应不进缓存，下轮还能重试
+            val t = body.trim()
+            if (t.isEmpty() || t.startsWith("<!", true) || t.startsWith("<html", true)) return ""
+            lyricUrlCache[url] = body
+            body
+        }
+    }.getOrDefault("")
+
+    /** JSON 歌词对象里的字段：可能是字符串，也可能是 {"lyric":"…"} 这种包装 */
+    private fun lyricTextOf(e: kotlinx.serialization.json.JsonElement?): String = when (e) {
+        is kotlinx.serialization.json.JsonObject ->
+            str(e, "lyric", "lyrics", "text", "content", "value", "url", "link", "name")
+        else -> textOf(e)
     }
 
     private data class Span(val start: Long, val dur: Long, val text: String)
@@ -965,6 +1087,81 @@ object InsertLib {
         return lrc to yrc
     }
 
-    /** 给播放链路：返回 (标准 LRC, 逐字 YRC) */
-    fun lyricTracks(ssid: String): Pair<String, String> = parseTtml(ttml(ssid))
+    /**
+     * 26.12.41：给播放链路的**统一歌词入口**，返回 (标准 LRC, 逐字 YRC)。
+     *
+     * `lyrics` 字段可能是：内嵌 TTML、内嵌 LRC / 纯文本、或指向歌词 JSON /
+     * LRC 文件的链接。以前只认 TTML（要求含 `<p`），链接回来的是网易云
+     * `/lyric`、`/lyric/new` 这类 JSON 时一行歌词都解析不出来 —— 这就是
+     * 「本地歌词试读失败、乱读」：JSON 要么被丢掉，要么被当纯文本逐行铺开。
+     *
+     * 现在按内容判别：TTML → parseTtml；JSON → 抽 yrc / lrc / lyric / lyrics
+     * 并保留字级时间轴；LRC / 纯文本 → 归一化 + 无时间戳补轴；最后都生成
+     * 一份整行 YRC，保证新版歌词页有逐字模型而不是空。
+     */
+    fun lyricTracks(ssid: String): Pair<String, String> {
+        val raw = ttml(ssid)
+        if (raw.isBlank()) return "" to ""
+        return lyricTracksFrom(raw)
+    }
+
+    private fun lyricTracksFrom(raw: String): Pair<String, String> {
+        val t = raw.trim()
+        // ① TTML（<p begin=…>）
+        if (t.contains("<p", true)) return parseTtml(raw)
+        // ② JSON：网易云 /lyric、/lyric/new 响应或 {"lyrics":"[mm:ss]…"}
+        if (t.startsWith("{")) {
+            val obj = runCatching {
+                Http.json.parseToJsonElement(t) as? JsonObject
+            }.getOrNull()
+            if (obj != null) {
+                val yrcRaw = lyricTextOf(obj["yrc"])
+                val lrcRaw = lyricTextOf(obj["lrc"])
+                val plain = listOf("lyrics", "lyric", "text", "content")
+                    .firstNotNullOfOrNull { lyricTextOf(obj[it]).takeIf { x -> x.isNotBlank() } }
+                    .orEmpty()
+                var lrc = runCatching { LyricNormalize.normalize(lrcRaw) }.getOrDefault("")
+                if (lrc.isBlank()) lrc = runCatching { LyricNormalize.normalize(plain) }.getOrDefault("")
+                if (lrc.isBlank()) lrc = runCatching { LyricNormalize.normalize(yrcRaw) }.getOrDefault("")
+                lrc = timedLrc(lrc)
+                if (lrc.isBlank()) return "" to ""
+                val hasWord = yrcRaw.isNotBlank() && runCatching {
+                    WordLyricParser.parseYrc(yrcRaw).any { !it.meta && it.text.isNotBlank() }
+                }.getOrDefault(false)
+                return lrc to (if (hasWord) yrcRaw else lrcToYrc(lrc))
+            }
+        }
+        // ③ 普通 LRC / 纯文本 / 识别不出的 JSON（交给归一化丢弃，绝不原样显示）
+        val lrc = timedLrc(runCatching { LyricNormalize.normalize(raw) }.getOrDefault(""))
+        if (lrc.isBlank()) return "" to ""
+        return lrc to lrcToYrc(lrc)
+    }
+
+    /** 无时间戳的纯文本歌词补递增时间轴，否则滚动歌词没有行可定位 */
+    private fun timedLrc(lrc: String): String {
+        if (lrc.isBlank()) return ""
+        if (Regex("""\[\d{1,3}:\d{2}""").containsMatchIn(lrc)) return lrc
+        val lines = lrc.lines().map { it.trim() }
+            .filter { it.isNotEmpty() && !LyricNormalize.isStructuredLine(it) }
+        if (lines.isEmpty()) return ""
+        return lines.mapIndexed { i, line ->
+            val sec = i * 5
+            "[%02d:%02d.00]%s".format(sec / 60, sec % 60, line)
+        }.joinToString("\n")
+    }
+
+    /** 行级 LRC → 整行一个字组的 YRC，逐字模型不会空 */
+    private fun lrcToYrc(lrc: String): String {
+        val rows = runCatching { WordLyricParser.parseLrc(lrc) }.getOrDefault(emptyList())
+        if (rows.isEmpty()) return ""
+        return buildString {
+            rows.forEachIndexed { i, (start, text) ->
+                val dur = ((rows.getOrNull(i + 1)?.first ?: (start + 4000L)) - start)
+                    .coerceAtLeast(1L)
+                append('[').append(start).append(',').append(dur).append(']')
+                append('(').append(start).append(',').append(dur).append(",0)")
+                append(text).append('\n')
+            }
+        }
+    }
 }

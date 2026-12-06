@@ -2096,7 +2096,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (hit != null) {
             // 26.12.18：缓存里存的是网易云原始曲目，详情展示时再把插入歌曲
             // 按 level 接到前面；缓存本身不混入 ins_ 条目，翻页 offset 不受影响。
-            nmPageSongs = InsertLib.merge(kind, id, hit.songs)
+            // 26.12.43：旧快照若已混入 ins_，先滤掉再合并，避免二次插入重复。
+            nmPageSongs = InsertLib.merge(
+                kind, id, hit.songs.filterNot { InsertLib.isInsert(it.ssid) })
             nmPageAlbums = hit.albums
             nmPageLoading = false
             nmPageAlbumsLoading = false
@@ -2158,9 +2160,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 回到主线程再写 Compose state，避免 IO 线程直接改快照状态
             if (nmPageSubtitle.isBlank() && !subOut.isNullOrBlank())
                 nmPageSubtitle = subOut
-            val l = bundle.first
+            val l = InsertLib.dedupPageSongs(bundle.first)
             keepNetease(l)
             // 26.12.18：albumId / artistId 命中的插入歌曲接在详情页最前面
+            // 26.12.43：专辑页第一首、歌手页第 21 首；同名曲目只留一条
             nmPageSongs = InsertLib.merge(kind, id, l)
             nmPageSongOffset = NM_PAGE_SIZE
             nmPageSongsHasMore = kind == "artist" && l.size >= NM_PAGE_SIZE
@@ -2208,7 +2211,9 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     keepNetease(add)
                     val seen = nmPageSongs.map { it.ssid }.toHashSet()
                     val real = add.filter { it.ssid !in seen }
-                    nmPageSongs = nmPageSongs + real
+                    // 26.12.43：下一页里与插入歌 / 已有歌同名同歌手的也要去掉，
+                    // 翻页后不再出现「同一首歌多遍」；插入歌位置保持第 21 首
+                    nmPageSongs = InsertLib.dedupPageSongs(nmPageSongs + real)
                     nmPageSongOffset = off + NM_PAGE_SIZE
                     nmPageSongsHasMore = real.isNotEmpty()
                     // 26.12.16：翻过的页也进缓存，第二次打开不用从第一页重来
@@ -4087,9 +4092,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 已经从曲库里删掉的旧本地条目滤掉，避免删了下载还搜得到。
             val curIds = songs.mapTo(HashSet()) { it.ssid }
             val freshLocal = localMatch(k)
+            // 26.12.43：缓存里的旧 ins_ 条目不再沿用，插入歌一律以当前
+            // 索引的 freshLocal 为准，避免新旧索引叠加出现重复/残留
             val keepOnline = e.agg.songs.filter {
-                it.ssid.startsWith("nm_") ||
-                    it.ssid.startsWith(INSERT_PREFIX) || it.ssid in curIds
+                (it.ssid.startsWith("nm_") || it.ssid in curIds) &&
+                    !it.ssid.startsWith(INSERT_PREFIX)
             }
             aggregate = e.agg.copy(songs = (freshLocal + keepOnline).distinctBy { it.ssid })
             searchLocalCount = freshLocal.size
@@ -4111,26 +4118,26 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // 本机曲库先亮，不等网络；断网或接口失败时歌曲板块仍有内容
+        // 26.12.43：**不再先把「只有插入歌曲」的结果亮出来**。
+        // 等第一轮网易云结果回来，再把网易云 + 插入歌曲一次性一起显示；
+        // 在此之前 aggregate 保持 null，界面停在「正在搜索…」。
         val local = localMatch(k)
         searchLocalCount = local.size
-        aggregate = Netease.Aggregate(local, emptyList(), emptyList())
+        aggregate = null
         searchBusy = true
         searchHint = ""
 
         // 新关键词直接掐掉上一轮：旧请求不再占线程，也不会晚到覆盖新结果
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            // 2.5 秒仍只有本地结果就给一句提示，不让人干等一个转圈
+            // 歌单那一路可能比三路主链先回来，先暂存，等首轮一起展示
+            var pendingPlaylists: List<Group>? = null
+            var pendingPlaylistMore = false
+            // 2.5 秒还没拿到首轮结果给一句提示，不让人干等一个转圈
             launch {
                 delay(2_500L)
-                if (seq == searchSeq && searchBusy) {
-                    val cur = aggregate
-                    if (cur != null && cur.albums.isEmpty() && cur.artists.isEmpty() &&
-                        cur.songs.size <= local.size
-                    ) {
-                        searchHint = "网络较慢，仍在搜索「$k」…"
-                    }
+                if (seq == searchSeq && searchBusy && aggregate == null) {
+                    searchHint = "网络较慢，仍在搜索「$k」…"
                 }
             }
             // 26.11.87 / 26.11.94：歌单作为第四路独立并发，走 cloudsearch
@@ -4140,23 +4147,32 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     Netease.searchPlaylistGroupsAsync(k, 20, 0)
                 }.getOrDefault(emptyList())
                 if (seq != searchSeq) return@launch
-                val cur = aggregate ?: return@launch
-                aggregate = cur.copy(playlists = pl)
-                searchHasMorePlaylists = pl.size >= 20
-                putAggregateCache(k, aggregate!!)
+                val cur = aggregate
+                if (cur == null) {
+                    pendingPlaylists = pl
+                    pendingPlaylistMore = pl.size >= 20
+                } else {
+                    aggregate = cur.copy(playlists = pl)
+                    searchHasMorePlaylists = pl.size >= 20
+                    putAggregateCache(k, aggregate!!)
+                }
             }
             val result = runCatching {
                 Netease.cookie = prefs.nmCookie
                 // 三路各自异步、可真取消；每路回来立刻推给界面，不等最慢那路
                 Netease.searchAllStream(k) { songs, albums, artists ->
                     if (seq != searchSeq) return@searchAllStream
-                    val cur = aggregate
-                        ?: Netease.Aggregate(local, emptyList(), emptyList(),
-                            playlists = emptyList())
-                    val newSongs = if (songs != null) {
-                        (local + songs).distinctBy { it.ssid }
-                    } else cur.songs
-                    // 后到的空结果不要冲掉先到的本地兜底
+                    val firstRound = aggregate == null
+                    val cur = aggregate ?: Netease.Aggregate(
+                        emptyList(), emptyList(), emptyList(),
+                        playlists = pendingPlaylists.orEmpty())
+                    // 首轮即使先到的是专辑/艺人那一路，插入歌也一起进场
+                    val newSongs = when {
+                        songs != null -> (local + songs).distinctBy { it.ssid }
+                        cur.songs.isEmpty() -> local
+                        else -> cur.songs
+                    }
+                    // 后到的空结果不要冲掉先到的兜底
                     var newAlbums = if (albums == null) cur.albums else albums.ifEmpty { cur.albums }
                     var newArtists = if (artists == null) cur.artists else artists.ifEmpty { cur.artists }
                     if (songs != null && songs.isNotEmpty()) {
@@ -4164,14 +4180,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         if (newAlbums.isEmpty()) newAlbums = fallbackAlbums
                         if (newArtists.isEmpty()) newArtists = fallbackArtists
                     }
-                    // 26.12.15：以前这里用 3 参构造重建，把已经回来的歌单结果
-                    // 直接抹成 emptyList —— 歌单那一路明明搜到了却永远显示空。
+                    // 26.12.15：保住已经回来的歌单结果
                     aggregate = Netease.Aggregate(
                         newSongs, newAlbums, newArtists, cur.playlists)
-                    // 26.11.66：歌曲一路回来就后台补封面，不占首屏、不串行等详情。
-                    // /search 的 al.picUrl 经常为空，enrichResult=false 时更是整批没图，
-                    // 这才是「最佳匹配和后续结果都不显示图片」的根因。
-                    if (songs != null) enrichSearchCovers(seq, k)
+                    if (firstRound) {
+                        // 首轮已到：清掉慢提示，并把先到的歌单状态补上
+                        searchHint = ""
+                        if (pendingPlaylists != null) {
+                            searchHasMorePlaylists = pendingPlaylistMore
+                            pendingPlaylists = null
+                        }
+                        // 26.11.66：歌曲一路回来就后台补封面，不占首屏
+                        if (songs != null) enrichSearchCovers(seq, k)
+                    } else if (songs != null) {
+                        enrichSearchCovers(seq, k)
+                    }
                     if (songs?.isNotEmpty() == true || albums?.isNotEmpty() == true ||
                         artists?.isNotEmpty() == true
                     ) {
@@ -4180,16 +4203,22 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 }
             }.getOrNull()
 
+            if (seq != searchSeq) return@launch
+            // 三路都失败/被取消：最后才单独把插入歌曲亮出来，不提前闪一下
+            if (aggregate == null) {
+                aggregate = Netease.Aggregate(
+                    local, emptyList(), emptyList(), pendingPlaylists.orEmpty())
+                searchHasMorePlaylists = pendingPlaylistMore
+                searchHint = ""
+            }
             // 只缓存有内容的结果；全空（超时/异常）留着下次重试
             val finalAgg = aggregate
-            if (seq == searchSeq && result != null && finalAgg != null) {
+            if (result != null && finalAgg != null) {
                 putAggregateCache(k, finalAgg)
                 enrichSearchCovers(seq, k)
-                searchBusy = false
                 searchHint = ""
-            } else if (seq == searchSeq) {
-                searchBusy = false
             }
+            searchBusy = false
         }
     }
 

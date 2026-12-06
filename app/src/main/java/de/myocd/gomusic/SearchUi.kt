@@ -195,8 +195,9 @@ private fun SearchResults(
 ) {
     when {
         vm.query.isBlank() -> RecentSearchList(vm, go)
-        // 26.11.64：打字时就有本机曲库反馈，不再显示「正在搜索…」转圈
-        vm.searchPending -> PendingResults(vm, go, vm.query, vm.localPreview)
+        // 26.12.43：打字过程不再提前亮出插入歌曲；等首轮网易云结果回来，
+        // 再和插入歌曲一起显示（见 MainViewModel.searchAll）
+        vm.searchPending -> PendingResults()
         agg == null -> CenteredHint(go, "正在搜索…", vm.searchHint.takeIf { it.isNotBlank() })
         songs.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty() && vm.searchBusy ->
             CenteredHint(go, vm.searchHint.takeIf { it.isNotBlank() } ?: "正在搜索…", null)
@@ -274,24 +275,13 @@ private fun SearchFooter(vm: MainViewModel, go: GoColors) {
 }
 
 @Composable
-private fun PendingResults(
-    vm: MainViewModel,
-    go: GoColors,
-    query: String,
-    local: List<Song>,
-) {
+private fun PendingResults() {
+    // 26.12.43：输入阶段保持空白，不再单独显示插入歌曲。
+    // 插入歌曲必须等第一轮网易云结果到达后与之一同出现。
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 96.dp),
-    ) {
-        if (local.isNotEmpty()) {
-            // 26.11.66：只显示曲库内容，不再加「本机曲库」这行大标题
-            items(local, key = { it.ssid }) { s -> SongRow(vm, go, s) }
-        } else {
-            item {
-            }
-        }
-    }
+    ) { }
 }
 
 @Composable
@@ -343,9 +333,13 @@ private fun MixedResults(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // 26.11.66：第一首若还没补到封面（或本机歌无图），
-                // 往后找一张有图的，别让最佳匹配左边永远是个灰方块
-                (songs.firstOrNull { !it.coverUrl.isNullOrBlank() } ?: songs.firstOrNull())?.let { s ->
+                // 26.12.43：插入歌曲**不允许作为最佳匹配** —— 只从网易云
+                // 结果里挑；下面「歌曲」列表仍然照常展示插入歌曲
+                val bestSongs = songs.filterNot { InsertLib.isInsert(it.ssid) }
+                // 26.11.66：第一首若还没补到封面，往后找一张有图的，
+                // 别让最佳匹配左边永远是个灰方块
+                (bestSongs.firstOrNull { !it.coverUrl.isNullOrBlank() }
+                    ?: bestSongs.firstOrNull())?.let { s ->
                     TopCard(
                         go, s.title, s.artist, s.coverUrl,
                         circle = false, play = true,

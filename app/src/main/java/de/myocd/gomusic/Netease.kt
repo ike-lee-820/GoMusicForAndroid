@@ -1842,13 +1842,19 @@ object Netease {
             )
         }
         val arr = resultArray(root, "songs")
-        if (arr.isEmpty()) {
+        val raw = if (arr.isEmpty()) {
             // 歌手接口可能返回 hotSongs，专辑也可能换字段
             val alt = resultArray(root, "hotSongs")
             NmLog.note("songs 为空，hotSongs ${alt.size} 条")
-            return enrich(alt.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } })
-        }
-        return enrich(arr.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } })
+            alt
+        } else arr
+        // 26.12.43：部分部署的 /album 会把同一首歌重复返回（多 disc /
+        // 重复对象甚至同一 id 多份），专辑详情页于是一首歌出现多遍。
+        // 这里先按 ssid / nmId 去重，再 enrich；同名不同 id 的重复再由
+        // InsertLib.dedupPageSongs 在页面层兜住。
+        val list = raw.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
+            .distinctBy { it.ssid }
+        return enrich(list)
     }
 
     /** 歌手的专辑列表（分页） */

@@ -931,17 +931,49 @@ object InsertLib {
         field.toLongOrNull() == id || (field.isNotBlank() && field == id.toString())
 
     /**
-     * level 数值小的排前面（示例「0 为最前面」），插入歌曲整体置于详情
-     * 原有曲目前，同一首按 JSON 里的先后顺序稳定排列。
+     * level 数值小的排前面（示例「0 为最前面」），同一首按 JSON 里的
+     * 先后顺序稳定排列。26.12.43：索引里可能把同一首歌列多遍（不同 id /
+     * 不同档位各一条），这里先按 id + 标题去重，避免详情页出现多遍。
      */
     private fun byLevel(predicate: (Entry) -> Boolean): List<Song> =
-        items.filter(predicate).sortedBy { it.level }.map { it.toSong() }
+        dedupPageSongs(items.filter(predicate).sortedBy { it.level }.map { it.toSong() })
 
     fun forAlbum(id: Long): List<Song> =
         if (id <= 0L) emptyList() else byLevel { idMatches(it.albumId, id) }
 
     fun forArtist(id: Long): List<Song> =
         if (id <= 0L) emptyList() else byLevel { idMatches(it.artistId, id) }
+
+    /** 26.12.43：歌手页插入歌曲从**第 21 首**开始（首页 20 首网易云之后） */
+    const val ARTIST_INSERT_AFTER = 20
+
+    private fun norm(s: String): String = s.trim().lowercase(Locale.ROOT)
+
+    /** 同名同歌手视为同一首歌（去掉空白 / 大小写差异） */
+    private fun titleArtistKey(s: Song): String =
+        "${norm(s.title)}\u0001${norm(s.artist)}"
+
+    /**
+     * 26.12.43：详情页列表去重。
+     * ① 网易云按 nmId / ssid 去掉接口重复对象；② 插入歌曲按 ssid 去掉
+     * 索引重复条目；③ 最后按「标题+歌手」整体去重，兜住同一首歌被不同
+     * 来源（插入 / 网易云 / 不同 id）带进同一页的情况。顺序保持第一份。
+     */
+    fun dedupPageSongs(list: List<Song>): List<Song> {
+        val seenId = HashSet<String>()
+        val byId = list.filter { s ->
+            val k = when {
+                s.nmId > 0L -> "nm:${s.nmId}"
+                else -> s.ssid
+            }
+            seenId.add(k)
+        }
+        val seenTitle = HashSet<String>()
+        return byId.filter { s ->
+            val t = norm(s.title)
+            if (t.isEmpty()) true else seenTitle.add(titleArtistKey(s))
+        }
+    }
 
     /**
      * 26.12.25：本地「专辑 / 歌手」页面（按名字分组，没有网易云 id）也要插入。
@@ -956,21 +988,34 @@ object InsertLib {
                 (a.isBlank() || e.artistName.equals(a, true) ||
                     e.artistName.contains(a, true) || a.contains(e.artistName, true))
         }
-        if (ins.isEmpty()) return base
-        val seen = ins.mapTo(HashSet()) { it.ssid }
-        return ins + base.filterNot { it.ssid in seen }
+        if (ins.isEmpty()) return dedupPageSongs(base)
+        val cleanBase = dedupPageSongs(base)
+        val insTitles = ins.mapTo(HashSet()) { norm(it.title) }
+        val rest = cleanBase.filterNot { norm(it.title) in insTitles }
+        return ins + rest
     }
 
-    /** 网易云专辑 / 歌手详情页：把插入歌曲接在原有结果前面 */
+    /**
+     * 26.12.43：网易云专辑 / 歌手详情页合并插入歌曲。
+     *
+     * - **专辑页**：插入歌置于第一首（沿用原有约定）；
+     * - **歌手页**：插入歌从**第 21 首**开始（首页 20 首网易云歌曲之后），
+     *   翻页追加的歌曲继续排在插入歌之后，不会被顶到前面；
+     * - 两侧都先去重；与插入歌同名的网易云曲目移除（插入歌优先），
+     *   修复「一张专辑中同一首歌莫名其妙出现多遍」。
+     */
     fun merge(kind: String, id: Long, base: List<Song>): List<Song> {
         val ins = when (kind) {
             "album" -> forAlbum(id)
             "artist" -> forArtist(id)
             else -> emptyList()
         }
-        if (ins.isEmpty()) return base
-        val seen = ins.mapTo(HashSet()) { it.ssid }
-        return ins + base.filterNot { it.ssid in seen }
+        val cleanBase = dedupPageSongs(base)
+        if (ins.isEmpty()) return cleanBase
+        val insTitles = ins.mapTo(HashSet()) { norm(it.title) }
+        val rest = cleanBase.filterNot { norm(it.title) in insTitles }
+        val at = if (kind == "artist") minOf(ARTIST_INSERT_AFTER, rest.size) else 0
+        return rest.take(at) + ins + rest.drop(at)
     }
 
     // ------------------------------------------------------------ TTML 歌词

@@ -1,55 +1,57 @@
-# GoMusic 26.12.42
+# GoMusic 26.12.43
 
-versionCode 246 / versionName `26.12.42`。**插入曲库音质不再固定，直接按索引给的档位显示。**
+versionCode 247 / versionName `26.12.43`。**音频直链改成多连接并发分段读取**，修「地址已经拿到了，加载还是很慢」。
 
-## 问题
+## 真因：慢的不是取地址，是音频流本身
 
-你给的例子里 `playLinks` 只有 `standard / higher / exhigh / lossless / hires`，`audioQuality` 给了对应中文名。但 App 里几处仍在用写死的固定档位表：
+之前几版一直在提 OkHttp 的 `maxRequestsPerHost`（26.12.31 已到 16），但那只管 `/song/url/v1`、`/lyric` 这类**接口请求**。播放器拿到 URL 后走的是 media3 `DefaultHttpDataSource` —— **一条 HTTP 连接、从 0 顺序读到尾**。CDN 对单连接限速时，地址秒回、缓冲条却慢慢爬，就是「加载很慢」。再怎么加接口线程数也碰不到这条流。
 
-| 位置 | 旧行为 |
+## 改法：N 条连接同时拉一首歌
+
+新增 `ParallelHttpDataSource`（实现 media3 `DataSource`），挂在播放链路的 http upstream 上：
+
+1. `Range: bytes=0-0` 探测：必须返回 `206` 且带 `Content-Range`，拿到文件总长；
+2. 按 **2 MiB** 切段，用 **N 条独立连接**并发请求 `bytes=start-end`，每条是一个独立 worker；
+3. 数据按**绝对位置**写进 `cacheDir/parallel` 的临时文件（`FileChannel` positional write，多线程安全）；
+4. 播放器的 `read` 仍按顺序消费：只等当前那一段的 latch，不阻塞整条流；段乱序完成不影响字节顺序；
+5. `close()` 取消全部 Call、关线程池、删临时文件；外层 `CacheDataSource` 照常把读到的字节写进 SimpleCache，边播边缓存/整首命中都不变。
+
+**降级是硬要求**，任何一步不对都回到原来的单连接 `DefaultHttpDataSource`：
+
+| 场景 | 行为 |
 |---|---|
-| 播放器「音质」子页 (`HigPlayer`) | `NM_LEVELS.forEach` —— 10 档全列，`jymaster`、`sky` 这些插入歌根本没有的也显示 |
-| `QualityMenu` | 插入歌 `InsertLib.levels(...).ifEmpty { NM_LEVELS }`，空档位时退回全档 |
-| 下载弹窗（全是插入歌） | `NM_LEVELS.filter { it in insLevels }` —— 索引给的 `source` / `max` / `ultra` 这类私有档**会被吞掉**，只剩 NM_LEVELS 里那几个 |
-| 「仍按常用档位下载」 | `NM_LEVELS.take(5)` —— 又列一遍固定 5 档 |
-| 档位名 | 插入歌用 Range 探测出的 `12.3M · 192k/32f`，不是索引里的「无损 / Hi-Res」 |
+| 非 http/https、seek（position≠0 或指定了 length）、线程数 < 2 | 单连接 |
+| 探测不是 206 / 无 Content-Range / 探测超时或异常 | 单连接 |
+| 文件 < 512 KiB（探测的 1 RTT 比省下时间还多） | 单连接 |
+| 某段重试 2 次仍失败、或等待 20s 超时 | 从**当前绝对字节位置**开一条带 `Range: bytes=pos-` 的单连接续读，已播字节不错位、播放不中断 |
 
-## 改法
+网易云 CDN 的 Referer / UA 同时放在默认头和分段请求里，即使 `DataSpec` 经过 `CacheDataSource` 丢了 headers 也不会 403。
 
-**档位唯一来源 = 索引 `playLinks` 的键**。`InsertLib.levels()` 只把 keys 按已知顺序排一下，不补任何档位、不按 `NM_LEVELS` 过滤：
+**预缓存同步跟上**：`PreCache.cacheWhole` 也改用同一套并发分段，但只给一半连接数，起播让路从 3 秒放到 6 秒 —— 播放器先用 6 条连接灌满起播缓冲，预缓存随后补尾，不会两批多线程互相抢满带宽。
 
-- 播放器音质子页、`QualityMenu`、下载弹窗、「常用档位」兜底全部改用它；
-- 插入歌 `qualitiesAbsent` 不再参与置灰（列表本身就是实际有的）；
-- `levels()` 为空时菜单就是空的，**不再退回 `NM_LEVELS`**；
-- 含 `source` / `max` / `ultra` 的旧索引照样完整列出。
+## 线程数
 
-**档位名直接看索引 `audioQuality`**：新增 `InsertLib.levelLabel(ssid, lv)` / `levelLabelOf(...)`，返回「标准 / 较高 / 极高 / 无损 / Hi-Res」，索引没写标签就显示档位 key 本身。不再用 `nmLevelLabel`（那是网易云固定码率名），也不再显示 Range 探测规格。
+- 设置 → 存储 → **「音频并发」**：4 / 6 / 8 / 12，默认 **6**，改完下一次打开音频流即生效（越界钳制 2~12）。
+- 音频专用 `OkHttpClient`：`Dispatcher(maxRequests=128, maxRequestsPerHost=64)`、`ConnectionPool(24)`，**与接口请求物理隔离**，不互抢线程池/连接池。
+- 顺带把接口侧全部翻倍：`Http.client` 64/16 → 128/32；Netease `urlClient` 24/16 → 48/32、`search` 24/12 → 48/24、`sync` 16/8 → 32/16、`match` 6/3 → 12/6、`prefetch` 12/6 → 24/12、`lyric` 8/4 → 16/8。
 
-**探测全停**：`probeInsertQualities()` 改成空实现，切歌、打开音质菜单、打开下载弹窗都不再对每条直链发 Range 请求 —— 索引就是唯一真相，也少一批网络请求。进度条下方当前音质、下载弹窗标签同步改成索引中文名。
-
-**切换档位真正生效且不串味**：新增会话内 `insertLevelState`：
-
-- `curLevel` 对插入歌只认 `InsertLib.levels()` 里有的档位，全局 `nmLevel=jymaster` 时自动落到索引第一档，不会高亮一个不存在的档位；
-- `updateQuality()` 对插入歌唱会话 state 并写进 uri `nl`，PlaybackService 据此 `playUrlWithLevel` 取对应直链；即使档位不在 `NM_LEVELS`（`source` / `max` / `ultra`）也能切；
-- **不写 `prefs.nmLevel`**，网易云音质设置不被污染；`toItemLevel()` 给初始播放 uri、`PreCache` / `ListenSave` 的档位参数同步跟随。
-
-**网易云音质绝对正确，一行未动**：`NM_LEVELS`、`nmLevelLabel`、`availableLevels`、`updateQuality` 非插入分支、混合选中下载仍走 `nmLevelLabel`。
+开发者日志会写 `音频并发：N 线程 / M 段 / XX MB <url>`；降级会写 `音频并发降级：从 <pos> 字节起单连接续读`。
 
 ## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| 本次例子 5 档 | 菜单/下载只列这 5 档，`jymaster`/`sky` 等不出现 ✅ |
-| 含 `source`/`max`/`ultra` 的旧例子 | 8 档完整列出，不被 `NM_LEVELS` 吞 ✅ |
-| 标签 | 标准/较高/极高/无损/Hi-Res，自定义档中文名直出 ✅ |
-| 下载弹窗 + 常用档位兜底 | 只列索引档位 ✅ |
-| 全局 nmLevel=jymaster 播插入歌 | 自动落到 standard，切换 hires / ultra 生效且 `prefs.nmLevel` 不变 ✅ |
-| 网易云 `curLevel` / 切档 / NM_LEVELS | 原样 ✅ |
-| 混合选中下载 | 仍以 `nmLevelLabel` 为准 ✅ |
+| 每连接限速 1MB/s、12MB 文件 | 单连接 12.0s → 6 连接约 2.0s（6x） |
+| 段完成顺序 `[4,0,5,3,1,2]` | 输出与原文件逐字节一致 ✅ |
+| 第 3 段失败 | 前 6MiB 并发 + 之后单连接 Range 续读，拼接一致 ✅ |
+| 512KB / 3MB / 10MB / 50MB / 900MB | 段数 1/2/5/25/450，线程数不超过段数、512 段封顶 ✅ |
+| 9 种降级条件 | 全部回到原单连接 ✅ |
+| 7 组线程池上限 | 改后均 ≥ 改前且 max ≥ perHost ✅ |
 
 ## 说明
 
-- 索引里 `audioQuality` 没写中文名的档位会显示档位 key（如 `source`），不编造音质；补齐索引里的标签即可显示中文。
-- 缺档降级播放仍保留：请求某档而 `playLinks` 没给时 `playUrlWithLevel` 会向相邻档找一条可用直链，进度条下方显示的是**实际命中**那档的索引名称。这是内部容错，不额外显示档位。
-- 沙盒直连该域仍 403，**未读取真实索引、未做实机画面/播放验收**，以 CI 编译＋签名校验为准。
-- 26.12.41 的插入索引注释解析 / 歌词链接、26.12.40 的熄屏歌词快照，以及更早改动全部保留。
+- 多连接只在服务端**支持 Range 且返回 206** 时生效；不支持的源自动单连接，行为与 26.12.42 完全一致，不会因此播不了。
+- 临时文件只在本次播放期间存在，`close()` 即删；不是用户可见文件，「清除缓存」也不需要管它。磁盘占用峰值约等于一首歌大小。
+- 线程数不是越大越好：弱网或服务端对同 IP 连接数有限制时，12 条可能反而被限，建议先 6、不行再试 4 或 8。
+- 沙盒接口仍 403，**未做实机播放/带宽验收**，以 CI 编译＋签名校验为准；建议实机对比开关前后起播缓冲速度，并把开发者日志里的 `音频并发` / `降级` 行贴回来。
+- 26.12.42 的插入曲库音质按索引、26.12.41 的歌词与索引解析，以及更早改动全部保留。

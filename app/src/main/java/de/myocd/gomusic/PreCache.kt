@@ -51,7 +51,8 @@ object PreCache {
     /** 已完成缓存的 10 分钟内不重复整首扫一遍本地缓存 */
     private const val DONE_TTL_MS = 10 * 60 * 1000L
     /** 让播放器先把起播缓冲填满，再开始补整首，避免抢起播带宽 */
-    private const val START_DELAY_MS = 3_000L
+    // 26.12.43：播放器多连接先灌满起播缓冲，预缓存稍后再补尾
+    private const val START_DELAY_MS = 6_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val done = ConcurrentHashMap<String, Long>()
@@ -170,11 +171,18 @@ object PreCache {
         // SimpleCache 把完整字节导出，供「边听边缓存」另存到下载目录。
         if (last != null && now - last < DONE_TTL_MS && raw.isFile && raw.length() > 0) return true
 
-        val http = DefaultHttpDataSource.Factory()
+        val httpBase = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(HTTP_HEADERS)
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(8_000)
+        // 26.12.43：整首预缓存也走同一套多连接分段，不再单连接慢慢补
+        val http = ParallelHttpDataSource.Factory(
+            httpBase, ctx.cacheDir,
+            // 预缓存用一半连接数，别和正在起播的播放器抢满带宽
+            { (Prefs(ctx).audioThreads / 2).coerceAtLeast(2) },
+            HTTP_HEADERS,
+        )
         val upstream = DefaultDataSource.Factory(ctx, http)
         val factory = CacheDataSource.Factory()
             .setCache(PlayCache.get(ctx))

@@ -1018,8 +1018,8 @@ object Netease {
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 16
-            maxRequestsPerHost = 8
+            maxRequests = 32
+            maxRequestsPerHost = 16
         })
         .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
         .build()
@@ -1043,8 +1043,8 @@ object Netease {
         .callTimeout(10, TimeUnit.SECONDS)
         .dispatcher(
             Dispatcher().apply {
-                maxRequests = 24
-                maxRequestsPerHost = 16
+                maxRequests = 48
+                maxRequestsPerHost = 32
             }
         )
         .build()
@@ -1066,8 +1066,8 @@ object Netease {
         .callTimeout(12, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 6
-            maxRequestsPerHost = 3
+            maxRequests = 12
+            maxRequestsPerHost = 6
         })
         .build()
 
@@ -1087,8 +1087,8 @@ object Netease {
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 12
-            maxRequestsPerHost = 6
+            maxRequests = 24
+            maxRequestsPerHost = 12
         })
         .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
         .build()
@@ -1100,8 +1100,8 @@ object Netease {
         .readTimeout(4, TimeUnit.SECONDS)
         .callTimeout(5, TimeUnit.SECONDS)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 8
-            maxRequestsPerHost = 4
+            maxRequests = 16
+            maxRequestsPerHost = 8
         })
         .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
         .build()

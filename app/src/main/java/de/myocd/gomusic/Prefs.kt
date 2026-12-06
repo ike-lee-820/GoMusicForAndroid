@@ -544,6 +544,15 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("listen_cache_v1", false)
         set(v) { sp.edit().putBoolean("listen_cache_v1", v).apply() }
 
+    /**
+     * 26.12.43：音频直链并发分段读取的连接数。默认 6，可选 4/6/8/12。
+     * 只影响 http/https 音频流，接口请求的线程池不在这里。
+     */
+    var audioThreads: Int
+        get() = sp.getInt("audio_threads_v1", ParallelHttpDataSource.DEFAULT_THREADS)
+            .coerceIn(2, 12)
+        set(v) { sp.edit().putInt("audio_threads_v1", v.coerceIn(2, 12)).apply() }
+
     // ---------- 26.12.26：开发者模式 ----------
 
     /** 「我的」页连点五次大标题开启；设置里可关闭 */

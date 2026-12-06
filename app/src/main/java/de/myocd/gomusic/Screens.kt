@@ -3851,6 +3851,35 @@ fun SettingsSheet(vm: MainViewModel) {
                 )
             }
             VS(8)
+            // 26.12.43：音频直链并发连接数。只影响 http/https 音频流，
+            // 不支持 Range 的源会自动退回单连接，设置随时可改。
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(go.surface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Txt("音频并发", 14, weight = FontWeight.Medium)
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ParallelHttpDataSource.THREAD_CHOICES.forEach { n ->
+                        val sel = vm.audioThreadsOn == n
+                        Box(
+                            Modifier.clip(RoundedCornerShape(50))
+                                .background(if (sel) go.primary else go.surfaceHi)
+                                .clickable { vm.setAudioThreads(n) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Txt("$n", 12, color = if (sel) OnPrimary else go.on)
+                        }
+                    }
+                }
+            }
+            VS(8)
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(go.surface)
                     .padding(horizontal = 12.dp, vertical = 10.dp),

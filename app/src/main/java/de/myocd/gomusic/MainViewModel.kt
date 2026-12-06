@@ -379,6 +379,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var nmOn by mutableStateOf(prefs.nmEnabled); private set
     /** 26.12.39：设置里「边听边缓存」开关，默认关，打开后听过的歌存进下载目录 */
     var listenCacheOn by mutableStateOf(prefs.listenCache); private set
+    /** 26.12.43：设置里「音频并发」连接数，默认 6 */
+    var audioThreadsOn by mutableStateOf(prefs.audioThreads); private set
     /** 网易云账号昵称，空 = 未登录（未登录时不使用网易云搜索） */
     var nmUser by mutableStateOf(prefs.nmAccount.ifBlank { null }); private set
     /**
@@ -1602,6 +1604,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 不受「清除缓存」影响），播放内部 SimpleCache / PreCache 照常运行。
      * 打开：立刻对当前 + 下一首排队，不用等下一次切歌。
      */
+    /** 26.12.43：切换音频并发连接数，下一次打开音频流即生效 */
+    fun setAudioThreads(n: Int) {
+        audioThreadsOn = n
+        prefs.audioThreads = n
+        NmLog.note("音频并发连接数：$n")
+    }
+
     fun setListenCache(on: Boolean) {
         listenCacheOn = on
         prefs.listenCache = on

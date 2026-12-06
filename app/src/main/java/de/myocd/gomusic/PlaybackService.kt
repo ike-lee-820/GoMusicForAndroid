@@ -263,12 +263,19 @@ class PlaybackService : MediaSessionService() {
             } else spec
         }
         // 默认带上浏览器 UA：部分 CDN 会拒绝 ExoPlayer 默认的 UA
-        val http = DefaultHttpDataSource.Factory()
+        val httpBase = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(mapOf("User-Agent" to NM_UA))
             // 默认超时偏长，网络差时会干等很久才有反应
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(8_000)
+        // 26.12.43：音频直链不再单连接顺序读 —— 按 2MiB 分段、N 条连接并发拉。
+        // 探测不支持 Range / 小文件 / seek 会自动退回上面的单连接实现。
+        val http = ParallelHttpDataSource.Factory(
+            httpBase, cacheDir,
+            { Prefs(this).audioThreads },
+            NM_HEADERS,
+        )
         // 用 DefaultDataSource 包一层，才能播放本地 content:// / file:// 的音频
         val upstream = DefaultDataSource.Factory(this, http)
         // 边播边缓存：播放器一边读，数据一边写进 SimpleCache，

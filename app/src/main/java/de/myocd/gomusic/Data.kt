@@ -249,8 +249,8 @@ object Http {
         .apply {
             dispatcher(
                 Dispatcher().apply {
-                    maxRequests = 64
-                    maxRequestsPerHost = 16
+                    maxRequests = 128
+                    maxRequestsPerHost = 32
                 }
             )
         }

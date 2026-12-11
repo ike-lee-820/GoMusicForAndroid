@@ -145,10 +145,13 @@ class ParallelHttpDataSource(
     private var fallback: DefaultHttpDataSource? = null
 
     override fun addTransferListener(transferListener: TransferListener) {
+try {
         listeners.add(transferListener)
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.addTransferListener", e); throw e }
     }
 
     override fun open(spec: DataSpec): Long {
+try {
         close()
         closed = false
         dataSpec = spec
@@ -200,18 +203,22 @@ class ParallelHttpDataSource(
             resetParallel()
             openDelegate(spec)
         }
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.open", e); throw e }
     }
 
     private fun buildHeaders(specHeaders: Map<String, String>): Headers {
+try {
         val b = Headers.Builder()
         for ((k, v) in defaultHeaders) b.add(k, v)
         for ((k, v) in specHeaders) {
             if (!defaultHeaders.keys.any { it.equals(k, true) }) b.add(k, v)
         }
         return b.build()
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.buildHeaders", e); throw e }
     }
 
     private fun probe(u: String, h: Headers): Long? {
+try {
         val req = Request.Builder().url(u).headers(h)
             .header("Range", "bytes=0-0").get().build()
         return try {
@@ -226,10 +233,12 @@ class ParallelHttpDataSource(
         } catch (e: Exception) {
             null
         }
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.probe", e); throw e }
     }
 
     /** 标记一片就绪/失败并唤醒等待它的 read（幂等） */
     private fun markSlice(i: Int, state: Int) {
+try {
         // 26.12.45：取局部快照，close() 换数组时不会越界 / 空指针
         val states = sliceState
         val latches = sliceLatches
@@ -238,17 +247,21 @@ class ParallelHttpDataSource(
             latches[i].countDown()
         }
         // 已放行的片不再回退：后续字节由单连接续读负责
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.markSlice", e); throw e }
     }
 
     /** 把 [from, to) 区间的片标记就绪（按字节绝对位置） */
     private fun markReadyRange(from: Long, to: Long) {
+try {
         if (to <= from) return
         val a = (from / SLICE).toInt()
         val b = ((to - 1) / SLICE).toInt()
         for (i in a..b) markSlice(i, READY)
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.markReadyRange", e); throw e }
     }
 
     private fun worker(count: Int) {
+try {
         val ch = channel ?: return
         while (!closed) {
             val i = nextIndex.getAndIncrement()
@@ -321,9 +334,11 @@ class ParallelHttpDataSource(
                 errorRef.compareAndSet(null, IOException("并发分段失败 bytes=$start-$end"))
             }
         }
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.worker", e); throw e }
     }
 
     override fun read(buffer: ByteArray, offset: Int, readLength: Int): Int {
+try {
         if (readLength == 0) return 0
         // 26.12.45：close() 之后一律结束，杜绝切歌竞态下的数组越界闪退
         if (closed) return C.RESULT_END_OF_INPUT
@@ -368,6 +383,7 @@ class ParallelHttpDataSource(
         position += got
         fireBytes(got)
         return got
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.read", e); throw e }
     }
 
     private fun readFallback(
@@ -383,6 +399,7 @@ class ParallelHttpDataSource(
 
     /** 某片失败：从当前绝对位置开一条带 Range 的单连接，字节顺序严格衔接 */
     private fun startFallback(): Boolean {
+try {
         if (fallback != null) return true
         val spec = dataSpec ?: return false
         val d = try {
@@ -403,28 +420,35 @@ class ParallelHttpDataSource(
         fallback = d
         NmLog.note("音频并发降级：从 ${position} 字节起单连接续读")
         return true
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.startFallback", e); throw e }
     }
 
     private fun openDelegate(spec: DataSpec): Long {
+try {
         val d = baseFactory.createDataSource()
         delegate = d
         val n = d.open(spec)
         fireStart(spec)
         return n
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.openDelegate", e); throw e }
     }
 
     private fun fireStart(spec: DataSpec) {
+try {
         for (l in listeners) {
             runCatching {
                 l.onTransferInitializing(this, spec, true)
                 l.onTransferStart(this, spec, true)
             }
         }
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.fireStart", e); throw e }
     }
 
     private fun fireBytes(n: Int) {
+try {
         val spec = dataSpec ?: return
         for (l in listeners) runCatching { l.onBytesTransferred(this, spec, true, n) }
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.fireBytes", e); throw e }
     }
 
     override fun getUri(): Uri? = dataSpec?.uri ?: delegate?.uri ?: fallback?.uri
@@ -434,6 +458,7 @@ class ParallelHttpDataSource(
 
     /** 26.12.45：只清并行资源，不动 delegate / fallback，供 open 失败回滚复用 */
     private fun resetParallel() {
+try {
         runCatching { executor?.shutdownNow() }
         executor = null
         val latches = sliceLatches
@@ -447,9 +472,11 @@ class ParallelHttpDataSource(
         sliceState = AtomicIntegerArray(0)
         nextIndex.set(0)
         errorRef.set(null)
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.resetParallel", e); throw e }
     }
 
     override fun close() {
+try {
         if (closed && !parallel && delegate == null && fallback == null) return
         closed = true
         val latches = sliceLatches
@@ -476,5 +503,6 @@ class ParallelHttpDataSource(
         sliceState = AtomicIntegerArray(0)
         nextIndex.set(0)
         errorRef.set(null)
+} catch (e: Throwable) { Robustness.log("ParallelHttpDataSource.close", e); throw e }
     }
 }

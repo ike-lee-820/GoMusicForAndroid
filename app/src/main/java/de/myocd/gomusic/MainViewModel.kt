@@ -1090,6 +1090,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun translateLyric() {
+try {
         val rows = lyricRows
         val id = curSsid ?: return
         if (rows.isEmpty() && wordLyric == null) { toast("暂无歌词"); return }
@@ -1116,6 +1117,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 toast("已翻译 ${res.count { it.isNotBlank() }}/${order.size} 句")
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.translateLyric", e); throw e }
     }
 
     // -------------------------------------------------------------------
@@ -1131,6 +1133,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 是跟着歌曲一起保存的，离线播放或清过缓存后都还能显示。
      */
     private fun loadLocalTransIfNeeded(id: String) {
+try {
         if (transCache[id]?.any { it.isNotBlank() } == true) return
         val ref = downloads.firstOrNull { it.ssid == id && it.trans.isNotBlank() }?.trans
             ?: return
@@ -1148,6 +1151,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 NmLog.note("已从下载文件调取译文：$id")
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.loadLocalTransIfNeeded", e); throw e }
     }
 
     /** 一批下载结束后统一补译文（不阻塞下载队列本身） */
@@ -1287,6 +1291,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun load() {
+try {
         viewModelScope.launch {
             loading = true
             error = null
@@ -1331,6 +1336,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 每次启动 / 每次 load 都试一次，没网就是 8s 超时静默失败。
             autoInsertLib()
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.load", e); throw e }
     }
 
     /**
@@ -1342,6 +1348,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 但点进去不会再拿一个没有音源的旧曲库源站条目假装成歌曲。
      */
     private fun buildLocalLibrary(): List<Song> {
+try {
         // 26.12.25：任何一次重建都先对齐持久化索引，冷启动 / 服务重建同理
         InsertLib.ensure(app)
         val out = LinkedHashMap<String, Song>()
@@ -1369,6 +1376,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         return out.values.toList()
+} catch (e: Throwable) { Robustness.log("MainViewModel.buildLocalLibrary", e); throw e }
     }
 
     /** 设置 / 顶部离线条手动刷新：网络恢复即退出离线模式 */
@@ -1380,6 +1388,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 也不改任何可见状态；索引原文持久化，重启 / 离线仍能列出歌曲与歌词。
      */
     private fun refreshInsertLib() {
+try {
         if (insertBusy) return
         insertBusy = true
         viewModelScope.launch {
@@ -1456,6 +1465,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 insertBusy = false
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.refreshInsertLib", e); throw e }
     }
 
     /**
@@ -1465,6 +1475,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 26.12.37 又去掉 offline 早退，索引是静态文件、不该被网络判定挡住。
      */
     private fun autoInsertLib() {
+try {
         // 旧索引先解析进内存，零网络请求就能把插入歌曲放进曲库
         InsertLib.ensure(app)
         // 26.12.37：**不再检查 offline**。索引是静态文件，与 API 线路无关；
@@ -1473,6 +1484,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 26.12.32 已去掉 6 小时节流：每次启动都加载，失败下轮继续试。
         if (insertBusy) return
         refreshInsertLib()
+} catch (e: Throwable) { Robustness.log("MainViewModel.autoInsertLib", e); throw e }
     }
 
     /**
@@ -1624,6 +1636,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 26.12.39：另存完成后登记进下载记录，并插进资料库缓存 */
     private fun onListenSaved(rec: DownloadRecord) {
+try {
         viewModelScope.launch {
             val l = prefs.downloads.filter {
                 !(it.ssid == rec.ssid && it.quality == rec.quality)
@@ -1633,6 +1646,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             insertDownloadedSong(rec)
             NmLog.note("边听边缓存：已登记 ${rec.title}（${rec.quality}）")
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.onListenSaved", e) }
     }
 
     fun setNmEnabled(on: Boolean) {
@@ -2056,6 +2070,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 「请求成功了却不显示，要再进一次才有」。现在改成显示时按栈顶校正。
      */
     fun ensureNmPage(s: Screen.NmSongs) {
+try {
         val g = nmPage
         if (g != null && g.nmId == s.id && g.nmKind == s.kind) return
         NmLog.note("校正详情页：${s.kind}/${s.id}（原来是 ${g?.nmKind}/${g?.nmId}）")
@@ -2064,10 +2079,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 artist = s.artist, source = SRC_NETEASE, nmId = s.id, nmKind = s.kind),
             push = false,
         )
+} catch (e: Throwable) { Robustness.log("MainViewModel.ensureNmPage", e); throw e }
     }
 
     /** [push] = false 时只更新内容，不往栈里加页面（返回上层时用） */
     private fun openNmGroup(g: Group, push: Boolean) {
+try {
         if (push) {
             val cur = stack.lastOrNull()
             val same = cur is Screen.NmSongs && cur.kind == g.nmKind && cur.id == g.nmId
@@ -2191,6 +2208,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     l, al, nmPageCover.takeIf { nmPageCoverFor == id }, nmPageSubtitle)
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.openNmGroup", e); throw e }
     }
 
     /** 歌手 / 专辑页：切换分栏 */
@@ -2198,6 +2216,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 歌手页：歌曲或专辑滑到底时加载下一页 */
     fun loadMoreNmPage(kind: Int) {
+try {
         val g = nmPage ?: return
         if (nmPageLoadingMore) return
         val songMode = kind == 0
@@ -2248,6 +2267,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 nmPageLoadingMore = false
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.loadMoreNmPage", e); throw e }
     }
 
     /** 离开网易云歌曲页时清理状态（返回由 TopBar 统一出栈） */
@@ -2741,6 +2761,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 进资料库页：只读缓存 / 内存，不重新扫描。force = 手动刷新才全量重扫 */
     fun scanLibrary(force: Boolean = false) {
+try {
         if (!force) {
             if (librarySongs.isNotEmpty()) return
             viewModelScope.launch {
@@ -2765,10 +2786,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             libraryBusy = false
             toast("资料库已刷新：${list.size} 首")
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.scanLibrary", e); throw e }
     }
 
     /** 下载完成 / 手动导入：把新歌直接插进缓存，不重扫全盘 */
     private fun insertLibrarySongs(list: List<Song>) {
+try {
         val hidden = prefs.libraryHidden
         val add = list.filter {
             !it.audioUri.isNullOrBlank() && it.audioUri !in hidden &&
@@ -2778,10 +2801,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val merged = (librarySongs + add).distinctBy { it.audioUri ?: it.ssid }
         librarySongs = merged
         viewModelScope.launch(Dispatchers.IO) { LocalLibrary.writeCache(app, merged) }
+} catch (e: Throwable) { Robustness.log("MainViewModel.insertLibrarySongs", e); throw e }
     }
 
     /** 下载成功后插入资料库：与全量扫描一样读文件内置标签 */
     private fun insertDownloadedSong(rec: DownloadRecord) {
+try {
         if (rec.audio.isBlank() || AudioTypes.isVideoRef(rec.audio)) return
         viewModelScope.launch {
             val song = withContext(Dispatchers.IO) {
@@ -2794,6 +2819,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             if (song != null) insertLibrarySongs(listOf(song))
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.insertDownloadedSong", e); throw e }
     }
 
     /** 26.12.9：从资料库移除；可选尽力删除本地文件与对应下载记录 */
@@ -2832,6 +2858,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 资料库「导入本地音频」：持久化授权后**只插入这几首**，不重扫全盘 */
     fun importLocalAudio(uris: List<android.net.Uri>) {
+try {
         if (uris.isEmpty()) return
         // 26.12.39：SAF 里带了 application/octet-stream，视频也能被选中。
         // 先按显示名过滤，只持久化 / 只插入真正的音频；认不出扩展名的 Uri
@@ -2873,6 +2900,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             insertLibrarySongs(songs)
             toast("已导入 ${songs.size} 个音频")
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.importLocalAudio", e); throw e }
     }
 
     fun toggleLibrarySelect(ssid: String) {
@@ -2934,6 +2962,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 这些都在 ctx.cacheDir 下，删掉不影响歌单、下载记录与登录态。
      */
     fun clearCache() {
+try {
         // 26.11.100：搜索结果缓存在内存里，跟磁盘缓存一起清，别留旧结果挡新歌
         clearSearchCache(notify = false)
         viewModelScope.launch(Dispatchers.IO) {
@@ -2945,6 +2974,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 )
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.clearCache", e); throw e }
     }
 
     /** 应用内更新：下载 APK 后走系统安装（需要安装权限） */
@@ -3392,14 +3422,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     /** 26.12.42：插入歌的初始播放档位只取索引里真实存在的那几档 */
     private fun toItemLevel(ssid: String): String {
+try {
         if (!InsertLib.isInsert(ssid)) return prefs.nmLevel
         val lv = InsertLib.levels(ssid)
         return insertLevelState.takeIf { it in lv }
             ?: lv.firstOrNull()
             ?: prefs.nmLevel
+} catch (e: Throwable) { Robustness.log("MainViewModel.toItemLevel", e); throw e }
     }
 
     private fun toItem(s: Song): MediaItem {
+try {
         // 26.11.34：系统送进来的本地音频直接用文件 Uri，不走占位地址，
         // 也就不会去服务端取地址 / 探测音质。其余歌曲仍按音质参数解析。
         val uri = s.audioUri?.takeIf { it.isNotBlank() }
@@ -3420,9 +3453,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     .build()
             )
             .build()
+} catch (e: Throwable) { Robustness.log("MainViewModel.toItem", e); throw e }
     }
 
     fun playSongs(list: List<Song>, index: Int) {
+try {
         if (list.isEmpty()) return
         // 先记下整份队列：导入歌单里的歌可能不在主曲库，
         // 播放器与「点封面/歌手」都要以这一份为准
@@ -3452,6 +3487,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         // 而 ExoPlayer 会在当前首快结束时提前解析下一首 —— 那时缓存还是空的，
         // 预取永远比播放解析晚一步，于是「切下一首卡半天」。
         prefetchAhead()
+} catch (e: Throwable) { Robustness.log("MainViewModel.playSongs", e); throw e }
     }
 
     /**
@@ -3461,14 +3497,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 一次预取三首等于把请求量翻三倍，反而把当前这首歌的起播拖慢。
      */
     private fun prefetchCurrent(list: List<Song>, index: Int) {
+try {
         val p = Prefs(app)
         Netease.cookie = p.nmCookie
         val nid = neteaseIdOf(list[index.coerceIn(0, list.lastIndex)].ssid) ?: return
         Netease.prefetchAudioUrl(nid, quality, p.nmLevel.takeIf { it.isNotBlank() })
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.prefetchCurrent", e) }
     }
 
     fun playIndex(i: Int) {
+try {
         controller?.let { it.seekTo(i, 0); it.play() }
+} catch (e: Throwable) { Robustness.log("MainViewModel.playIndex", e); throw e }
     }
 
     fun togglePlay() {
@@ -3780,15 +3820,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     ); private set
 
     private fun putRecent(item: RecentItem) {
+try {
         val next = (listOf(item) + recentItems.filter { it.key != item.key }).take(20)
         recentItems = next
         viewModelScope.launch(Dispatchers.IO) {
             prefs.recentItems = next
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.putRecent", e) }
     }
 
     /** 从搜索结果点过一首歌：记一条带封面、副标题的行，并异步补一句歌词片段 */
     fun recordRecentSong(s: Song) {
+try {
         val key = "song|${s.ssid}"
         putRecent(
             RecentItem(
@@ -3832,10 +3875,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.Main) { updateRecentLyric(key, line.take(38)) }
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.recordRecentSong", e); throw e }
     }
 
     /** 从搜索结果点过艺人或专辑 */
     fun recordRecentGroup(g: Group) {
+try {
         val isArtist = g.nmKind == "artist"
         putRecent(
             RecentItem(
@@ -3849,6 +3894,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 nmKind = g.nmKind,
             )
         )
+} catch (e: Throwable) { Robustness.log("MainViewModel.recordRecentGroup", e); throw e }
     }
 
     private fun updateRecentLyric(key: String, line: String) {
@@ -3865,6 +3911,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun recordSearch(q: String) {
+try {
         val v = q.trim()
         if (v.isEmpty()) return
         val next = (listOf(v) + searchHistory).distinct().take(20)
@@ -3878,6 +3925,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             prefs.searchHistory = next
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.recordSearch", e); throw e }
     }
 
     fun clearSearchHistory() {
@@ -4033,6 +4081,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private fun normGroupName(s: String): String = s.trim().lowercase()
 
     private fun groupsFromSongs(list: List<Song>): Pair<List<Group>, List<Group>> {
+try {
         val al = LinkedHashMap<String, Group>()
         val ar = LinkedHashMap<String, Group>()
         list.forEach { s ->
@@ -4083,6 +4132,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
         }
         return al.values.toList().take(10) to ar.values.toList().take(10)
+} catch (e: Throwable) { Robustness.log("MainViewModel.groupsFromSongs", e); throw e }
     }
 
     /**
@@ -4098,11 +4148,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             (if (!x.cover.isNullOrBlank()) 1 else 0)
 
     private fun mergeSearchGroups(list: List<Group>): List<Group> {
+try {
         // 26.12.45：任何一步异常都退回原列表，绝不因为聚合把搜索页搞崩
         return runCatching { mergeSearchGroupsInner(list) }.getOrDefault(list)
+} catch (e: Throwable) { Robustness.log("MainViewModel.mergeSearchGroups", e); throw e }
     }
 
     private fun mergeSearchGroupsInner(list: List<Group>): List<Group> {
+try {
         if (list.size <= 1) return list.map { fillGroupId(it) }
         val out = LinkedHashMap<String, Group>()
         for (g in list) {
@@ -4122,19 +4175,23 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             )
         }
         return out.values.map { fillGroupId(it) }
+} catch (e: Throwable) { Robustness.log("MainViewModel.mergeSearchGroupsInner", e); throw e }
     }
 
     private fun fillGroupId(g: Group): Group {
+try {
         if (g.nmId > 0 || g.title.isBlank()) return g
         val id = runCatching {
             if (g.nmKind == "artist") InsertLib.artistIdByName(g.title)
             else InsertLib.albumIdByName(g.title)
         }.getOrDefault(0L)
         return if (id > 0) g.copy(nmId = id, source = SRC_NETEASE) else g
+} catch (e: Throwable) { Robustness.log("MainViewModel.fillGroupId", e); throw e }
     }
 
     /** 本机曲库匹配：直接遍历列表，不再走 derivedStateOf 的 associateBy 建全量 Map */
     private fun localMatch(k: String): List<Song> {
+try {
         // 26.12.25：搜索时**禁止显示本地结果**。以前这里先取 20 条本机
         // 扫描歌曲铺在搜索页，用户搜「六月」看到的是自己手机里的文件；
         // 现在搜索只出「插入曲库（按 level 升序置顶）+ 网易云在线结果」。
@@ -4144,6 +4201,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 it.album.contains(k, true) || InsertLib.matchesAlias(it.ssid, k)
         }
         return InsertLib.allByLevel().filter(match)
+} catch (e: Throwable) { Robustness.log("MainViewModel.localMatch", e); throw e }
     }
 
     /**
@@ -4153,6 +4211,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 回车才按约定一次性发歌曲/歌手/专辑三路。
      */
     fun onQueryChange(q: String) {
+try {
         query = q
         ++searchSeq
         searchJob?.cancel(); searchJob = null
@@ -4168,9 +4227,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         searchPending = true
         localPreview = localMatch(q.trim())
         aggregate = null
+} catch (e: Throwable) { Robustness.log("MainViewModel.onQueryChange", e); throw e }
     }
 
     fun searchAll(q: String, force: Boolean = false) {
+try {
         val k = q.trim()
         val seq = ++searchSeq
         searchPending = false
@@ -4327,6 +4388,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             searchBusy = false
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.searchAll", e); throw e }
     }
 
     /**
@@ -4341,6 +4403,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     private val coverInFlight = HashSet<Long>()
 
     private fun enrichSearchCovers(seq: Long, k: String) {
+try {
         val snapshot = aggregate ?: return
         val need = snapshot.songs
             .filter { it.coverUrl.isNullOrBlank() && it.nmId > 0 && it.nmId !in coverInFlight }
@@ -4386,6 +4449,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             aggregate = updated
             putAggregateCache(k, updated)
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.enrichSearchCovers", e); throw e }
     }
 
     /** 26.12.44：专辑/歌手按归一化名字去重，同名不同 id 不再叠出两张卡 */
@@ -4404,6 +4468,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 缓存命中后也能接着翻；本机曲库混入歌曲结果的部分要扣掉。
      */
     fun loadMoreSearch() {
+try {
         val k = query.trim()
         val cur = aggregate ?: return
         if (k.isBlank() || searchMoreLoading || searchBusy) return
@@ -4489,6 +4554,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (seq == searchSeq) searchMoreLoading = false
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.loadMoreSearch", e); throw e }
     }
 
     private fun stopMore(type: Int) {
@@ -4617,6 +4683,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun updateQuality(k: String) {
+try {
         // 26.12.42：插入歌的档位写会话 state（不污染网易云 nmLevel），
         // 即使这个档位不在 NM_LEVELS（source/max/ultra…）也能真正切过去
         val ins = InsertLib.isInsert(curSsid)
@@ -4654,10 +4721,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (wasPlaying) c.play()
         } catch (ignored: Exception) {
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.updateQuality", e); throw e }
     }
 
     // ================= 播放器连接 =================
     private fun attach(c: MediaController) {
+try {
         c.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 this@MainViewModel.isPlaying = isPlaying
@@ -4679,6 +4748,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         refreshQueue()
         onItem(c.currentMediaItem, false)
         afterConnect?.let { afterConnect = null; it() }
+} catch (e: Throwable) { Robustness.log("MainViewModel.attach", e); throw e }
     }
 
     /**
@@ -4798,6 +4868,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * （含译文补取与本地歌词兜底），让点击能真正重新发请求。
      */
     fun reloadLyric() {
+try {
         val id = curSsid ?: return
         // 26.11.69：以前这里有一句 `if (lyricLoading) return`。加载失败或
         // 超时后 lyricLoading 偶尔残留 true（任务被取消、回调没走到复位），
@@ -4821,9 +4892,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         onItem(item, false)
+} catch (e: Throwable) { Robustness.log("MainViewModel.reloadLyric", e); throw e }
     }
 
     private fun onItem(item: MediaItem?, count: Boolean, keepVisible: Boolean = false) {
+try {
         val id = item?.mediaId?.takeIf { it.isNotEmpty() }
         curSsid = id
         curIndex = controller?.currentMediaItemIndex ?: 0
@@ -5220,6 +5293,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             if (lyricLoadingFor == id) lyricLoadingFor = null
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.onItem", e); throw e }
     }
 
     /** 取封面主色，并设定亮度下限，保证在深色底上可读 */
@@ -5386,6 +5460,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 设置页来回切换时反复打全量请求。
      */
     fun onAppForeground() {
+try {
         checkStoragePermissionGain()
         // 26.12.40：点亮屏幕 / 回前台先看歌词是否还在；空了就按当前网络重取
         runCatching { ensureLyricAfterForeground() }
@@ -5397,6 +5472,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (now - lastForegroundAt < 30_000L) return
         lastForegroundAt = now
         autoSyncNmPlaylists(forceNow = true)
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.onAppForeground", e) }
     }
 
     /**
@@ -6295,6 +6371,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 供批量下载与重新下载使用，不受这次流程改动影响。
      */
     fun download(list: List<Song>) {
+try {
         if (list.isEmpty()) return
         if (offline) { toast("离线模式下无法下载，请恢复网络"); return }
         val nm = list.filter {
@@ -6305,6 +6382,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return
         }
         openDownloadPick(list)
+} catch (e: Throwable) { Robustness.log("MainViewModel.download", e); throw e }
     }
 
     // ---------------------------------------------------------------- 26.12.9 下载任务
@@ -6375,6 +6453,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 队列驱动器：一次只跑一首，逐首更新任务状态、通知栏与 DownloadBar */
     private fun pumpDownloads() {
+try {
         if (dlWorker?.isActive == true) return
         dlWorker = viewModelScope.launch(Dispatchers.IO) {
             val noti = Noti(app)
@@ -6466,6 +6545,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 if (done.isNotEmpty()) ensureTranslations(done)
             }
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.pumpDownloads", e); throw e }
     }
 
     /** 重新下载某一音质（文件丢失 / 损坏时用） */
@@ -6562,6 +6642,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 把一批歌曲加入可管理的下载队列；同歌同档位不重复排 */
     private fun addDownloadTasks(list: List<Song>, q: String) {
+try {
         val fresh = list.filterNot { s ->
             downloadTasks.any {
                 it.song.ssid == s.ssid && it.quality == q &&
@@ -6574,6 +6655,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         downloading = downloading + fresh.map { it.ssid }
         toast("已加入下载队列 ${tasks.size} 首（${qualityLabel(q)}）")
         pumpDownloads()
+} catch (e: Throwable) { Robustness.log("MainViewModel.addDownloadTasks", e); throw e }
     }
 
     fun clearDownloads() {
@@ -6776,6 +6858,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun handleLink(u: Uri?) {
+try {
         if (u == null) return
         if (songs.isEmpty()) { pendingLink = u; return }
         u.getQueryParameter("s")?.let { ssid ->
@@ -6790,6 +6873,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             "art" -> stack.add(Screen.Artist(u.getQueryParameter("ar") ?: return))
         }
+} catch (e: Throwable) { Robustness.log("MainViewModel.handleLink", e); throw e }
     }
 
     // 放在最后：初始化顺序依赖上面的属性
@@ -8458,8 +8542,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
 
     override fun onCleared() {
+try {
         runCatching { connectivity?.unregisterNetworkCallback(netCallback) }
         super.onCleared()
+} catch (e: Throwable) { Robustness.log("MainViewModel.onCleared", e); throw e }
     }
 
 }

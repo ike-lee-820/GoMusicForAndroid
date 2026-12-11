@@ -131,6 +131,7 @@ private fun hasColon(s: String): Boolean = s.contains(':') || s.contains('：')
  * 一条标注行都没有时（很多歌词没有作词作曲），整篇都算正文。
  */
 fun lyricBodyIndexes(rows: List<LyricRow>): Set<Int> {
+try {
     val n = rows.size
     if (n == 0) return emptySet()
     val marks = rows.indices.filter { hasColon(rows[it].text) }
@@ -144,6 +145,7 @@ fun lyricBodyIndexes(rows: List<LyricRow>): Set<Int> {
         if (seg.size > best.size) best = seg
     }
     return best.toSet()
+} catch (e: Throwable) { Robustness.log("Data.lyricBodyIndexes", e); throw e }
 }
 
 /**
@@ -164,11 +166,13 @@ fun computeTransTargets(rows: List<LyricRow>): Set<Int> =
  * 中文歌不该多出一个翻译按钮。
  */
 fun lyricNeedsTranslation(rows: List<LyricRow>): Boolean {
+try {
     val body = lyricBodyIndexes(rows)
     if (body.isEmpty()) return false
     val targets = computeTransTargets(rows)
     if (targets.isEmpty()) return false
     return targets.size * 10 >= body.size
+} catch (e: Throwable) { Robustness.log("Data.lyricNeedsTranslation", e); throw e }
 }
 
 /**
@@ -183,6 +187,7 @@ fun lyricNeedsTranslation(rows: List<LyricRow>): Boolean {
  * [trans] 是接口翻译的结果，按逻辑行顺序对齐。
  */
 fun buildLyricRows(lines: List<LrcLine>, trans: List<String>? = null): List<LyricRow> {
+try {
     val out = ArrayList<LyricRow>(lines.size)
     var i = 0
     while (i < lines.size) {
@@ -201,6 +206,7 @@ fun buildLyricRows(lines: List<LrcLine>, trans: List<String>? = null): List<Lyri
         if (r.trans != null) r
         else r.copy(trans = trans.getOrNull(k)?.trim()?.takeIf { it.isNotEmpty() })
     }
+} catch (e: Throwable) { Robustness.log("Data.buildLyricRows", e); throw e }
 }
 
 /**
@@ -220,6 +226,7 @@ object Http {
      */
     private val ipv4First = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
+try {
             val all = try {
                 InetAddress.getAllByName(hostname).toList()
             } catch (e: Exception) {
@@ -227,6 +234,7 @@ object Http {
             }
             if (all.isEmpty()) throw UnknownHostException(hostname)
             return all.sortedBy { if (it is Inet4Address) 0 else 1 }
+} catch (e: Throwable) { Robustness.log("Data.lookup", e); throw e }
         }
     }
 
@@ -281,6 +289,7 @@ object Http {
 
     /** 下载到输出流；[onProgress] 回调 (已读字节, 总字节，-1 表示未知) */
     fun fetch(url: String, out: OutputStream, onProgress: ((Long, Long) -> Unit)? = null) {
+try {
         val req = Request.Builder().url(url).build()
         downloadClient.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
@@ -307,6 +316,7 @@ object Http {
                 onProgress(read, total)
             }
         }
+} catch (e: Throwable) { Robustness.log("Data.fetch", e); throw e }
     }
 
     fun bytes(url: String): ByteArray? = try {
@@ -340,6 +350,7 @@ fun qualityLabel(k: String): String = when (k) {
 }
 
 fun parseLrc(t: String): List<LrcLine> {
+try {
     val re = Regex("\\[(\\d+):(\\d+)(?:[.:](\\d+))?\\]")
     val out = mutableListOf<LrcLine>()
     for (line in t.lines()) {
@@ -357,10 +368,12 @@ fun parseLrc(t: String): List<LrcLine> {
         }
     }
     return out.filter { it.text.isNotEmpty() }.sortedBy { it.timeMs }
+} catch (e: Throwable) { Robustness.log("Data.parseLrc", e); throw e }
 }
 
 /** 有时间戳按 LRC 解析，否则当作纯文本逐行显示（timeMs = -1） */
 fun lyricLines(t: String): List<LrcLine> {
+try {
     // 26.12.10：最后一律归一化 —— yrc/JSON 文本转成标准 LRC，识别不出的
     // 结构化数据丢弃。以前这段 JSON 会被 ensureTimed 补个时间轴，然后以
     // 大字铺满歌词页（本地音乐歌词解析错误）。
@@ -371,6 +384,7 @@ fun lyricLines(t: String): List<LrcLine> {
     return safe.lines().map { it.trim() }
         .filter { it.isNotEmpty() && it != "Music" && !LyricNormalize.isStructuredLine(it) }
         .map { LrcLine(-1, it) }
+} catch (e: Throwable) { Robustness.log("Data.lyricLines", e); throw e }
 }
 
 /**
@@ -391,6 +405,7 @@ fun lyricLines(t: String): List<LrcLine> {
  * 会自动重新下一张高清图，无需手动清缓存。
  */
 fun hdCoverUrl(u: String?, size: Int = 1600): String? {
+try {
     if (u.isNullOrBlank()) return null
     if (!u.startsWith("http")) return u
     val i = u.indexOf('?')
@@ -412,10 +427,12 @@ fun hdCoverUrl(u: String?, size: Int = 1600): String? {
         if (w in 1 until size) "R${size}x${size}M" else m.value
     }
     return if (kept.isEmpty()) newBase else "$newBase?${kept.joinToString("&")}"
+} catch (e: Throwable) { Robustness.log("Data.hdCoverUrl", e); throw e }
 }
 
 /** 图片模型：data: URI 解码为字节，本地文件/Uri 直接加载，其余补全为绝对地址 */
 fun imageModel(u: String?): Any? {
+try {
     if (u.isNullOrBlank()) return null
     if (u.startsWith("data:")) {
         val i = u.indexOf("base64,")
@@ -430,4 +447,5 @@ fun imageModel(u: String?): Any? {
         if (f.exists()) return f
     }
     return Http.abs(u)
+} catch (e: Throwable) { Robustness.log("Data.imageModel", e); throw e }
 }

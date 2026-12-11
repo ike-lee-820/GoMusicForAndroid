@@ -82,21 +82,26 @@ class PlaybackService : MediaSessionService() {
     /** 播放状态变化时把队列 / 进度存成快照，服务被回收重建时靠它复原 */
     private val stateListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+try {
             // CPU 唤醒锁由 ExoPlayer 的 WAKE_MODE_NETWORK 管，但 WiFi 射频
             // 在熄屏后还可能自己进省电态：边播边缓存会在缓冲中途断流。
             if (isPlaying) acquireWifiLock() else releaseWifiLock()
             savePlaybackState()
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onIsPlayingChanged", e) }
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+try {
             // 只有「用户自己点暂停」才算数。音频焦点 / 耳机断开 / 远端
             // 造成的 playWhenReady=false 不该阻止自动续播。
             if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
                 userPaused = !playWhenReady
             }
             savePlaybackState()
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onPlayWhenReadyChanged", e) }
         }
         override fun onTimelineChanged(timeline: Timeline, reason: Int) { savePlaybackState() }
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+try {
             savePlaybackState()
             // 26.11.55：媒体项真正切完了才删上一首缓存。以前在
             // ResolvingDataSource 里换地址就删，而下一首的数据源是提前打开的，
@@ -118,8 +123,10 @@ class PlaybackService : MediaSessionService() {
                 handler.post { ensurePlayingAfterTransition() }
                 handler.postDelayed({ ensurePlayingAfterTransition() }, 800L)
             }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onMediaItemTransition", e) }
         }
         override fun onPlaybackStateChanged(playbackState: Int) {
+try {
             savePlaybackState()
             // 二级兜底：队列还有下一首而播放器真的停在 ENDED 时主动推进。
             // 单曲循环由 REPEAT_MODE_ONE 自己处理，不干预。
@@ -140,6 +147,7 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
             }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onPlaybackStateChanged", e) }
         }
     }
 
@@ -148,6 +156,7 @@ class PlaybackService : MediaSessionService() {
      * 新音源解析失败会让播放器停在 IDLE 或带 error，顺手重新 prepare。
      */
     private fun ensurePlayingAfterTransition() {
+try {
         val p = player ?: return
         if (userPaused || pausedByCall) return
         if (p.mediaItemCount == 0) return
@@ -168,27 +177,35 @@ class PlaybackService : MediaSessionService() {
                 p.play()
             }
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.ensurePlayingAfterTransition", e) }
     }
 
     /** 定期存一次进度：切歌 / 暂停等事件之间被强杀时，位置不至于差太多 */
     private val stateSaver = object : Runnable {
         override fun run() {
+try {
             if ((player?.mediaItemCount ?: 0) > 0) savePlaybackState()
             handler.postDelayed(this, 15_000L)
+} catch (e: Throwable) { Robustness.log("PlaybackService.run", e); throw e }
         }
     }
 
     /** Doze 断网又恢复后，播放器可能卡在错误 / IDLE，主动重新准备一次 */
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+try {
             handler.post { retryIfStalled() }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onAvailable", e) }
         }
         override fun onLost(network: Network) {
+try {
             NmLog.note("网络断开，恢复后重试播放")
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.onLost", e) }
         }
     }
 
     override fun onCreate() {
+try {
         super.onCreate()
         val resolver = ResolvingDataSource.Resolver { spec ->
             if (spec.uri.scheme == "gomusic") {
@@ -360,9 +377,11 @@ class PlaybackService : MediaSessionService() {
             cm?.registerDefaultNetworkCallback(networkCallback, handler)
         }
         handler.postDelayed(stateSaver, 15_000L)
+} catch (e: Throwable) { Robustness.log("PlaybackService.onCreate", e); throw e }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+try {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_APPLY_FOCUS -> applyFocus()
@@ -380,16 +399,19 @@ class PlaybackService : MediaSessionService() {
         // 被系统回收后让系统重建服务：onCreate 会从队列快照复原，
         // 否则进程一没，前台通知也随之消失
         return START_STICKY
+} catch (e: Throwable) { Robustness.log("PlaybackService.onStartCommand", e); throw e }
     }
 
     /** 划掉最近任务时，正在播放就别跟着停（国产 ROM 特别喜欢连服务一起收） */
     override fun onTaskRemoved(rootIntent: Intent?) {
+try {
         val p = player
         if (p != null && p.mediaItemCount > 0 && (p.isPlaying || p.playWhenReady)) {
             NmLog.note("任务卡片被划掉：保持前台播放服务")
             return
         }
         super.onTaskRemoved(rootIntent)
+} catch (e: Throwable) { Robustness.log("PlaybackService.onTaskRemoved", e); throw e }
     }
 
     // -------------------------------------------------------------------
@@ -397,6 +419,7 @@ class PlaybackService : MediaSessionService() {
     // -------------------------------------------------------------------
     @Suppress("DEPRECATION")
     private fun acquireWifiLock() {
+try {
         runCatching {
             if (wifiLock == null) {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -406,14 +429,18 @@ class PlaybackService : MediaSessionService() {
             }
             wifiLock?.let { if (!it.isHeld) it.acquire() }
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.acquireWifiLock", e) }
     }
 
     private fun releaseWifiLock() {
+try {
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.releaseWifiLock", e) }
     }
 
     /** 网络回来后，播放器若停在错误 / IDLE，重新准备一次 */
     private fun retryIfStalled() {
+try {
         val p = player ?: return
         if (p.mediaItemCount == 0) return
         runCatching {
@@ -430,10 +457,12 @@ class PlaybackService : MediaSessionService() {
                 else -> Unit
             }
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.retryIfStalled", e) }
     }
 
     /** 把当前队列与进度写成快照，服务重建时读回来 */
     private fun savePlaybackState() {
+try {
         val p = player ?: return
         runCatching {
             val arr = JsonArray((0 until p.mediaItemCount).map { i ->
@@ -454,10 +483,12 @@ class PlaybackService : MediaSessionService() {
             pr.lastQueueIndex = p.currentMediaItemIndex.coerceAtLeast(0)
             pr.lastQueuePos = p.currentPosition.coerceAtLeast(0L)
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.savePlaybackState", e) }
     }
 
     /** 服务重建后复原队列：只放回去，不自动出声，用户点播放继续 */
     private fun restoreQueue(p: ExoPlayer) {
+try {
         val pr = Prefs(applicationContext)
         val raw = pr.lastQueue
         if (raw.isBlank()) return
@@ -491,6 +522,7 @@ class PlaybackService : MediaSessionService() {
         p.playWhenReady = false
         savePlaybackState()
         NmLog.note("服务重建：已恢复队列 ${items.size} 首，停在 ${pos}ms")
+} catch (e: Throwable) { Robustness.log("PlaybackService.restoreQueue", e); throw e }
     }
 
     private fun buildAttrs(): AudioAttributes = AudioAttributes.Builder()
@@ -505,14 +537,17 @@ class PlaybackService : MediaSessionService() {
      * - [FOCUS_ALWAYS]：完全不处理焦点，强行播放
      */
     private fun applyFocus() {
+try {
         val p = player ?: return
         val mode = Prefs(this).playFocus
         p.setAudioAttributes(buildAttrs(), mode == FOCUS_NORMAL)
         if (mode == FOCUS_CALL_ONLY) startCallWatch() else stopCallWatch()
+} catch (e: Throwable) { Robustness.log("PlaybackService.applyFocus", e); throw e }
     }
 
     @Suppress("DEPRECATION")
     private fun startCallWatch() {
+try {
         if (callListener != null) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
             != PackageManager.PERMISSION_GRANTED
@@ -540,10 +575,12 @@ class PlaybackService : MediaSessionService() {
         }
         runCatching { tm.listen(l, PhoneStateListener.LISTEN_CALL_STATE) }
         callListener = l
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.startCallWatch", e) }
     }
 
     @Suppress("DEPRECATION")
     private fun stopCallWatch() {
+try {
         val l = callListener ?: return
         callListener = null
         pausedByCall = false
@@ -551,6 +588,7 @@ class PlaybackService : MediaSessionService() {
             val tm = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
             tm.listen(l, PhoneStateListener.LISTEN_NONE)
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlaybackService.stopCallWatch", e) }
     }
 
     private class Cb : MediaSession.Callback {
@@ -571,6 +609,7 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onDestroy() {
+try {
         stopCallWatch()
         handler.removeCallbacks(stateSaver)
         runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
@@ -590,5 +629,6 @@ class PlaybackService : MediaSessionService() {
         session = null
         player = null
         super.onDestroy()
+} catch (e: Throwable) { Robustness.log("PlaybackService.onDestroy", e); throw e }
     }
 }

@@ -48,6 +48,7 @@ object TagLyrics {
      *  ----:com.apple.iTunes:LYRICS / YRC / YROMALRC / ROMALRC / YTLRC / TLYRIC。
      */
     fun lyricTrack(rawKey: String): Int {
+try {
         var k = rawKey.trim().uppercase()
         if (k.startsWith("----:")) k = k.substringAfterLast(':').trim()
         k = k.removePrefix("WM/").removePrefix("WM ").removePrefix("©")
@@ -66,6 +67,7 @@ object TagLyrics {
                 base == "SLT" -> TRACK_LRC
             else -> TRACK_NONE
         }
+} catch (e: Throwable) { Robustness.log("TagLyrics.lyricTrack", e); throw e }
     }
 
     private val LYRIC_KEYS = setOf(
@@ -156,6 +158,7 @@ object TagLyrics {
     private class Parts(val head: ByteArray, val tail: ByteArray)
 
     private fun readParts(ctx: Context, uri: Uri, file: File? = null): Parts? {
+try {
         val f = file?.takeIf { it.isFile }
             ?: runCatching {
                 uri.path?.let(::File)?.takeIf { it.isFile && (uri.scheme == null || uri.scheme == "file") }
@@ -194,6 +197,7 @@ object TagLyrics {
         } catch (e: Exception) {
             null
         }
+} catch (e: Throwable) { Robustness.log("TagLyrics.readParts", e); throw e }
     }
 
     private fun readFile(f: File): Parts? = try {
@@ -208,6 +212,7 @@ object TagLyrics {
     } catch (e: Exception) { null }
 
     private fun readAt(ch: FileChannel, off: Long, n: Int): ByteArray {
+try {
         if (n <= 0) return ByteArray(0)
         val b = ByteArray(n)
         ch.position(off)
@@ -218,6 +223,7 @@ object TagLyrics {
             done += r
         }
         return if (done == n) b else b.copyOf(done)
+} catch (e: Throwable) { Robustness.log("TagLyrics.readAt", e); throw e }
     }
 
     // ------------------------------------------------------------ ID3v2
@@ -279,14 +285,17 @@ object TagLyrics {
     }
 
     private fun parseUslt(f: ByteArray): String? {
+try {
         if (f.size < 5) return null
         val enc = b(f, 0)
         val st = skipDesc(f, 4, enc)
         if (st >= f.size) return null
         return decode(f.copyOfRange(st, f.size), enc).trim().takeIf { it.isNotBlank() }
+} catch (e: Throwable) { Robustness.log("TagLyrics.parseUslt", e); throw e }
     }
 
     private fun parseTxxx(f: ByteArray): Pair<String, String>? {
+try {
         if (f.size < 3) return null
         val enc = b(f, 0)
         val st = skipDesc(f, 1, enc)
@@ -298,10 +307,12 @@ object TagLyrics {
             !desc.contains("YRC") && !desc.contains("ROMA")) return null
         val v = decode(f.copyOfRange(st, f.size), enc).trim()
         return v.takeIf { it.isNotBlank() }?.let { it to desc }
+} catch (e: Throwable) { Robustness.log("TagLyrics.parseTxxx", e); throw e }
     }
 
     /** SYLT：enc+lang+format+type+desc，逐条 (文本 NUL + 4 字节时间) */
     private fun parseSylt(f: ByteArray): String? {
+try {
         if (f.size < 7) return null
         val enc = b(f, 0)
         val fmt = b(f, 4)
@@ -328,6 +339,7 @@ object TagLyrics {
             i = tp + 4
         }
         return sb.toString().trim().takeIf { it.isNotBlank() }
+} catch (e: Throwable) { Robustness.log("TagLyrics.parseSylt", e); throw e }
     }
 
     private fun skipDesc(f: ByteArray, from: Int, enc: Int): Int {
@@ -377,6 +389,7 @@ object TagLyrics {
 
     // ------------------------------------------------------------ FLAC / Ogg Vorbis Comment
     private fun flac(h: ByteArray): List<TagLyric> {
+try {
         if (h.size < 4 || ascii(h, 0, 4) != "fLaC") return emptyList()
         var p = 4
         val out = ArrayList<TagLyric>()
@@ -392,9 +405,11 @@ object TagLyrics {
             if (last) break
         }
         return out
+} catch (e: Throwable) { Robustness.log("TagLyrics.flac", e); throw e }
     }
 
     private fun ogg(h: ByteArray): List<TagLyric> {
+try {
         val lim = minOf(h.size, 2 * 1024 * 1024)
         // 26.12.24：以前找的是 \x01vorbis（identification header），把采样率
         // 等字节当成 vendor length，OGG 内嵌 LRC 永远解析不出来。
@@ -420,10 +435,12 @@ object TagLyrics {
         }
         if (marker < 0) return emptyList()
         return vorbis(h, marker + mlen, h.size, "Ogg")
+} catch (e: Throwable) { Robustness.log("TagLyrics.ogg", e); throw e }
     }
 
     /** WMA / ASF：Extended Content Description 里的 WM/Lyrics（UTF-16LE） */
     private fun asf(head: ByteArray, tail: ByteArray): List<TagLyric> {
+try {
         val out = ArrayList<TagLyric>()
         for (buf in listOf(head, tail)) {
             val names = listOf("WM/Lyrics", "WM/Lyrics_Synchronised")
@@ -452,11 +469,13 @@ object TagLyrics {
             }
         }
         return out
+} catch (e: Throwable) { Robustness.log("TagLyrics.asf", e); throw e }
     }
 
     private fun le16(x: ByteArray, o: Int): Int = b(x, o) or (b(x, o + 1) shl 8)
 
     private fun vorbis(buf: ByteArray, st: Int, end: Int, src: String): List<TagLyric> {
+try {
         var p = st
         if (p + 4 > end) return emptyList()
         val vl = le32(buf, p)
@@ -467,6 +486,7 @@ object TagLyrics {
         if (cnt < 0L || cnt > 10000L) return emptyList()
         p += 4
         return vorbisEntries(buf, p, end, cnt, src)
+} catch (e: Throwable) { Robustness.log("TagLyrics.vorbis", e); throw e }
     }
 
     private fun vorbisEntries(buf: ByteArray, from: Int, end: Int, cnt: Long, src: String): List<TagLyric> {
@@ -501,6 +521,7 @@ object TagLyrics {
 
     // ------------------------------------------------------------ MP4 / M4A ©lyr
     private fun mp4(buf: ByteArray): List<TagLyric> {
+try {
         val pat = byteArrayOf(0xA9.toByte(), 'l'.code.toByte(), 'y'.code.toByte(), 'r'.code.toByte())
         val out = ArrayList<TagLyric>()
         var from = 0
@@ -521,10 +542,12 @@ object TagLyrics {
             )
         }
         return out
+} catch (e: Throwable) { Robustness.log("TagLyrics.mp4", e); throw e }
     }
 
     // ------------------------------------------------------------ APEv2（文件尾）
     private fun ape(tail: ByteArray): List<TagLyric> {
+try {
         val out = ArrayList<TagLyric>()
         for (i in tail.size - 32 downTo 0) {
             if (ascii(tail, i, 8) != "APETAGEX") continue
@@ -557,10 +580,12 @@ object TagLyrics {
             break
         }
         return out
+} catch (e: Throwable) { Robustness.log("TagLyrics.ape", e); throw e }
     }
 
     // ------------------------------------------------------------ 纯文本补时间轴
     private fun toLrc(text: String, durationMs: Long): String {
+try {
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.isEmpty()) return ""
         val d = if (durationMs > 0) durationMs else lines.size * 3500L
@@ -571,6 +596,7 @@ object TagLyrics {
             sb.append('[').append(fmtTime(start + i.toLong() * step)).append(']').append(l).append('\n')
         }
         return sb.toString()
+} catch (e: Throwable) { Robustness.log("TagLyrics.toLrc", e); throw e }
     }
 
     private fun fmtTime(ms: Long): String {

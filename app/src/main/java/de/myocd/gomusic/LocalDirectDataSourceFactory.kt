@@ -22,6 +22,7 @@ class LocalDirectDataSourceFactory(
 ) : DataSource.Factory {
 
     override fun createDataSource(): DataSource {
+try {
         val direct = upstream.createDataSource()
         val cache = cached.createDataSource()
         return object : DataSource {
@@ -63,5 +64,6 @@ class LocalDirectDataSourceFactory(
                 runCatching { cur.close() }
             }
         }
+} catch (e: Throwable) { Robustness.log("LocalDirectDataSourceFactory.createDataSource", e); throw e }
     }
 }

@@ -442,14 +442,18 @@ class Prefs(ctx: Context) {
     }.getOrDefault(emptyList())
 
     fun putChatCache(uid: Long, list: List<CachedChat>) {
+try {
         sp.edit().putString(
             "chat_cache_$uid",
             json.encodeToString(list.takeLast(MAX_CHAT_CACHE)),
         ).apply()
+} catch (e: Throwable) { Robustness.log("Prefs.putChatCache", e); throw e }
     }
 
     fun clearChatCache(uid: Long) {
+try {
         sp.edit().remove("chat_cache_$uid").apply()
+} catch (e: Throwable) { Robustness.log("Prefs.clearChatCache", e); throw e }
     }
 
     /**
@@ -511,10 +515,12 @@ class Prefs(ctx: Context) {
         set(v) { sp.edit().putStringSet("library_hidden_v1", v).apply() }
 
     fun putChatListCache(list: List<CachedConversation>) {
+try {
         sp.edit().putString(
             "chat_list_cache",
             json.encodeToString(list.distinctBy { it.uid }.take(200)),
         ).apply()
+} catch (e: Throwable) { Robustness.log("Prefs.putChatListCache", e); throw e }
     }
 
 

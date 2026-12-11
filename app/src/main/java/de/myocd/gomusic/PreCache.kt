@@ -112,9 +112,11 @@ object PreCache {
 
     /** 停止播放 / 切到离线时取消，不占带宽 */
     fun cancel() {
+try {
         job?.cancel()
         job = null
         lastKey = ""
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PreCache.cancel", e) }
     }
 
     /** 诊断：供开发者模式查看 */
@@ -127,6 +129,7 @@ object PreCache {
      * 已下载 / 设备本地文件返回 null —— 本来就在本地，不需要再缓存一份。
      */
     private fun resolve(ctx: Context, ssid: String, quality: String, level: String?): String? {
+try {
         if (ssid.isBlank()) return null
         val p = Prefs(ctx)
         val want = if (
@@ -148,11 +151,14 @@ object PreCache {
         if (!Netease.hasAudioUrl(nid, quality, level)) return null
         val u = runCatching { Netease.audioUrl(nid, quality, level) }.getOrNull()
         return u?.takeIf { remote(it) }
+} catch (e: Throwable) { Robustness.log("PreCache.resolve", e); throw e }
     }
 
     private fun remote(u: String): Boolean {
+try {
         val s = Uri.parse(u).scheme?.lowercase() ?: return false
         return s == "http" || s == "https"
+} catch (e: Throwable) { Robustness.log("PreCache.remote", e); throw e }
     }
 
     /**
@@ -164,6 +170,7 @@ object PreCache {
      * 所以播放器后续打开这首歌会**直接命中**，不需要改播放链路。
      */
     private fun cacheWhole(ctx: Context, url: String, tag: String): Boolean {
+try {
         val now = System.currentTimeMillis()
         val last = done[url]
         val raw = PlayCache.rawCacheFile(ctx, url)
@@ -242,5 +249,6 @@ object PreCache {
             }
             runCatching { ds.close() }
         }
+} catch (e: Throwable) { Robustness.log("PreCache.cacheWhole", e); throw e }
     }
 }

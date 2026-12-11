@@ -86,6 +86,7 @@ object SongTags {
             (b[o + 2].toInt() and 0xff)
 
     private fun readFully(i: InputStream, n: Int): ByteArray? {
+try {
         val b = ByteArray(n)
         var off = 0
         while (off < n) {
@@ -94,9 +95,11 @@ object SongTags {
             off += r
         }
         return b
+} catch (e: Throwable) { Robustness.log("SongTags.readFully", e); throw e }
     }
 
     private fun skipFully(i: InputStream, n: Long) {
+try {
         var left = n
         val buf = ByteArray(64 * 1024)
         while (left > 0) {
@@ -106,10 +109,12 @@ object SongTags {
             if (k < 0) break
             left -= k
         }
+} catch (e: Throwable) { Robustness.log("SongTags.skipFully", e); throw e }
     }
 
     // ---------- 格式与图片 ----------
     fun detect(f: File): Format {
+try {
         val h = runCatching { FileInputStream(f).use { readFully(it, 12) } }.getOrNull()
             ?: return Format.UNKNOWN
         if (h.size >= 4 && String(h, 0, 4, Charsets.US_ASCII) == "fLaC") return Format.FLAC
@@ -120,6 +125,7 @@ object SongTags {
             (h[1].toInt() and 0xE0) == 0xE0
         ) return Format.MP3
         return Format.UNKNOWN
+} catch (e: Throwable) { Robustness.log("SongTags.detect", e); throw e }
     }
 
     /** 按魔数给 PICTURE 一个所有播放器都认的 mime */
@@ -140,6 +146,7 @@ object SongTags {
 
     /** App 私有目录的封面缩略图：只给界面显示用，不是交付文件，可随时从 FLAC 重建 */
     fun ensureCover(ctx: Context, ssid: String, cover: ByteArray?, mime: String): String? {
+try {
         if (cover == null || cover.isEmpty()) return null
         val dir = File(ctx.filesDir, "covers").apply { mkdirs() }
         val ext = if (mime == "image/png") "png" else "jpg"
@@ -148,6 +155,7 @@ object SongTags {
             runCatching { f.writeBytes(cover) }
         }
         return Uri.fromFile(f).toString()
+} catch (e: Throwable) { Robustness.log("SongTags.ensureCover", e); throw e }
     }
 
     // ---------- Vorbis Comment ----------
@@ -164,6 +172,7 @@ object SongTags {
      * 再以 METADATA_BLOCK_PICTURE 写一份，兼容只读 comment 的播放器。
      */
     private fun comments(meta: DownloadMeta, cover: ByteArray?, mime: String): List<String> {
+try {
         val out = ArrayList<String>()
         fun put(k: String, v: String) { if (v.isNotBlank()) out += "$k=$v" }
         put("TITLE", meta.title)
@@ -199,9 +208,11 @@ object SongTags {
                     block(6, picturePayload(cover, mime), false), Base64.NO_WRAP))
         }
         return out
+} catch (e: Throwable) { Robustness.log("SongTags.comments", e); throw e }
     }
 
     private fun vorbisBlock(meta: DownloadMeta, cover: ByteArray?, mime: String): ByteArray {
+try {
         val cs = comments(meta, cover, mime)
         val bo = ByteArrayOutputStream().apply {
             val vendor = VENDOR.toByteArray(Charsets.UTF_8)
@@ -215,10 +226,12 @@ object SongTags {
             }
         }.toByteArray()
         return block(4, bo, false)
+} catch (e: Throwable) { Robustness.log("SongTags.vorbisBlock", e); throw e }
     }
 
     /** 标准 FLAC PICTURE 块的 payload（不含 4 字节块头） */
     private fun picturePayload(cover: ByteArray, mime: String): ByteArray {
+try {
         val m = mime.ifBlank { "image/jpeg" }.toByteArray(Charsets.US_ASCII)
         val (w, h) = imageSize(cover)
         val bo = ByteArrayOutputStream().apply {
@@ -230,11 +243,14 @@ object SongTags {
             write(be32(cover.size)); write(cover)
         }
         return bo.toByteArray()
+} catch (e: Throwable) { Robustness.log("SongTags.picturePayload", e); throw e }
     }
 
     private fun pictureBlock(cover: ByteArray?, mime: String): ByteArray? {
+try {
         if (cover == null || cover.isEmpty()) return null
         return block(6, picturePayload(cover, mime), false)
+} catch (e: Throwable) { Robustness.log("SongTags.pictureBlock", e); throw e }
     }
 
     private fun block(type: Int, payload: ByteArray, last: Boolean): ByteArray {
@@ -311,6 +327,7 @@ object SongTags {
             byteArrayOf(3, 0) + img)
 
     private fun id3Tag(meta: DownloadMeta, cover: ByteArray?): ByteArray {
+try {
         val body = ByteArrayOutputStream().apply {
             write(textFrame("TIT2", meta.title))
             write(textFrame("TPE1", meta.artist))
@@ -330,6 +347,7 @@ object SongTags {
         }.toByteArray()
         return "ID3".toByteArray(Charsets.US_ASCII) + byteArrayOf(4, 0, 0) +
             synchSafe(body.size) + body
+} catch (e: Throwable) { Robustness.log("SongTags.id3Tag", e); throw e }
     }
 
     private fun id3Length(h: ByteArray): Int {
@@ -367,6 +385,7 @@ object SongTags {
 
     /** 原地给本地文件打标签；返回 false 表示格式不支持或失败（原文件不动） */
     fun tagFile(file: File, meta: DownloadMeta, cover: ByteArray?, mime: String = ""): Boolean {
+try {
         val fmt = detect(file)
         if (fmt != Format.FLAC && fmt != Format.MP3) return false
         val tmp = File(file.parentFile, file.name + ".tagged")
@@ -388,6 +407,7 @@ object SongTags {
         } finally {
             runCatching { tmp.delete() }
         }
+} catch (e: Throwable) { Robustness.log("SongTags.tagFile", e); throw e }
     }
 
     /**
@@ -395,6 +415,7 @@ object SongTags {
      * 不再额外生成 .trans.json。保留原有 PICTURE 封面。
      */
     fun updateInline(ctx: Context, audioRef: String, meta: DownloadMeta): Boolean {
+try {
         if (audioRef.isBlank()) return false
         val uri = runCatching { Uri.parse(audioRef) }.getOrNull() ?: return false
         val tmp = File(ctx.cacheDir, "tag_${System.nanoTime()}.tmp")
@@ -415,6 +436,7 @@ object SongTags {
         } finally {
             runCatching { tmp.delete() }
         }
+} catch (e: Throwable) { Robustness.log("SongTags.updateInline", e); throw e }
     }
 
     private fun openIn(ctx: Context, uri: Uri): InputStream? = runCatching {
@@ -434,6 +456,7 @@ object SongTags {
 
     // ---------- 读取 ----------
     fun read(ctx: Context, audioRef: String): TagInfo? {
+try {
         if (audioRef.isBlank()) return null
         val uri = runCatching { Uri.parse(audioRef) }.getOrNull() ?: return null
         val head = openIn(ctx, uri)?.use { readFully(it, 4) }
@@ -459,6 +482,7 @@ object SongTags {
         } finally {
             runCatching { mmr.release() }
         }
+} catch (e: Throwable) { Robustness.log("SongTags.read", e); throw e }
     }
 
     private fun parseFlac(ctx: Context, uri: Uri): TagInfo? = runCatching {
@@ -527,6 +551,7 @@ object SongTags {
     }.getOrNull()
 
     private fun parseVorbis(p: ByteArray, kv: MutableMap<String, String>) {
+try {
         if (p.size < 8) return
         var o = 0
         val vendorLen = rle32(p, o); o += 4
@@ -544,9 +569,11 @@ object SongTags {
             val eq = s.indexOf('=')
             if (eq > 0) kv[s.substring(0, eq).uppercase()] = s.substring(eq + 1)
         }
+} catch (e: Throwable) { Robustness.log("SongTags.parseVorbis", e); throw e }
     }
 
     private fun parsePicture(p: ByteArray): Pair<ByteArray, String>? {
+try {
         if (p.size < 32) return null
         var o = 4 // picture type
         val mimeLen = rbe32(p, o); o += 4
@@ -560,6 +587,7 @@ object SongTags {
         val dataLen = rbe32(p, o); o += 4
         if (dataLen < 0 || o + dataLen > p.size) return null
         return p.copyOfRange(o, o + dataLen) to mime
+} catch (e: Throwable) { Robustness.log("SongTags.parsePicture", e); throw e }
     }
 
     private fun parseId3(ctx: Context, uri: Uri): TagInfo? = runCatching {

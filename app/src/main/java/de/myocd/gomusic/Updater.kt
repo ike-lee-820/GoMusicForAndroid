@@ -75,6 +75,7 @@ object Updater {
      * 逐段按数字比较，段数不同时缺失的段按 0 处理。
      */
     fun compare(a: String, b: String): Int {
+try {
         val x = norm(a).split(".")
         val y = norm(b).split(".")
         val n = maxOf(x.size, y.size)
@@ -84,6 +85,7 @@ object Updater {
             if (p != q) return p - q
         }
         return 0
+} catch (e: Throwable) { Robustness.log("Updater.compare", e); throw e }
     }
 
     /**
@@ -95,6 +97,7 @@ object Updater {
      * 日志里正是「开始下载 APK：https://github.com/.../releases/tag/v26.11.72」。
      */
     private fun getBodies(url: String): List<String> {
+try {
         val out = ArrayList<String>()
         for (u in listOf(PROXY + url, url)) {
             NmLog.note("更新检查请求：$u")
@@ -110,6 +113,7 @@ object Updater {
             }
         }
         return out
+} catch (e: Throwable) { Robustness.log("Updater.getBodies", e); throw e }
     }
 
     /** 解析单个发布条目 */
@@ -157,6 +161,7 @@ object Updater {
      * 预发布时它会漏掉，导致明明有新版却不提示。列表取最大则不受这些影响。
      */
     fun check(): Info? {
+try {
         val all = ArrayList<Info>()
         // 列表接口：代理与直连都解析。代理那份可能缺 assets，直连那份能补上。
         for (body in getBodies(API_RELEASES)) {
@@ -185,6 +190,7 @@ object Updater {
         })
         NmLog.note("更新检查：最新为 ${best.latest}（当前 ${current()}），直链=${best.url.ifBlank { "空，走约定兜底" }}")
         return best
+} catch (e: Throwable) { Robustness.log("Updater.check", e); throw e }
     }
 
     /** 某版本完整更新说明的 raw 地址 */
@@ -199,6 +205,7 @@ object Updater {
      * 并且短于 body 90% 的一律不采用 —— 宁可显示 body 全文，也不拿残片替换。
      */
     fun fetchNotes(info: Info): String? {
+try {
         val u = info.notesUrl.ifBlank { notesUrlFor(info.latest) }
         val found = mutableListOf<String>()
         for (candidate in listOf(PROXY + u, u)) {
@@ -221,6 +228,7 @@ object Updater {
         NmLog.note("更新文档：body=$bodyLen raw=${best?.length ?: 0} 候选数=${found.size}")
         if (best == null) return null
         return if (best.length >= (bodyLen * 0.9f).toInt()) best else info.notes.ifBlank { best }
+} catch (e: Throwable) { Robustness.log("Updater.fetchNotes", e); throw e }
     }
 
     /** 粗判是否为更新说明 md，避免把代理的错误页当成正文 */
@@ -237,6 +245,7 @@ object Updater {
      * 拿去当 APK 下载会下到一个网页，安装必然失败。
      */
     fun apkUrls(info: Info): List<String> {
+try {
         val out = LinkedHashSet<String>()
         if (info.url.isNotBlank()) out += info.url
         out += info.extraUrls
@@ -248,6 +257,7 @@ object Updater {
         return out.filter {
             it.startsWith("http") && !it.contains("/releases/tag/") && !it.endsWith("/releases")
         }
+} catch (e: Throwable) { Robustness.log("Updater.apkUrls", e); throw e }
     }
 
     /** 应用外更新用的地址：API 确认过的直链；没拿到就打开页面让人手动下 */
@@ -265,6 +275,7 @@ object Updater {
      * Range 请求，谁先回、谁支持分段都记下来，下载时轮流用。
      */
     private fun probeAll(urls: List<String>): List<Probe> {
+try {
         if (urls.isEmpty()) return emptyList()
         val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(urls.size, 6))
         val cs = java.util.concurrent.ExecutorCompletionService<Probe?>(pool)
@@ -302,6 +313,7 @@ object Updater {
         futures.forEach { it.cancel(true) }
         pool.shutdownNow()
         return out.distinctBy { it.url }.sortedBy { it.ms }
+} catch (e: Throwable) { Robustness.log("Updater.probeAll", e); throw e }
     }
 
     /**
@@ -373,6 +385,7 @@ object Updater {
         }
         emit(done.get(), total)
         fun saveIdx() {
+try {
             synchronized(idx) {
                 runCatching {
                     val f = java.io.File(idx.absolutePath + ".tmp")
@@ -381,6 +394,7 @@ object Updater {
                     if (!f.renameTo(idx)) idx.writeText(f.readText())
                 }
             }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("Updater.saveIdx", e) }
         }
 
         val pool = java.util.concurrent.Executors.newFixedThreadPool(parts)
@@ -509,6 +523,7 @@ object Updater {
 
     /** APK 就是 ZIP，必须以 PK 开头；HTML 页面 / 错误页一律挡掉 */
     private fun looksLikeApk(f: java.io.File): Boolean {
+try {
         if (!f.exists() || f.length() < 1024 * 1024) return false
         return runCatching {
             f.inputStream().use { i ->
@@ -520,5 +535,6 @@ object Updater {
                         (h[2] == 7.toByte() && h[3] == 8.toByte()))
             }
         }.getOrDefault(false)
+} catch (e: Throwable) { Robustness.log("Updater.looksLikeApk", e); throw e }
     }
 }

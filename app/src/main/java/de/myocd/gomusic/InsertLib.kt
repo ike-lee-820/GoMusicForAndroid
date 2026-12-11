@@ -149,6 +149,7 @@ object InsertLib {
      * - BOM、HTML 实体（`&quot;` / `&#39;` / `&amp;`）先还原。
      */
     private fun extractIndexJson(body: String): String? {
+try {
         val t = htmlUnescape(body).trim().removePrefix("\uFEFF")
         if (t.isEmpty()) return null
         // 26.12.37：不能用「第一个平衡结束」——离线曲库若是 NDJSON
@@ -163,10 +164,12 @@ object InsertLib {
         }?.second ?: return null
         val candidate = t.substring(start, end + 1)
         return candidate.takeIf { looksLikeIndex(it) }
+} catch (e: Throwable) { Robustness.log("InsertLib.extractIndexJson", e); throw e }
     }
 
     /** 扫出所有顶层 JSON 值的 (起, 止) 下标；单引号字符串也认 */
     private fun topLevelSegments(s: String): List<Pair<Int, Int>> {
+try {
         val out = ArrayList<Pair<Int, Int>>()
         var depth = 0
         var inStr = false
@@ -197,6 +200,7 @@ object InsertLib {
             }
         }
         return out
+} catch (e: Throwable) { Robustness.log("InsertLib.topLevelSegments", e); throw e }
     }
 
     /** 结构信号，不做 JSON 解析 —— 容错原文必须能过这一关 */
@@ -217,6 +221,7 @@ object InsertLib {
      * 歌词正文里的括号一律不碰。
      */
     private fun stripJsonComments(raw: String): String {
+try {
         val out = StringBuilder(raw.length)
         var inStr = false
         var quote = '\u0000'
@@ -256,6 +261,7 @@ object InsertLib {
             }
         }
         return out.toString()
+} catch (e: Throwable) { Robustness.log("InsertLib.stripJsonComments", e); throw e }
     }
 
     /** HTML 源码里查看/复制常见的实体还原；&amp; 必须放最后避免二次解 */
@@ -270,14 +276,17 @@ object InsertLib {
         .replace("&amp;", "&")
 
     fun ensure(ctx: Context) {
+try {
         val p = Prefs(ctx)
         val raw = p.insertLibRaw
         val names = p.insertLibNames
         if (raw == loadedRaw && names == loadedNames) return
         load(raw, names)
+} catch (e: Throwable) { Robustness.log("InsertLib.ensure", e); throw e }
     }
 
     fun load(raw: String, namesJson: String = ""): List<Entry> {
+try {
         loadedRaw = raw
         loadedNames = namesJson
         // 26.12.20：索引刷新后直链可能换成别的音质，探测缓存全部作废
@@ -292,6 +301,7 @@ object InsertLib {
         // 26.12.23：重启后同样要把上次在线补全的专辑/歌手 id 与名称还原
         items = items.map { e -> applyMeta(e, metaOf(names, e.id)) }
         return items
+} catch (e: Throwable) { Robustness.log("InsertLib.load", e); throw e }
     }
 
     fun entries(): List<Entry> = items
@@ -339,6 +349,7 @@ object InsertLib {
         }.getOrDefault(emptyMap())
 
     private fun applyMeta(e: Entry, m: Map<String, String>): Entry {
+try {
         if (m.isEmpty()) return e
         val aid = m["albumId"].orEmpty().toLongOrNull()?.takeIf { it > 0 }?.toString().orEmpty()
         val rid = m["artistId"].orEmpty().toLongOrNull()?.takeIf { it > 0 }?.toString().orEmpty()
@@ -354,6 +365,7 @@ object InsertLib {
             cover = e.cover?.takeIf { it.isNotBlank() } ?: m["cover"]?.takeIf { it.isNotBlank() },
             searchAlias = m["name"].orEmpty(),
         )
+} catch (e: Throwable) { Robustness.log("InsertLib.applyMeta", e); throw e }
     }
 
     /**
@@ -361,6 +373,7 @@ object InsertLib {
      * 同时补 a<albumId> / r<artistId> / c<albumId>，重启后 load() 也能还原。
      */
     fun applyOnlineMeta(extra: Map<String, Map<String, String>>): Map<String, String> {
+try {
         if (extra.isEmpty()) return namesFromJson()
         val merged = namesFromJson().toMutableMap()
         for ((id, m) in extra) {
@@ -378,6 +391,7 @@ object InsertLib {
         loadedNames = Http.json.encodeToString(merged)
         items = items.map { e -> applyMeta(e, extra[e.id].orEmpty()) }
         return merged.toMap()
+} catch (e: Throwable) { Robustness.log("InsertLib.applyOnlineMeta", e); throw e }
     }
 
     /** 是否已有这首歌的在线补全结果 */
@@ -390,10 +404,12 @@ object InsertLib {
      * （搜索每敲一个字都会调，绝不能阻塞）。
      */
     fun matchesAlias(ssid: String, k: String): Boolean {
+try {
         if (k.isBlank()) return false
         val e = entry(ssid) ?: return false
         if (e.searchAlias.contains(k, true)) return true
         return lyricForSearch(ssid).contains(k, true)
+} catch (e: Throwable) { Robustness.log("InsertLib.matchesAlias", e); throw e }
     }
 
     /** 歌词链接内容只在成功时缓存，播放切歌 / 搜索都能复用，不重复下载 */
@@ -401,16 +417,19 @@ object InsertLib {
 
     /** 供搜索用的歌词纯文本：绝不做网络请求 */
     private fun lyricForSearch(ssid: String): String {
+try {
         val raw = entry(ssid)?.ttml.orEmpty()
         if (raw.isBlank()) return ""
         val body = if (raw.startsWith("http")) lyricUrlCache[raw].orEmpty() else raw
         if (body.isBlank()) return ""
         return runCatching { LyricNormalize.normalize(body) }
             .getOrDefault(body).lines().joinToString(" ") { it.trim() }
+} catch (e: Throwable) { Robustness.log("InsertLib.lyricForSearch", e); throw e }
     }
 
     /** 后台预取歌词链接（静默、限并发，失败不提示），让「歌词命中搜索」尽快可用 */
     fun prefetchLyricUrls(entries: List<Entry> = items) {
+try {
         val urls = entries.map { it.ttml }
             .filter { it.startsWith("http") && !lyricUrlCache.containsKey(it) }
             .distinct().take(24)
@@ -424,6 +443,7 @@ object InsertLib {
             try { runCatching { fetchLyricUrl(u) }.getOrNull() }
             finally { sem.release() }
         } }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("InsertLib.prefetchLyricUrls", e) }
     }
 
     /** 按 level 升序（0 最前）给搜索结果排序 */
@@ -437,6 +457,7 @@ object InsertLib {
      * 单引号改双引号、漏逗号补逗号、丢尾逗号。合法 JSON 原样不变。
      */
     private fun repairJson(raw: String): String {
+try {
         // 26.12.41：先剥掉字符串外的说明注释，再修单引号 / 漏逗号 / 尾逗号
         val s = stripJsonComments(raw).trim().removePrefix("\uFEFF")
         val out = StringBuilder(s.length + 32)
@@ -481,10 +502,12 @@ object InsertLib {
             }
         }
         return out.toString()
+} catch (e: Throwable) { Robustness.log("InsertLib.repairJson", e); throw e }
     }
 
     /** 整体解析优先；失败再按顶层 JSON 值切段（NDJSON / 多对象连排） */
     private fun parseRoots(raw: String): List<JsonElement> {
+try {
         // 26.12.41：剥注释后的原文也要参与整体解析与分段，避免「带注释的
         // 索引整体解析失败、分段又用未剥注释的原文」导致两种都失败。
         val cleaned = stripJsonComments(raw)
@@ -509,10 +532,12 @@ object InsertLib {
                 if (e != null) out += e
             }
         return out
+} catch (e: Throwable) { Robustness.log("InsertLib.parseRoots", e); throw e }
     }
 
     /** 按顶层括号/引号深度把源码切成多个 JSON 值；单引号也认 */
     private fun splitTopLevelJson(s: String): List<String> {
+try {
         val out = ArrayList<String>()
         var depth = 0
         var inStr = false
@@ -544,9 +569,11 @@ object InsertLib {
         }
         if (start >= 0) out += s.substring(start)   // 截断尾部也交给 repairJson 试一次
         return out.map { it.trim() }.filter { it.isNotBlank() }
+} catch (e: Throwable) { Robustness.log("InsertLib.splitTopLevelJson", e); throw e }
     }
 
     private fun parse(raw: String, names: Map<String, String>): List<Entry> {
+try {
         if (raw.isBlank()) return emptyList()
         // 26.12.37：「离线曲库」的 html 源码可能不是单个 JSON 值 ——
         // 多首歌逐行排（NDJSON）或多个对象直接连排，整体解析会整份失败。
@@ -608,6 +635,7 @@ object InsertLib {
                     .takeIf { it.isNotBlank() } ?: names["c$albumId"]?.takeIf { it.isNotBlank() },
             )
         }.filter { it.playLinks.isNotEmpty() }
+} catch (e: Throwable) { Robustness.log("InsertLib.parse", e); throw e }
     }
 
     private fun field(o: JsonObject, vararg names: String): JsonElement? =
@@ -623,6 +651,7 @@ object InsertLib {
     private fun str(o: JsonObject, vararg names: String): String = textOf(field(o, *names)).trim()
 
     private fun strMap(o: JsonObject, vararg names: String): Map<String, String> {
+try {
         val m = field(o, *names) as? JsonObject ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
         m.forEach { (k, v) ->
@@ -630,6 +659,7 @@ object InsertLib {
             if (t.isNotBlank()) out[k] = t
         }
         return out
+} catch (e: Throwable) { Robustness.log("InsertLib.strMap", e); throw e }
     }
 
     // ------------------------------------------------------------ 音质 / 播放
@@ -640,8 +670,10 @@ object InsertLib {
      * 只按已知顺序排一下；索引里没有的档位一个都不显示。
      */
     fun levels(ssid: String): List<String> {
+try {
         val keys = entry(ssid)?.playLinks?.keys ?: return emptyList()
         return KNOWN.filter { it in keys } + keys.filter { it !in KNOWN }.sorted()
+} catch (e: Throwable) { Robustness.log("InsertLib.levels", e); throw e }
     }
 
     /**
@@ -650,8 +682,10 @@ object InsertLib {
      * —— 索引写什么就显示什么，没写标签就显示档位 key 本身。
      */
     fun levelLabel(ssid: String, lv: String): String {
+try {
         val e = entry(ssid) ?: return lv
         return e.audioQuality[lv]?.takeIf { it.isNotBlank() }?.trim() ?: lv
+} catch (e: Throwable) { Robustness.log("InsertLib.levelLabel", e); throw e }
     }
 
     /** 多首插入歌混合下载时，取第一首给了中文名的标签 */
@@ -676,6 +710,7 @@ object InsertLib {
     ) {
         /** compact=true 给播放器音质菜单（窄），false 给下载弹窗（宽） */
         fun label(compact: Boolean): String {
+try {
             val parts = ArrayList<String>()
             if (bitrateBps > 0) {
                 parts += if (compact) String.format(Locale.US, "%.1fM", bitrateBps / 1_000_000.0)
@@ -695,6 +730,7 @@ object InsertLib {
                 return parts[0] + " · " + parts[1] + "/" + parts[2]
             }
             return parts.joinToString(" · ")
+} catch (e: Throwable) { Robustness.log("InsertLib.label", e); throw e }
         }
     }
 
@@ -710,12 +746,15 @@ object InsertLib {
 
     /** 探测这首歌某个档位直链的真实规格；必须在 IO 线程调用 */
     fun probeQuality(ssid: String, level: String): Quality? {
+try {
         val url = playUrlWithLevel(ssid, level)?.first ?: return null
         return probeUrl(url)
+} catch (e: Throwable) { Robustness.log("InsertLib.probeQuality", e); throw e }
     }
 
     /** Range 读文件头部（不支持 Range 的服务端返回 200 也照样读前 128KB） */
     fun probeUrl(url: String): Quality? {
+try {
         val now = System.currentTimeMillis()
         val hit = probeCache[url]
         if (hit != null && now - hit.first < PROBE_TTL_MS) return hit.second
@@ -750,6 +789,7 @@ object InsertLib {
         }
         probeCache[url] = now to q
         return q
+} catch (e: Throwable) { Robustness.log("InsertLib.probeUrl", e); throw e }
     }
 
     private fun u16(b: ByteArray, o: Int): Int =
@@ -762,16 +802,19 @@ object InsertLib {
         buildString { for (i in 0 until n) append((b[o + i].toInt() and 255).toChar()) }
 
     private fun find(b: ByteArray, needle: String, from: Int = 0): Int {
+try {
         val n = needle.toByteArray(Charsets.US_ASCII)
         outer@ for (i in from..(b.size - n.size)) {
             for (j in n.indices) if (b[i + j] != n[j]) continue@outer
             return i
         }
         return -1
+} catch (e: Throwable) { Robustness.log("InsertLib.find", e); throw e }
     }
 
     /** 只解析容器头，不下载整首；解析不出精确规格时至少给格式与大小 */
     private fun parseQuality(b: ByteArray, total: Long, ct: String?): Quality? {
+try {
         if (b.isEmpty()) return Quality(
             ct?.substringAfter('/')?.uppercase(Locale.US) ?: "音频",
             0, 0, 0, false, 0, total,
@@ -902,10 +945,12 @@ object InsertLib {
             else -> ct?.substringAfter('/')?.uppercase(Locale.US) ?: "音频"
         }
         return Quality(fmt, 0, 0, 0, false, 0, total)
+} catch (e: Throwable) { Robustness.log("InsertLib.parseQuality", e); throw e }
     }
 
     /** 按请求档位取直链；缺档时先向低档、再向高档找，返回 (url, 实际档位) */
     fun playUrlWithLevel(ssid: String, q: String): Pair<String, String>? {
+try {
         val links = entry(ssid)?.playLinks ?: return null
         fun take(k: String): Pair<String, String>? =
             links[k]?.takeIf { it.startsWith("http") }?.let { it to k }
@@ -921,6 +966,7 @@ object InsertLib {
         }
         links.entries.firstOrNull { it.value.startsWith("http") }?.let { return it.value to it.key }
         return null
+} catch (e: Throwable) { Robustness.log("InsertLib.playUrlWithLevel", e); throw e }
     }
 
     fun playUrl(ssid: String, q: String): String? = playUrlWithLevel(ssid, q)?.first
@@ -950,6 +996,7 @@ object InsertLib {
      * albumId / artistId 补上，点开才走得到网易云详情页、才能插入歌曲。
      */
     private fun idByName(kind: String, name: String): Long {
+try {
         val n = name.trim()
         if (n.length < 2) return 0L
         val e = items.firstOrNull {
@@ -957,6 +1004,7 @@ object InsertLib {
             v.trim().equals(n, true)
         } ?: return 0L
         return (if (kind == "artist") e.artistId else e.albumId).toLongOrNull() ?: 0L
+} catch (e: Throwable) { Robustness.log("InsertLib.idByName", e); throw e }
     }
 
     fun albumIdByName(name: String): Long = idByName("album", name)
@@ -964,12 +1012,14 @@ object InsertLib {
 
     /** 按名字命中的插入歌；id 与名字两条路的结果会在 merge 里合并去重 */
     private fun byName(kind: String, name: String): List<Song> {
+try {
         val n = name.trim()
         if (n.length < 2) return emptyList()
         return byLevel { e ->
             val v = (if (kind == "artist") e.artistName else e.albumName).trim()
             v.length >= 2 && (v.equals(n, true) || v.contains(n, true) || n.contains(v, true))
         }
+} catch (e: Throwable) { Robustness.log("InsertLib.byName", e); throw e }
     }
 
     /** 26.12.43：歌手页插入歌曲从**第 21 首**开始（首页 20 首网易云之后） */
@@ -988,6 +1038,7 @@ object InsertLib {
      * 来源（插入 / 网易云 / 不同 id）带进同一页的情况。顺序保持第一份。
      */
     fun dedupPageSongs(list: List<Song>): List<Song> {
+try {
         val seenId = HashSet<String>()
         val byId = list.filter { s ->
             val k = when {
@@ -1001,6 +1052,7 @@ object InsertLib {
             val t = norm(s.title)
             if (t.isEmpty()) true else seenTitle.add(titleArtistKey(s))
         }
+} catch (e: Throwable) { Robustness.log("InsertLib.dedupPageSongs", e); throw e }
     }
 
     /**
@@ -1008,6 +1060,7 @@ object InsertLib {
      * 名字由按 albumId / artistId 补出来的元数据提供，补不到时退按空串跳过。
      */
     fun mergeByName(artist: String, album: String?, base: List<Song>): List<Song> {
+try {
         val a = artist.trim()
         val al = album?.trim().orEmpty()
         if (a.isBlank() && al.isBlank()) return base
@@ -1021,6 +1074,7 @@ object InsertLib {
         val insTitles = ins.mapTo(HashSet()) { norm(it.title) }
         val rest = cleanBase.filterNot { norm(it.title) in insTitles }
         return ins + rest
+} catch (e: Throwable) { Robustness.log("InsertLib.mergeByName", e); throw e }
     }
 
     /**
@@ -1034,6 +1088,7 @@ object InsertLib {
      * - 26.12.44：额外接受 [name]，id 没命中时按专辑/歌手名兜底命中插入歌。
      */
     fun merge(kind: String, id: Long, base: List<Song>, name: String = ""): List<Song> {
+try {
         // 26.12.44：id 与名字两条路都查 —— 搜索里聚合出来的卡 id 可能与
         // 索引写的 albumId/artistId 对不上，只按 id 就会「这个页面没有插入歌」
         val byId = when (kind) {
@@ -1048,16 +1103,19 @@ object InsertLib {
         val rest = cleanBase.filterNot { norm(it.title) in insTitles }
         val at = if (kind == "artist") minOf(ARTIST_INSERT_AFTER, rest.size) else 0
         return rest.take(at) + ins + rest.drop(at)
+} catch (e: Throwable) { Robustness.log("InsertLib.merge", e); throw e }
     }
 
     // ------------------------------------------------------------ TTML 歌词
 
     /** lyrics_ttml / lyrics 可能是内嵌文本，也可能是歌词文件 URL；调用点在 IO 线程 */
     fun ttml(ssid: String): String {
+try {
         val raw = entry(ssid)?.ttml.orEmpty()
         if (raw.isBlank() || !raw.startsWith("http")) return raw
         lyricUrlCache[raw]?.let { return it }
         return fetchLyricUrl(raw)
+} catch (e: Throwable) { Robustness.log("InsertLib.ttml", e); throw e }
     }
 
     private fun fetchLyricUrl(url: String): String = runCatching {
@@ -1096,6 +1154,7 @@ object InsertLib {
 
     /** TTML 时间：00:00:01.200 / 01:02.345 / 1.2s / 1200ms / 62.3 */
     private fun parseTime(v: String): Long? {
+try {
         val s = v.trim()
         if (s.isEmpty()) return null
         if (s.endsWith("ms", true)) return s.dropLast(2).trim().toDoubleOrNull()?.toLong()
@@ -1112,9 +1171,11 @@ object InsertLib {
             return ((h * 3600 + m * 60 + sec) * 1000).toLong()
         }
         return s.toDoubleOrNull()?.let { (it * 1000).toLong() }
+} catch (e: Throwable) { Robustness.log("InsertLib.parseTime", e); throw e }
     }
 
     private fun clean(s: String, trimEdges: Boolean = true): String {
+try {
         val v = ANY_TAG.replace(s, "")
             .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
             .replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
@@ -1122,11 +1183,14 @@ object InsertLib {
         // TTML 的 <span> 常把词间空格放在文本尾部（"cause "），trim 掉会让
         // "Be"+"cause"+"of love" 粘成 "Becauseof love"。逐字轨保留首尾空白。
         return if (trimEdges) v.trim() else v
+} catch (e: Throwable) { Robustness.log("InsertLib.clean", e); throw e }
     }
 
     private fun lrcTag(ms: Long): String {
+try {
         val t = ms.coerceAtLeast(0)
         return "[%02d:%02d.%02d]".format(t / 60000, (t / 1000) % 60, (t % 1000) / 10)
+} catch (e: Throwable) { Robustness.log("InsertLib.lrcTag", e); throw e }
     }
 
     /**
@@ -1134,6 +1198,7 @@ object InsertLib {
      * 没有 span 时退化成「整行一个字组」，新版逐字渲染照样能显示。
      */
     fun parseTtml(raw: String): Pair<String, String> {
+try {
         if (raw.isBlank() || !raw.contains("<p", true)) return "" to ""
         val paras = ArrayList<Para>()
         for (m in P_TAG.findAll(raw)) {
@@ -1178,6 +1243,7 @@ object InsertLib {
             }
         }
         return lrc to yrc
+} catch (e: Throwable) { Robustness.log("InsertLib.parseTtml", e); throw e }
     }
 
     /**
@@ -1193,12 +1259,15 @@ object InsertLib {
      * 一份整行 YRC，保证新版歌词页有逐字模型而不是空。
      */
     fun lyricTracks(ssid: String): Pair<String, String> {
+try {
         val raw = ttml(ssid)
         if (raw.isBlank()) return "" to ""
         return lyricTracksFrom(raw)
+} catch (e: Throwable) { Robustness.log("InsertLib.lyricTracks", e); throw e }
     }
 
     private fun lyricTracksFrom(raw: String): Pair<String, String> {
+try {
         val t = raw.trim()
         // ① TTML（<p begin=…>）
         if (t.contains("<p", true)) return parseTtml(raw)
@@ -1228,10 +1297,12 @@ object InsertLib {
         val lrc = timedLrc(runCatching { LyricNormalize.normalize(raw) }.getOrDefault(""))
         if (lrc.isBlank()) return "" to ""
         return lrc to lrcToYrc(lrc)
+} catch (e: Throwable) { Robustness.log("InsertLib.lyricTracksFrom", e); throw e }
     }
 
     /** 无时间戳的纯文本歌词补递增时间轴，否则滚动歌词没有行可定位 */
     private fun timedLrc(lrc: String): String {
+try {
         if (lrc.isBlank()) return ""
         if (Regex("""\[\d{1,3}:\d{2}""").containsMatchIn(lrc)) return lrc
         val lines = lrc.lines().map { it.trim() }
@@ -1241,10 +1312,12 @@ object InsertLib {
             val sec = i * 5
             "[%02d:%02d.00]%s".format(sec / 60, sec % 60, line)
         }.joinToString("\n")
+} catch (e: Throwable) { Robustness.log("InsertLib.timedLrc", e); throw e }
     }
 
     /** 行级 LRC → 整行一个字组的 YRC，逐字模型不会空 */
     private fun lrcToYrc(lrc: String): String {
+try {
         val rows = runCatching { WordLyricParser.parseLrc(lrc) }.getOrDefault(emptyList())
         if (rows.isEmpty()) return ""
         return buildString {
@@ -1256,5 +1329,6 @@ object InsertLib {
                 append(text).append('\n')
             }
         }
+} catch (e: Throwable) { Robustness.log("InsertLib.lrcToYrc", e); throw e }
     }
 }

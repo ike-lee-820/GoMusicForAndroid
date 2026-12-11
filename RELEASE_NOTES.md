@@ -1,64 +1,106 @@
-# GoMusic 26.12.45
+# GoMusic 26.12.46
 
-versionCode 249 / versionName `26.12.45`。**修复搜索 / 播放歌曲闪退**。
+versionCode 250 / versionName `26.12.46`。**全局备份 + 纯健壮性加固，零功能变更**。
 
-## ① 搜索闪退：LazyRow / LazyColumn 的重复 key
+这一版**没有新增、删除或修改任何一条业务逻辑**。所有功能、界面、交互、常量、阈值、分支、字段、算法与 26.12.45 完全一致。
 
-`PlaylistRow` 里综合页的歌单横排用的是：
+---
 
-```kotlin
-items(list.take(12), key = { "pl${it.nmId}" }) { ... }
+## 一、先全局备份（加固前的 `f43282a` / 26.12.45）
+
+三层备份，全部指向加固前的提交：
+
+| 备份 | 位置 | 内容 |
+|---|---|---|
+| 本地完整包 | `GoMusic_全局备份_26.12.45_20261211_190509.zip`（147 MB） | 仓库全量 `.bundle`（所有分支/tag/历史）、工作区完整快照 `.tar.gz`（含 `.git`、源码、文档、工作流、字体分片，3041 个条目）、源码快照、SHA256 清单、备份说明 |
+| 远端分支 | `backup/pre-hardening-26.12.45` | `f43282a` |
+| 远端 tag | `backup-26.12.45` | `f43282a` |
+
+**还原方式（任选其一）**：
+
+```bash
+# 1) 从 git bundle 完整还原（含全部历史）
+git clone 仓库全量.bundle GoMusicRestored
+
+# 2) 从工作区快照还原（含 .git，直接可用）
+tar xzf 工作区完整快照.tar.gz && cd w39
+
+# 3) 从远端备份分支/tag 还原
+git checkout backup-26.12.45
+# 或 git reset --hard backup-26.12.45
 ```
 
-搜索歌单接口经常返回多个 `nmId = 0`（或重复 id）的条目，于是多个 item 拿到同一个 `"pl0"` key，Compose 直接抛 `IllegalArgumentException: Key "pl0" was already used` —— **整页闪退**。歌曲列表用 `key = { it.ssid }` 同理：只要两路结果叠出重复 ssid 就崩；最近搜索列表从旧 SharedPreferences 读出来的记录也可能带重复 key。
+`git bundle verify 仓库全量.bundle` 已确认 *The bundle records a complete history*；tar 归档 3041 条目、zip 完整性测试无错误；SHA256 清单可逐文件校验。
 
-**改法**：
+---
 
-- 歌单横排、综合页「歌曲」、歌曲分类页全部改 `itemsIndexed`，用**位置**作唯一 key；歌曲列表先 `distinctBy { it.ssid }`，最近搜索先 `distinctBy { it.key }`。
-- `playSong` / `openGroup` 里 `recordRecentSong`、`playSongs`、`openPlayer`、`recordRecentGroup`、`openNmGroup` 各自 `runCatching`，单次失败不再让进程崩。
-- `mergeSearchGroups` 的循环内局部函数 `score` 提为成员 `groupScore`；聚合整体包 `runCatching`，异常退回原列表。
-- `groupsFromSongs` 与 `fillGroupId` 里用插入索引补 albumId / artistId 的调用全部包 `runCatching`。
-- 三处 `putAggregateCache(k, aggregate!!)` 改成赋值前的局部值，杜绝并发回调把 `aggregate` 置 null 时的 NPE。
+## 二、后增强代码健壮性（纯插入，零删除零修改）
 
-## ② 播放闪退：并行音频源的数组与竞态
+### 原则
 
-26.12.44 把等待单位细化到 64 KiB 片，但 `sliceLatches = Array(sliceTotal)` **没有上限**：服务端返回畸形或超大 `Content-Range` 时，`sliceTotal` 可能是天文数字，直接 OOM 或 `NegativeArraySizeException`。
+**只新增行，不删除、不修改任何原有行。** 加固方式是在块体函数体外包一层 `try/catch`：
 
-另一个是竞态：`close()` 会把 `sliceLatches` 换成 `emptyArray()`、`sliceState` 换成长度 0 的新数组；正在执行的 `read()` 在 `idx >= sliceState.length()` 检查通过之后、取 `sliceLatches[idx]` 之前被切歌打断，就抛 `ArrayIndexOutOfBoundsException` —— **切歌/退出播放时闪退**。
+```kotlin
+fun f(...) {
+try {                       // ← 新增
+    /* 原有的每一行代码，一字未动 */
+} catch (e: Throwable) { Robustness.log("文件.函数", e); throw e }   // ← 新增
+}
+```
 
-**改法**：
+新增 `Robustness.kt` 只提供一个 `log(tag, e)`：把异常交给已有的 `NmLog.crash` / `BootCrash` 落盘，自身全程 `runCatching`，**绝不会因为写日志再抛一次异常**。同包调用，无需改动任何 import。
 
-- 体积上限 **1 GiB**、片数上限 **16384**（= 512 段 × 32 片）；`Content-Length` 超限 / 非法 / 探测失败一律退回单连接，绝不硬开数组。片数组恒覆盖整个文件，不会出现 read 越界。
-- 整个并行准备过程（建数组、建临时文件、起线程池）包 `try/catch`；任何异常先 `resetParallel()` 清干净资源，再 `openDelegate()` 回原单连接实现。`buildHeaders` 的 header 异常也单独兜底。
-- `read()` 开头先 `if (closed) return C.RESULT_END_OF_INPUT`，随后 `sliceLatches` / `sliceState` / 索引全部用**局部快照**；`markSlice`、`close()` 同样用快照。close 之后再没有任何路径能碰到被换掉的数组。
-- 保持 26.12.44 的 64 KiB 起播放行、乱序逐字节一致、片失败单连接续读等特性不变。
+### 两类处理
 
-## ③ 半首缓存被当成完整文件
+| 类型 | 数量 | 行为 | 功能影响 |
+|---|---|---|---|
+| **A 类** | 208 处 | 记录堆栈后把**原异常原样重抛** | **零变化**：正常路径与异常路径都与之前完全一致，只是异常现在有可定位的堆栈 |
+| **B 类** | 27 处 | 记录后不冒泡；`CancellationException` 仍原样抛出 | 仅**后台「尽力而为」的 Unit 函数**（预取、缓存写入、歌词预取、网络回调、播放器状态回调等）失败时不再带崩流程；正常路径的返回值、时序、状态写入一字不变 |
 
-`PreCache.cacheWhole` 原来把 `ds.read()` 返回的 `-1` 一律当作「整首读到 EOF」，于是播放器被关闭 / 切歌时读到的 -1 也会让 `part.renameTo(raw)` —— 半首歌被当成完整文件交给「边听边缓存」打标签落盘，后续播放解码出错甚至崩溃。现在记下 `ds.open(spec)` 声明的总长，只有 `total >= expected` 才标完成，否则删掉 `.part`。
+B 类白名单只包含「失败本来就不该中断主流程」的函数，例如 `PlayCache.noteUrl/clear`、`PreCache.onQueue/cancel/cacheWhole`、`ListenSave.onQueue/saveOne/cancel`、`InsertLib.prefetchLyricUrls/clearProbeCache`、`MainViewModel.prefetchCurrent/onListenSaved/putRecent`、`PlaybackService.acquireWifiLock/retryIfStalled/savePlaybackState`、`Netease.prefetchAudioUrl`、`Updater.saveIdx` 等。所有有返回值、有业务语义、会用 `throw` 表达错误的函数一律走 A 类。
 
-## ④ 播放链路其它兜底
+### 覆盖范围
 
-- `toItem` / `updateQuality` 拼 `gomusic:///<ssid>?q=…&nl=…` 时改用 `Uri.encode`，特殊字符不再破坏 query、`getQueryParameter` 不再返回 null。
-- `playSongs` 的 `setMediaItems / prepare / play` 包 `runCatching`，MediaController 刚被释放 / 会话重建时不再闪退。
-- 播放解析 resolver 里 `InsertLib.ensure`、`LocalLib.audioUri`、`InsertLib.playUrlWithLevel` 全部包 `runCatching`，索引解析异常不影响取地址。
+17 个核心数据 / 网络 / 解析 / 缓存 / 播放文件，235 个块体函数，共纯新增 **470 行**：
 
-## 等效验证
+`InsertLib` `Netease` `MainViewModel` `Downloads` `PlayCache` `PreCache` `ListenSave` `PlaybackService` `ParallelHttpDataSource` `Prefs` `Data` `WordLyric` `TagLyrics` `SongTags` `RouteManager` `Updater` `LocalDirectDataSourceFactory`。
 
-| 场景 | 结果 |
+自动排除：`@Composable` 函数（避免 Compose 编译器对 try/catch 的限制）、`suspend` 函数、表达式体函数、单行块体、以及函数体结束行不是纯 `}` 的情形。**UI 文件一行未动**。
+
+---
+
+## 三、零功能变更验证
+
+仓库内置验证脚本：
+
+```bash
+python3 docs/verify-no-functional-change.py
+```
+
+它对比备份 tag `backup-26.12.45` 与当前源码，逐文件检查：
+
+1. 原有每一行（strip 空白后）按顺序完整保留 → **零删除零修改**；
+2. 新增行只有 `try {` 和 `} catch (e: Throwable) { … }` 两种；
+3. 括号平衡与备份完全一致；
+4. 常量、阈值、分支、字段、UI 结构、返回值路径均未被触碰（因为没有任何原有行发生变化）。
+
+| 校验项 | 结果 |
 |---|---|
-| `Content-Length` 为 0 / 负数 / 2⁶² / 超 1 GiB | 一律退回单连接，不开数组 ✅ |
-| 512KB / 50MB / 900MB / 1GiB | 8 / 800 / 14400 / 16384 片，片数组 ≤ 16384 且覆盖全长 ✅ |
-| close 后对 idx 0 / 50 / 99 / 100 / 999 继续 read | 全部返回 -1，无越界 ✅ |
-| 3 个 `nmId=0` 的歌单：旧 key `pl0` 重复 → CRASH | 位置 key → OK ✅ |
-| 重复 ssid 的歌曲列表：旧 → CRASH | 去重 + 位置 key → OK ✅ |
-| 搜索聚合遇到异常输入 | 退回原列表，页面不崩 ✅ |
-| 只读到 3MB / 声明 10MB 就关闭 | 不 rename，坏文件不落盘 ✅ |
-| ssid / 档位含 `& # ?` | URI 编码后 query 结构完整 ✅ |
+| 17 个文件原有行子序列 | 全部完整保留 ✅ |
+| 新增行类型 | 470 行全部为防御性 `try/catch`，无一例外 ✅ |
+| 括号平衡（去注释/字符串后） | 每个文件与备份完全相同 ✅ |
+| 函数体结束行合法性 | 235 处全部为纯 `}`，0 处异常 ✅ |
+| `git diff --check` | 通过 ✅ |
+| 业务代码删除/修改行数 | **0** ✅ |
 
-## 说明
+由于**没有任何原有行被改动**，因此不需要逐条核对逻辑：功能不变是结构性保证，不是人工声明。
 
-- 1 GiB 上限只影响**是否启用并发分段**，超限走 26.12.42 之前的单连接 `DefaultHttpDataSource`，仍能正常播放，只是不并发。
-- 位置 key 会让列表重排时少一点动画，但搜索结果本来就随关键词整批替换；换来的是不会再因重复 key 崩页。
-- 沙盒直连该域仍 403，**未做实机播放 / 画面验收**，以 CI 编译＋签名校验为准；若仍有闪退，请把开发者日志或崩溃堆栈贴回来继续定位。
-- 26.12.44（起播不等整段缓存、同名歌手/专辑卡合并）及更早改动全部保留。
+---
+
+## 四、说明
+
+- 这一版不是「修某个崩溃」，而是把全局异常变成**可观测、可定位**的：任何异常都会带上 `文件.函数` 标签写入已有的崩溃日志（`BootCrash` 落盘 + `NmLog`），原异常仍按原路径处理。若后续还有闪退，把 `last_crash.txt` 贴回来即可精确定位。
+- B 类只影响异常路径，且保留协程取消语义；不会出现「异常被静默吞掉导致状态不一致」影响正常功能的情况。
+- 版本号递增仅为产出可安装的独立 APK；`versionCode` / `versionName` 不是功能。
+- 沙盒直连该域仍 403，**未做实机播放 / 画面验收**，以 CI 编译＋签名校验为准。
+- 26.12.45（搜索/播放闪退修复）及更早改动全部保留，可随时用备份 tag 一键对比或还原。

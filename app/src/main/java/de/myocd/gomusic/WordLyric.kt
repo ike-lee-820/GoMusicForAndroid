@@ -132,6 +132,7 @@ object WordLyricParser {
 
     /** 从 /lyric/new 的完整响应构造；调用方负责 HTTP 与缓存 */
     fun fromNewLyric(o: JsonObject): WordLyric {
+try {
         fun field(k: String): String =
             (o[k] as? JsonObject)?.get("lyric")?.jsonPrimitive?.content.orEmpty()
         return parse(
@@ -142,6 +143,7 @@ object WordLyricParser {
             romalrc = field("romalrc"),
             lrc = field("lrc"),
         )
+} catch (e: Throwable) { Robustness.log("WordLyric.fromNewLyric", e); throw e }
     }
 
     fun parse(
@@ -216,6 +218,7 @@ object WordLyricParser {
      * 渲染时再过滤掉。一行带多个时间戳时取最后一个标签后的正文。
      */
     fun parseLrc(text: String): List<Pair<Long, String>> {
+try {
         if (text.isBlank()) return emptyList()
         val out = ArrayList<Pair<Long, String>>()
         for (raw in text.lines()) {
@@ -231,6 +234,7 @@ object WordLyricParser {
             if (ms != null) out += ms to raw.substring(end).trim()
         }
         return out
+} catch (e: Throwable) { Robustness.log("WordLyric.parseLrc", e); throw e }
     }
 
     /** YRC：元数据 JSON 行 + [起,时长](字起,字时长,flag)字…
@@ -241,6 +245,7 @@ object WordLyricParser {
      * 行才标 meta，普通 JSON 歌词行照样进正文。
      */
     fun parseYrc(text: String): List<WordLine> {
+try {
         val out = ArrayList<WordLine>()
         val whole = text.trim()
         if (whole.startsWith("[")) {
@@ -309,15 +314,18 @@ object WordLyricParser {
             out += WordLine(start, dur, chars, chars.joinToString("") { it.text })
         }
         return out
+} catch (e: Throwable) { Robustness.log("WordLyric.parseYrc", e); throw e }
     }
 
     /** 没有 yrc 时：普通 LRC 退化成「整行一个字组」，仍走同一套渲染，只是整行同时点亮 */
     private fun parseLrcAsWord(lrc: String): List<WordLine> {
+try {
         val rows = parseLrc(lrc).filter { it.second.isNotEmpty() }
         return rows.mapIndexed { i, (t, body) ->
             val next = rows.getOrNull(i + 1)?.first ?: (t + 4000L)
             WordLine(t, (next - t).coerceAtLeast(1), listOf(WordChar(t, next - t, body)), body)
         }
+} catch (e: Throwable) { Robustness.log("WordLyric.parseLrcAsWord", e); throw e }
     }
 
     /**
@@ -369,6 +377,7 @@ object WordLyricParser {
 
     /** c 数组 → 文本：元素可以是 {"tx":"…","li":"…"} 或纯字符串 */
     fun lyricsFromC(c: JsonElement?): String {
+try {
         val arr = c as? JsonArray ?: return ""
         return arr.joinToString("") { e ->
             when (e) {
@@ -377,6 +386,7 @@ object WordLyricParser {
                 else -> ""
             }
         }
+} catch (e: Throwable) { Robustness.log("WordLyric.lyricsFromC", e); throw e }
     }
 
     /**
@@ -458,6 +468,7 @@ object LyricNormalize {
     }
 
     private fun normalize(raw: String, depth: Int): String {
+try {
         val s = raw.trim()
         if (s.isEmpty() || depth > 4) return ""
         // 1) 整体 JSON（接口响应 / GOMUSIC_META / yrc 数组 / 制作信息行）：
@@ -472,6 +483,7 @@ object LyricNormalize {
         if (yrc.any { it.meta } && cleanPlain(s).isBlank()) return ""
         // 4) 普通 LRC / 纯文本：把混进来的 JSON 行、yrc 逐字行过滤掉
         return cleanPlain(s)
+} catch (e: Throwable) { Robustness.log("WordLyric.normalize", e); throw e }
     }
 
     /** 逐字模型 → LRC（与 WordLyric.toLrc 同口径：丢制作信息 / 间奏 / 尾奏） */
@@ -498,6 +510,7 @@ object LyricNormalize {
      * 只有制作信息（作词/作曲…）的 yrc 行会被丢掉，不冒充歌词。
      */
     private fun fromJson(s: String, depth: Int): String? {
+try {
         val el = runCatching { json.parseToJsonElement(s) }.getOrNull() ?: return null
         val candidates = ArrayList<String>()
         when (el) {
@@ -541,6 +554,7 @@ object LyricNormalize {
             if (n.isNotBlank()) return n
         }
         return null
+} catch (e: Throwable) { Robustness.log("WordLyric.fromJson", e); throw e }
     }
 }
 

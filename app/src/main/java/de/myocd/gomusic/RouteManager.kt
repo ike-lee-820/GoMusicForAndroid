@@ -60,28 +60,34 @@ object RouteManager {
         .removePrefix("https://").removePrefix("http://").trimEnd('/')
 
     fun init(ctx: Context) {
+try {
         val p = Prefs(ctx)
         auto = p.routeAuto
         manual = p.routeManual.coerceIn(0, ROUTES.lastIndex)
         // 每次启动都从线路②开始，测速结果出来再换，绝不留上一次的慢线路
         chosen = FALLBACK_INDEX
         winnerIndex = -1
+} catch (e: Throwable) { Robustness.log("RouteManager.init", e); throw e }
     }
 
     fun setAuto(ctx: Context, on: Boolean) {
+try {
         auto = on
         Prefs(ctx).routeAuto = on
         if (on) chosen = FALLBACK_INDEX
+} catch (e: Throwable) { Robustness.log("RouteManager.setAuto", e); throw e }
     }
 
     /** 手动指定线路：同时关闭自动选择，符合「关闭自动选择并手动指定」 */
     fun setManual(ctx: Context, i: Int) {
+try {
         manual = i.coerceIn(0, ROUTES.lastIndex)
         auto = false
         val p = Prefs(ctx)
         p.routeManual = manual
         p.routeAuto = false
         winnerIndex = manual
+} catch (e: Throwable) { Robustness.log("RouteManager.setManual", e); throw e }
     }
 
     /** 独立短超时客户端：测速本身不能拖慢启动，也不抢播放连接池 */
@@ -97,6 +103,7 @@ object RouteManager {
     private data class Probe(val index: Int, val ms: Long, val ok: Boolean, val code: Int)
 
     private fun measure(index: Int, baseUrl: String): Probe {
+try {
         val t0 = System.currentTimeMillis()
         return try {
             // /lyric 是所有网易云 API 兼容部署都有的免登录轻量接口
@@ -110,6 +117,7 @@ object RouteManager {
         } catch (e: Exception) {
             Probe(index, System.currentTimeMillis() - t0, false, 0)
         }
+} catch (e: Throwable) { Robustness.log("RouteManager.measure", e); throw e }
     }
 
     /**

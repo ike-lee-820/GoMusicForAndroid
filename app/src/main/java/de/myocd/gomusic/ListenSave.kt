@@ -148,6 +148,7 @@ object ListenSave {
      * 这里再下一遍纯属抢带宽。超时就本轮跳过，下次 onQueue 再试。
      */
     private fun waitRaw(ctx: Context, url: String): java.io.File? {
+try {
         val f = PlayCache.rawCacheFile(ctx, url)
         val deadline = System.currentTimeMillis() + RAW_WAIT_MS
         while (System.currentTimeMillis() < deadline) {
@@ -156,10 +157,12 @@ object ListenSave {
             Thread.sleep(RAW_POLL_MS)
         }
         return null
+} catch (e: Throwable) { Robustness.log("ListenSave.waitRaw", e); throw e }
     }
 
     /** 只取已解析好的直链，绝不新发取地址请求去抢播放带宽 */
     private fun resolveUrl(ssid: String, quality: String, level: String?): String? {
+try {
         PlayCache.resolvedUrl(ssid)?.takeIf { remote(it) }?.let { return it }
         if (InsertLib.isInsert(ssid)) {
             return InsertLib.playUrl(ssid, level?.takeIf { it.isNotBlank() } ?: quality)
@@ -169,17 +172,22 @@ object ListenSave {
         if (!Netease.hasAudioUrl(nid, quality, level)) return null
         return runCatching { Netease.audioUrl(nid, quality, level) }
             .getOrNull()?.takeIf { remote(it) }
+} catch (e: Throwable) { Robustness.log("ListenSave.resolveUrl", e); throw e }
     }
 
     private fun remote(u: String): Boolean {
+try {
         val s = Uri.parse(u).scheme?.lowercase() ?: return false
         return s == "http" || s == "https"
+} catch (e: Throwable) { Robustness.log("ListenSave.remote", e); throw e }
     }
 
     /** 开关关闭 / 切到离线 / 服务销毁时取消，不再写文件 */
     fun cancel() {
+try {
         job?.cancel()
         job = null
         lastKey = ""
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("ListenSave.cancel", e) }
     }
 }

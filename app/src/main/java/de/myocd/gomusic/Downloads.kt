@@ -99,6 +99,7 @@ object LocalLib {
 
     /** 打开公共 Download/GoMusic/... 下的输出目标，返回 (MediaStore Uri, 旧版本 File) */
     private fun openOut(ctx: Context, sub: String, name: String, mime: String): Pair<Uri?, File?> {
+try {
         return if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -116,17 +117,20 @@ object LocalLib {
             if (!d.exists()) d.mkdirs()
             null to File(d, name)
         }
+} catch (e: Throwable) { Robustness.log("Downloads.openOut", e); throw e }
     }
 
     private fun stream(ctx: Context, u: Uri?, f: File?): OutputStream? =
         runCatching { u?.let { ctx.contentResolver.openOutputStream(it) } ?: f?.outputStream() }.getOrNull()
 
     private fun finish(ctx: Context, u: Uri?) {
+try {
         if (u == null || Build.VERSION.SDK_INT < 29) return
         runCatching {
             val v = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             ctx.contentResolver.update(u, v, null, null)
         }
+} catch (e: Throwable) { Robustness.log("Downloads.finish", e); throw e }
     }
 
     private fun uriText(u: Uri?, f: File?): String =
@@ -156,6 +160,7 @@ object LocalLib {
 
     /** 简介页长按大图：把图片存到 Download/GoMusic/图片，返回文件位置 */
     fun saveImage(ctx: Context, name: String, url: String): String {
+try {
         val raw = url.substringBefore('?').substringAfterLast('.', "jpg").lowercase()
         val ext = raw.takeIf { it.length in 2..4 && it.all { c -> c.isLetterOrDigit() } } ?: "jpg"
         val mime = when (ext) {
@@ -169,6 +174,7 @@ object LocalLib {
         os.use { Http.fetch(url, it) }
         finish(ctx, u)
         return uriText(u, f)
+} catch (e: Throwable) { Robustness.log("Downloads.saveImage", e); throw e }
     }
 
     /**
@@ -180,6 +186,7 @@ object LocalLib {
      * 原始地址多组候选，带浏览器请求头逐个尝试，校验响应确实是图片后才落盘。
      */
     fun saveImageSmart(ctx: Context, name: String, urls: List<String>): String {
+try {
         // 26.12.7：与长按保存共用同一套高清取图逻辑。
         // 旧版是「hdCoverUrl(2000) → 不带参数原图 → 原地址」哪个先返回就存哪个，
         // 而 picUrl 常带 ?param=300y300，第一个成功响应往往就是 300×300 低清图。
@@ -204,6 +211,7 @@ object LocalLib {
         }
         finish(ctx, uri)
         return uriText(uri, f)
+} catch (e: Throwable) { Robustness.log("Downloads.saveImageSmart", e); throw e }
     }
 
     /** 按魔数判断图片格式，避免把 403 的 HTML / JSON 错误页存成 .jpg */
@@ -219,6 +227,7 @@ object LocalLib {
 
     /** 带 UA / Referer 取封面字节，http 明文先升 https，失败再退原地址 */
     private fun fetchCoverBytes(raw: String): ByteArray? {
+try {
         val secure = if (raw.startsWith("http://")) "https://" + raw.removePrefix("http://") else raw
         listOf(secure, raw).distinct().forEach { u ->
             val b = runCatching {
@@ -233,6 +242,7 @@ object LocalLib {
             if (b != null && b.size > 1024) return b
         }
         return null
+} catch (e: Throwable) { Robustness.log("Downloads.fetchCoverBytes", e); throw e }
     }
 
     /**
@@ -242,6 +252,7 @@ object LocalLib {
      * 这两种一律解码后压成 JPEG；其余按魔数原样内嵌，不重编码、不降质。
      */
     private fun normalizeCover(bytes: ByteArray): ByteArray {
+try {
         val ext = imageExt(bytes)
         if (ext == "jpg" || ext == "png") return bytes
         return runCatching {
@@ -257,6 +268,7 @@ object LocalLib {
             bmp.recycle()
             if (ok && out.size() > 0) out.toByteArray() else bytes
         }.getOrDefault(bytes)
+} catch (e: Throwable) { Robustness.log("Downloads.normalizeCover", e); throw e }
     }
 
     /** 本地音乐（设备音频 / 导入歌单）的 meta 放应用私有目录，不污染公共下载目录 */
@@ -269,7 +281,9 @@ object LocalLib {
     }.getOrNull()
 
     fun saveLocalMeta(ctx: Context, ssid: String, meta: DownloadMeta) {
+try {
         runCatching { localMetaFile(ctx, ssid).writeText(Http.json.encodeToString(meta)) }
+} catch (e: Throwable) { Robustness.log("Downloads.saveLocalMeta", e); throw e }
     }
 
     /**
@@ -461,12 +475,14 @@ object LocalLib {
      * 没下载这个音质时，退而用已下载里最接近的一档。
      */
     fun audioUri(ctx: Context, ssid: String, quality: String = ""): Uri? {
+try {
         val recs = Prefs(ctx).downloads.filter { it.ssid == ssid && it.audio.isNotBlank() }
         if (recs.isEmpty()) return null
         val rec = recs.firstOrNull { it.quality == quality }
             ?: recs.minByOrNull { kotlin.math.abs(Http.rank(it.quality) - Http.rank(quality)) }
             ?: return null
         return rec.audio.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+} catch (e: Throwable) { Robustness.log("Downloads.audioUri", e); throw e }
     }
 
     /** 某首歌已经下载了哪些音质 */
@@ -479,10 +495,12 @@ object LocalLib {
 
     /** 26.11.98：播放 / 离线列表读取歌曲文件自身（FLAC / MP3）的元数据 */
     fun tagsOf(ctx: Context, rec: DownloadRecord): SongTags.TagInfo? {
+try {
         if (rec.audio.isBlank()) return null
         return tagCache[rec.audio] ?: runCatching {
             SongTags.read(ctx, rec.audio)
         }.getOrNull()?.also { tagCache[rec.audio] = it }
+} catch (e: Throwable) { Robustness.log("Downloads.tagsOf", e); throw e }
     }
 
     /** 译文回写后让标签缓存失效 */
@@ -490,6 +508,7 @@ object LocalLib {
 
     /** 读 meta：索引内联 JSON → 音频内嵌标签 → 旧版 sidecar */
     fun readMeta(ctx: Context, rec: DownloadRecord): DownloadMeta? {
+try {
         if (rec.metaInline.isNotBlank()) {
             val m = runCatching {
                 Http.json.decodeFromString<DownloadMeta>(rec.metaInline)
@@ -505,6 +524,7 @@ object LocalLib {
             val t = readText(ctx, rec.meta)
             if (t.isNotBlank()) Http.json.decodeFromString<DownloadMeta>(t) else null
         }.getOrNull() ?: localMeta(ctx, rec.ssid)
+} catch (e: Throwable) { Robustness.log("Downloads.readMeta", e); throw e }
     }
 
     /** 已下载的歌曲转换成列表用的 Song（同 ssid 多音质只留一条，避免列表 key 重复） */
@@ -536,6 +556,7 @@ object LocalLib {
      * GOMUSIC_TRANS / GOMUSIC_META 标签，保持「一个文件」。
      */
     fun writeTrans(ctx: Context, song: Song, lines: List<String>): String {
+try {
         if (lines.isEmpty() || lines.all { it.isBlank() }) return ""
         val body = buildString {
             append('[')
@@ -547,10 +568,12 @@ object LocalLib {
         } ?: return ""
         val meta = (readMeta(ctx, rec) ?: DownloadMeta(ssid = song.ssid)).copy(trans = body)
         return if (SongTags.updateInline(ctx, rec.audio, meta)) rec.audio else ""
+} catch (e: Throwable) { Robustness.log("Downloads.writeTrans", e); throw e }
     }
 
     /** 读取译文：优先从音频标签读，旧记录仍兼容独立文件 */
     fun readTrans(ctx: Context, ref: String): List<String> {
+try {
         if (ref.isBlank()) return emptyList()
         val tag = runCatching { SongTags.read(ctx, ref) }.getOrNull()
         // ref 现在就是那一个音频文件：解析不出标签也不要把整段 FLAC 当文本读
@@ -572,10 +595,12 @@ object LocalLib {
             arr?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
                 ?: emptyList()
         }.getOrDefault(emptyList())
+} catch (e: Throwable) { Robustness.log("Downloads.readTrans", e); throw e }
     }
 
     /** JSON 字符串转义：译文里可能有引号、换行 */
     private fun quote(s: String): String {
+try {
         val sb = StringBuilder(s.length + 8).append('"')
         for (c in s) when {
             c == '"' -> sb.append("\\\"")
@@ -587,10 +612,12 @@ object LocalLib {
             else -> sb.append(c)
         }
         return sb.append('"').toString()
+} catch (e: Throwable) { Robustness.log("Downloads.quote", e); throw e }
     }
 
     /** 读取本地歌词 / 信息文本 */
     fun readText(ctx: Context, ref: String): String {
+try {
         if (ref.isBlank()) return ""
         return runCatching {
             val u = Uri.parse(ref)
@@ -602,6 +629,7 @@ object LocalLib {
             // 26.12.41：旧歌词文件可能是 GBK / UTF-16，统一按 BOM + 乱码评分解码
             bytes?.let { LocalLyricText.decode(it) } ?: ""
         }.getOrDefault("")
+} catch (e: Throwable) { Robustness.log("Downloads.readText", e); throw e }
     }
 
     /**
@@ -612,6 +640,7 @@ object LocalLib {
      * 否则会把同一首歌另一个音质的封面一起删掉。
      */
     fun deleteRecord(ctx: Context, rec: DownloadRecord) {
+try {
         val others = Prefs(ctx).downloads.filter { it.ssid == rec.ssid && it.quality != rec.quality }
         invalidateTags(rec.audio)
         listOf(rec.audio, rec.meta).forEach { ref -> deleteRef(ctx, ref) }
@@ -623,14 +652,17 @@ object LocalLib {
                     it.cover == ref || it.lyric == ref || it.yrc == ref || it.trans == ref
                 }) deleteRef(ctx, ref)
         }
+} catch (e: Throwable) { Robustness.log("Downloads.deleteRecord", e); throw e }
     }
 
     private fun deleteRef(ctx: Context, ref: String) {
+try {
         if (ref.isBlank()) return
         runCatching {
             val u = Uri.parse(ref)
             if (u.scheme == "content") ctx.contentResolver.delete(u, null, null)
             else u.path?.let { File(it).delete() }
         }
+} catch (e: Throwable) { Robustness.log("Downloads.deleteRef", e); throw e }
     }
 }

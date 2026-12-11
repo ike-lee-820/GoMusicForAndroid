@@ -43,6 +43,7 @@ object PlayCache {
 
     @Synchronized
     fun get(ctx: Context): SimpleCache {
+try {
         cache?.let { return it }
         val app = ctx.applicationContext
         val dir = File(app.cacheDir, DIR).apply { mkdirs() }
@@ -53,6 +54,7 @@ object PlayCache {
         )
         cache = c
         return c
+} catch (e: Throwable) { Robustness.log("PlayCache.get", e); throw e }
     }
 
     /**
@@ -65,9 +67,11 @@ object PlayCache {
      * 同一个地址重复调用（重新缓冲）不会误删正在用的那份。
      */
     fun noteUrl(url: String) {
+try {
         if (url == curUrl) return
         prevUrl = curUrl
         curUrl = url
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlayCache.noteUrl", e) }
     }
 
     /** 26.12.34：预缓存指定要保留的音源（当前 + 下一首） */
@@ -75,7 +79,9 @@ object PlayCache {
 
     /** 记录某首歌解析出的真实直链，[PreCache] 用它零请求拿到当前首地址 */
     fun noteResolved(ssid: String, url: String) {
+try {
         if (ssid.isNotBlank() && url.isNotBlank()) resolved[ssid] = url
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlayCache.noteResolved", e) }
     }
 
     fun resolvedUrl(ssid: String): String? = resolved[ssid]
@@ -85,6 +91,7 @@ object PlayCache {
      * 里的资源。以前无条件删上一首，会把刚缓存好的下一首一起删掉。
      */
     fun dropPrevious() {
+try {
         val keep = setOfNotNull(curUrl, prevUrl) + keepUrls
         prevUrl = null
         val c = cache ?: return
@@ -94,6 +101,7 @@ object PlayCache {
             }
             if (removed > 0) NmLog.note("播放缓存收敛：清掉 $removed 个旧音源，保留 ${keep.size} 个")
         }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlayCache.dropPrevious", e) }
     }
 
     /** 26.11.55：当前实际交给播放器的音源地址，投屏直接复用，不再重新解析 */
@@ -101,12 +109,14 @@ object PlayCache {
 
     @Synchronized
     fun release() {
+try {
         runCatching { cache?.release() }
         cache = null
         curUrl = null
         prevUrl = null
         keepUrls = emptySet()
         resolved.clear()
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlayCache.release", e) }
     }
 
     /**
@@ -120,6 +130,7 @@ object PlayCache {
      * 它在 cacheDir，属于可清理缓存；真正的成品在 Download/GoMusic/音乐/。
      */
     fun rawCacheFile(ctx: Context, url: String): File {
+try {
         val d = File(ctx.applicationContext.cacheDir, "listenraw").apply { mkdirs() }
         val key = runCatching {
             val md = java.security.MessageDigest.getInstance("SHA-256")
@@ -128,11 +139,13 @@ object PlayCache {
             }
         }.getOrDefault(url.hashCode().toString())
         return File(d, "$key.bin")
+} catch (e: Throwable) { Robustness.log("PlayCache.rawCacheFile", e); throw e }
     }
 
     /** 清空播放缓存（设置里「清除缓存」用） */
     @Synchronized
     fun clear(ctx: Context) {
+try {
         val c = cache
         if (c != null) {
             runCatching {
@@ -144,5 +157,6 @@ object PlayCache {
         prevUrl = null
         keepUrls = emptySet()
         resolved.clear()
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("PlayCache.clear", e) }
     }
 }

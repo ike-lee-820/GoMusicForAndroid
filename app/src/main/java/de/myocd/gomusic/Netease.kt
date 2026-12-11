@@ -310,6 +310,7 @@ object Netease {
      * 找不到就返回空，避免漏掉登录态。
      */
     private fun findCookie(o: JsonObject): String? {
+try {
         val direct = listOf("cookie", "cookies").firstNotNullOfOrNull { k ->
             (o[k] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it.contains("=") }
         }
@@ -321,6 +322,7 @@ object Netease {
             }
         }
         return null
+} catch (e: Throwable) { Robustness.log("Netease.findCookie", e); throw e }
     }
 
     private fun JsonObject.code(): Int =
@@ -365,6 +367,7 @@ object Netease {
             ?: 0L
 
     private fun toSong(o: JsonObject): Song? {
+try {
         val id = idOf(o)
         if (id <= 0L) return null
         val al = o.obj("al") ?: o.obj("album")
@@ -383,6 +386,7 @@ object Netease {
             // mv 字段就是 MV 的 id，0 表示没有 MV
             mvId = idOf(o, "mv"),
         )
+} catch (e: Throwable) { Robustness.log("Netease.toSong", e); throw e }
     }
 
     // ================= 搜索 =================
@@ -422,6 +426,7 @@ object Netease {
 
     /** 搜索结果数组：兼容 result.xxx / data.xxx / 顶层 xxx 三种结构并去重 */
     private fun searchArray(root: JsonObject, key: String): List<JsonObject> {
+try {
         val out = ArrayList<JsonObject>()
         listOf(root.obj("result"), root.obj("data"), root).forEach { holder ->
             val a = (holder?.get(key) as? JsonElement)?.jsonArray ?: return@forEach
@@ -432,6 +437,7 @@ object Netease {
                 ?: (o["name"] as? JsonPrimitive)?.content
                 ?: o.toString().hashCode().toString()
         }
+} catch (e: Throwable) { Robustness.log("Netease.searchArray", e); throw e }
     }
 
     /** cloudsearch 是否真的给了这一路的结果（不是 200 或数组为空都算失败） */
@@ -462,10 +468,12 @@ object Netease {
 
     /** 搜索结果的数组：兼容 result.xxx 与顶层 xxx 两种结构 */
     private fun resultArray(root: JsonObject, key: String): List<JsonObject> {
+try {
         val fromResult = (root.obj("result")?.get(key) as? JsonElement)?.jsonArray
         val direct = (root[key] as? JsonElement)?.jsonArray
         val arr = fromResult ?: direct ?: return emptyList()
         return arr.mapNotNull { it as? JsonObject }
+} catch (e: Throwable) { Robustness.log("Netease.resultArray", e); throw e }
     }
 
     /**
@@ -473,6 +481,7 @@ object Netease {
      * 搜索接口返回的 al.picUrl 经常是空的，详情接口能拿到完整封面 / 专辑 / 歌手。
      */
     fun enrich(songs: List<Song>): List<Song> {
+try {
         val ids = songs.mapNotNull { it.nmId.takeIf { id -> id > 0 } }.distinct()
         if (ids.isEmpty()) return songs
         val detail = runCatching { songDetail(ids) }.getOrDefault(emptyMap())
@@ -496,6 +505,7 @@ object Netease {
                 )
             }
         }
+} catch (e: Throwable) { Robustness.log("Netease.enrich", e); throw e }
     }
 
     /**
@@ -505,6 +515,7 @@ object Netease {
      * 拼进 URL 会超出服务端限制直接 400，整张歌单就只剩前几首。
      */
     private fun songDetail(ids: List<Long>, client: OkHttpClient = searchClient): Map<Long, Song> {
+try {
         if (ids.isEmpty()) return emptyMap()
         val out = HashMap<Long, Song>()
         ids.distinct().chunked(100).forEach { chunk ->
@@ -522,6 +533,7 @@ object Netease {
             }
         }
         return out
+} catch (e: Throwable) { Robustness.log("Netease.songDetail", e); throw e }
     }
 
     /** 单曲详情：播放前按 id 取完整封面 / 专辑 / 歌手 */
@@ -797,6 +809,7 @@ object Netease {
     )
 
     fun availableLevels(id: Long): LevelProbe {
+try {
         // 26.12.9：探测口径与**实际下载**完全一致（此前不一致就是「探测错误」的根因）。
         //
         // 旧版探测：prefetchClient 单变体、无 allowErrorBody、要求返回的 level
@@ -832,6 +845,7 @@ object Netease {
         }
         NmLog.note("音质探测 id=$id -> 有=$ok 无=$absent 未确认=$unknown 风控=$blocked")
         return LevelProbe(ok, absent, unknown, blocked)
+} catch (e: Throwable) { Robustness.log("Netease.availableLevels", e); throw e }
     }
 
     /**
@@ -876,19 +890,23 @@ object Netease {
      * 的「在途」状态才真实，去重与取消才生效。
      */
     fun prefetchAudioUrl(id: Long, quality: String, level: String? = null) {
+try {
         val k = cacheKey(id, quality, level)
         val hit = urlCache[k]
         if (hit != null && System.currentTimeMillis() - hit.third < URL_TTL_MS) return
         // 26.11.69：预取走独立客户端，绝不与正在解析的播放地址抢连接
         runCatching { audioUrl(id, quality, level, prefetchClient) }
             .onFailure { NmLog.note("预取音源失败：${it.message}") }
+} catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("Netease.prefetchAudioUrl", e) }
     }
 
     /** 该档位地址是否已在缓存且未过期：预取调度用它跳过已完成的任务 */
     fun hasAudioUrl(id: Long, quality: String, level: String? = null): Boolean {
+try {
         val k = cacheKey(id, quality, level)
         val hit = urlCache[k] ?: return false
         return System.currentTimeMillis() - hit.third < URL_TTL_MS
+} catch (e: Throwable) { Robustness.log("Netease.hasAudioUrl", e); throw e }
     }
 
     fun audioUrl(
@@ -907,12 +925,14 @@ object Netease {
      * 不同（降档返回）时直接判为不可用，由界面提示换档或先下载，不静默换文件。
      */
     fun audioExactLevel(id: Long, level: String): String? {
+try {
         val lv = nmLevelKey(level)
         if (lv !in NM_LEVELS) return null
         return when (val r = tryLevel(id, lv)) {
             is LevelResult.Hit -> if (r.hit.lv == lv) r.hit.url else null
             else -> null
         }
+} catch (e: Throwable) { Robustness.log("Netease.audioExactLevel", e); throw e }
     }
 
     /**
@@ -1390,6 +1410,7 @@ object Netease {
      * 而这个接口常在取地址的兜底路径上被调用，多等一秒就是「半天播不出来」。
      */
     fun anonCookie(): String? {
+try {
         anonCache?.let { (ck, t) ->
             if (System.currentTimeMillis() - t < 10 * 60 * 1000L) return ck
         }
@@ -1407,6 +1428,7 @@ object Netease {
             if (!ck.isNullOrBlank()) anonCache = ck to System.currentTimeMillis()
             ck
         }
+} catch (e: Throwable) { Robustness.log("Netease.anonCookie", e); throw e }
     }
 
     /** realIP 兜底用的国内 IP（网易对境外 IP 会返回 460 cheating） */
@@ -1426,6 +1448,7 @@ object Netease {
      * randomCNIP 规则不变。响应按标准结构取 lrc.lyric。
      */
     fun lyric(id: Long): String {
+try {
         fun once(url: String): String = try {
             val req = Request.Builder().url(url).build()
             // 26.11.69：歌词走独立客户端，不占取地址的连接池
@@ -1449,6 +1472,7 @@ object Netease {
         val fallback = once("$NM_BASE/lyric?id=$id&randomCNIP=true")
         if (fallback.isBlank()) NmLog.note("歌词为空 id=$id")
         return LyricNormalize.normalize(fallback)
+} catch (e: Throwable) { Robustness.log("Netease.lyric", e); throw e }
     }
 
     // ================= 逐字歌词 /lyric/new =================
@@ -1467,6 +1491,7 @@ object Netease {
      * 和老歌词一样走免登录快速通道：不带 cookie、不带 unblock、不重试、一次往返。
      */
     fun lyricNew(id: Long): LyricResult? {
+try {
         val url = "$NM_BASE/lyric/new?id=$id"
         val body = try {
             val req = Request.Builder().url(url).build()
@@ -1511,6 +1536,7 @@ object Netease {
             NmLog.note("逐字歌词解析失败 id=$id ${e.message}，退回老歌词")
             null
         }
+} catch (e: Throwable) { Robustness.log("Netease.lyricNew", e); throw e }
     }
 
     /**
@@ -1529,6 +1555,7 @@ object Netease {
      * 只有把多语言轨一起存下来，本地/离线播放才有罗马音与原版译文。
      */
     fun lyricRawAll(id: Long): LyricRaw? {
+try {
         val url = "$NM_BASE/lyric/new?id=$id"
         val body = try {
             val req = Request.Builder().url(url).build()
@@ -1556,6 +1583,7 @@ object Netease {
         } catch (e: Exception) {
             null
         }
+} catch (e: Throwable) { Robustness.log("Netease.lyricRawAll", e); throw e }
     }
 
     /**
@@ -1572,11 +1600,13 @@ object Netease {
      * 第 3 期换 UI 时不用再改数据层。
      */
     fun lyricWordWithFallback(id: Long): LyricResult {
+try {
         val nw = lyricNew(id)
         if (nw != null) return nw
         NmLog.note("退回老歌词接口 /lyric?id=$id")
         val old = LyricNormalize.normalize(runCatching { lyric(id) }.getOrDefault(""))
         return LyricResult(WordLyricParser.parse(lrc = old), old)
+} catch (e: Throwable) { Robustness.log("Netease.lyricWordWithFallback", e); throw e }
     }
 
     // ================= 聚合搜索（一次性搜歌手 / 专辑 / 歌曲） =================
@@ -1778,6 +1808,7 @@ object Netease {
      * /song/detail 补齐，最后 enrich 补封面 / 专辑 / 歌手。
      */
     fun playlistSongs(id: Long, client: OkHttpClient = syncClient): List<Song> {
+try {
         val root = runCatching {
             get("/playlist/detail", "id" to id.toString(), http = client, tries = 1)
         }.getOrNull() ?: return emptyList()
@@ -1826,9 +1857,11 @@ object Netease {
                 mvId = s.mvId.takeIf { it > 0L } ?: d.mvId,
             )
         }
+} catch (e: Throwable) { Robustness.log("Netease.playlistSongs", e); throw e }
     }
 
     fun songsOf(kind: String, id: Long, limit: Int = 30, offset: Int = 0): List<Song> {
+try {
         NmLog.note("取 $kind 的歌曲 id=$id offset=$offset")
         val root = if (kind == "album") {
             get("/album", "id" to id.toString())
@@ -1855,10 +1888,12 @@ object Netease {
         val list = raw.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
             .distinctBy { it.ssid }
         return enrich(list)
+} catch (e: Throwable) { Robustness.log("Netease.songsOf", e); throw e }
     }
 
     /** 歌手的专辑列表（分页） */
     fun artistAlbums(id: Long, limit: Int = 30, offset: Int = 0): List<Group> {
+try {
         val root = get(
             "/artist/album", "id" to id.toString(),
             "limit" to limit.toString(), "offset" to offset.toString(),
@@ -1881,10 +1916,12 @@ object Netease {
                 nmKind = "album",
             )
         }.distinctBy { it.nmId }
+} catch (e: Throwable) { Robustness.log("Netease.artistAlbums", e); throw e }
     }
 
     /** 榜单 /toplist：id + 名称 + 封面，点进去是该榜单的歌曲 */
     fun topList(): List<Group> {
+try {
         val root = get("/toplist")
         val arr = resultArray(root, "list")
         NmLog.note("榜单返回 ${arr.size} 个")
@@ -1902,10 +1939,12 @@ object Netease {
                 nmKind = "playlist",
             )
         }.distinctBy { it.nmId }
+} catch (e: Throwable) { Robustness.log("Netease.topList", e); throw e }
     }
 
     /** 热门歌手 /top/artists，支持 offset 分页 */
     fun topArtists(limit: Int = 30, offset: Int = 0): List<Group> {
+try {
         val root = get("/top/artists", "offset" to offset.toString(), "limit" to limit.toString())
         val arr = resultArray(root, "artists")
             .ifEmpty { resultArray(root, "list") }
@@ -1925,10 +1964,12 @@ object Netease {
                 nmKind = "artist",
             )
         }.distinctBy { it.nmId }
+} catch (e: Throwable) { Robustness.log("Netease.topArtists", e); throw e }
     }
 
     /** 最新专辑（新碟上架） /album/newest */
     fun newestAlbums(limit: Int = 30): List<Group> {
+try {
         val root = get("/album/newest")
         val arr = resultArray(root, "albums")
         NmLog.note("最新专辑返回 ${arr.size} 条")
@@ -1949,19 +1990,23 @@ object Netease {
                 nmKind = "album",
             )
         }.distinctBy { it.nmId }
+} catch (e: Throwable) { Robustness.log("Netease.newestAlbums", e); throw e }
     }
 
     /** 专辑详情：拿歌手名，让专辑页副标题显示真实歌手 */
     fun albumArtist(id: Long): String? {
+try {
         val root = get("/album", "id" to id.toString())
         val d = root.obj("album") ?: return null
         d.obj("artist")?.str("name")?.takeIf { it.isNotBlank() }?.let { return it }
         val arr = (d["artists"] as? JsonElement)?.jsonArray ?: return null
         return arr.firstNotNullOfOrNull { (it as? JsonObject)?.str("name")?.takeIf { n -> n.isNotBlank() } }
+} catch (e: Throwable) { Robustness.log("Netease.albumArtist", e); throw e }
     }
 
     /** 歌手详情：拿歌手自己的头像，避免误用专辑封面 */
     fun artistDetail(id: Long): Group? {
+try {
         val root = get("/artist/detail", "id" to id.toString())
         val d = root.obj("data") ?: return null
         val artist = d.obj("artist") ?: return null
@@ -1978,12 +2023,14 @@ object Netease {
             nmId = aid,
             nmKind = "artist",
         )
+} catch (e: Throwable) { Robustness.log("Netease.artistDetail", e); throw e }
     }
 
     // ================= 首页 =================
 
     /** 每日推荐歌曲（需要登录） */
     fun recommendSongs(refresh: Boolean = false): List<Song> {
+try {
         val r = get(
             "/recommend/songs/v1",
             *buildList {
@@ -1997,20 +2044,24 @@ object Netease {
         val list = arr.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
         NmLog.note("每日推荐 ${list.size} 首")
         return enrich(list)
+} catch (e: Throwable) { Robustness.log("Netease.recommendSongs", e); throw e }
     }
 
     /** 新歌速递：type 0 全部 / 7 华语 / 96 欧美 / 8 日本 / 16 韩国 */
     fun topSongs(type: Int = 0): List<Song> {
+try {
         val r = get("/top/song", "type" to type.toString())
         val arr = (r["data"] as? JsonElement)?.jsonArray ?: resultArray(r, "data")
         if (arr.isEmpty()) NmLog.note("新歌速递无数据 code=${r.code()}")
         val list = arr.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
         NmLog.note("新歌速递 ${list.size} 首")
         return enrich(list)
+} catch (e: Throwable) { Robustness.log("Netease.topSongs", e); throw e }
     }
 
     /** 热搜列表（简略）：返回搜索词 */
     fun hotSearch(): List<String> {
+try {
         val r = get("/search/hot")
         val arr = ((r.obj("result")?.get("hots") as? JsonElement)?.jsonArray)
             ?: ((r["hots"] as? JsonElement)?.jsonArray)
@@ -2021,6 +2072,7 @@ object Netease {
         }
         if (out.isEmpty()) NmLog.note("热搜无数据 code=${r.code()}")
         return out
+} catch (e: Throwable) { Robustness.log("Netease.hotSearch", e); throw e }
     }
 
     /** 热搜列表（详细）：带分数与热度的完整结构，取不到时退回简略版 */
@@ -2113,6 +2165,7 @@ object Netease {
 
     /** 把风控响应解析成可展示的结果：提示文案 + 可打开的验证页 */
     private fun riskResult(r: JsonObject): LoginResult {
+try {
         val d = r.obj("data")
         val verify = (d?.str("url") ?: d?.str("verifyUrl") ?: r.str("verifyUrl"))
             ?.takeIf { it.startsWith("http") }
@@ -2128,6 +2181,7 @@ object Netease {
             code = r.code(), message = msg,
             verifyUrl = verify, redirectUrl = redirect, risk = true,
         )
+} catch (e: Throwable) { Robustness.log("Netease.riskResult", e); throw e }
     }
 
     /**
@@ -2228,6 +2282,7 @@ object Netease {
      * 分页拉到 more=false 或返回不足一页，避免账号歌单超过 1000 张时被截断。
      */
     fun userPlaylists(uid: Long): List<Group> {
+try {
         if (uid <= 0L) return emptyList()
         val out = LinkedHashMap<Long, Group>()
         val limit = 1000
@@ -2276,6 +2331,7 @@ object Netease {
             if (arr.size < limit || more == "false") break
         }
         return out.values.toList()
+} catch (e: Throwable) { Robustness.log("Netease.userPlaylists", e); throw e }
     }
 
     /**
@@ -2381,6 +2437,7 @@ object Netease {
      * 歌手的第一首，尽量把「所有歌曲」都传上去；找不到就由调用方计入未上传。
      */
     fun resolveSongId(title: String, artist: String): Long {
+try {
         if (title.isBlank()) return 0L
         val kw = (title + " " + artist).trim()
         val list = runCatching {
@@ -2392,6 +2449,7 @@ object Netease {
                     artist.contains(it.artist, ignoreCase = true))
         }
         return (exact ?: list.firstOrNull { it.nmId > 0L })?.nmId ?: 0L
+} catch (e: Throwable) { Robustness.log("Netease.resolveSongId", e); throw e }
     }
 
     /**
@@ -2625,12 +2683,14 @@ object Netease {
 
     /** 用 cookie 换取账号昵称；失败返回 null 表示登录态失效 */
     fun accountName(): String? {
+try {
         val r = get("/user/account")
         if (r.code() != 200) return null
         val p = r.obj("profile")
         return p?.str("nickname")
             ?: r.obj("account")?.str("userName")
             ?: (p?.get("userId") as? JsonPrimitive)?.content
+} catch (e: Throwable) { Robustness.log("Netease.accountName", e); throw e }
     }
 
     /**
@@ -2650,6 +2710,7 @@ object Netease {
 
     /** 登录态是否有效：只看账号信息是否存在，不强制要求 profile */
     fun loggedIn(): Boolean {
+try {
         if (cookie.isBlank()) return false
         val r = get("/login/status")
         val d = r.obj("data")
@@ -2657,6 +2718,7 @@ object Netease {
         val ok = account != null
         NmLog.note("登录态检查：${if (ok) "有效" else "无效"}")
         return ok
+} catch (e: Throwable) { Robustness.log("Netease.loggedIn", e); throw e }
     }
 
     // ================= 专辑 / 歌手简介 =================

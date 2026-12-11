@@ -1,56 +1,64 @@
-# GoMusic 26.12.44
+# GoMusic 26.12.45
 
-versionCode 248 / versionName `26.12.44`。两项：起播不再等缓存完毕；搜索里插入歌的歌手/专辑不再出现两张卡。
+versionCode 249 / versionName `26.12.45`。**修复搜索 / 播放歌曲闪退**。
 
-## ① 歌曲没有缓存完毕就不能播放
+## ① 搜索闪退：LazyRow / LazyColumn 的重复 key
 
-**真因在 26.12.43 刚引入的并发音频源**：`ParallelHttpDataSource.read()` 等的是**整段 2 MiB** 的 `CountDownLatch`，播放器第一批字节必须等第 0 段整段下完才拿得到——不是「整首」，但 CDN 限速时 2 MiB 就要好几秒，体感就是「缓存跑完才出声」。再叠一层：探测 `Range: bytes=0-0` 是**同步**跑在播放器加载线程上，用的却是数据流客户端的 8s connect / 25s read，服务端慢时起播先白等一整个 RTT。
+`PlaylistRow` 里综合页的歌单横排用的是：
 
-还有一处抢带宽：`ListenSave`（边听边缓存）3 秒就开始，播放缓存还没整首完成时它会走 `Http.fetch(url)` **重新下载一整首**，和播放器抢同一条线路。
+```kotlin
+items(list.take(12), key = { "pl${it.nmId}" }) { ... }
+```
 
-**改法**：
-
-- **等待单位细化到 64 KiB 片**。HTTP 请求仍按 2 MiB 段并发（连接数不变、请求数不变），但 worker 每写满一片就 `countDown` 放行，播放器的 `read` 只等当前绝对位置所在的那一片。起播最多等 64 KiB，比原来等 2048 KiB 快 32 倍；段乱序完成仍按绝对位置写文件，字节顺序不变。
-- 片状态用 `AtomicIntegerArray`（未到 / 就绪 / 失败）：失败或等待 12s 超时，**从当前绝对字节位置**开一条带 `Range: bytes=pos-` 的单连接续读，已播字节严格衔接、播放不中断；`close()` 唤醒所有还在等片的 read。
-- 探测改用**独立短超时客户端**（3s connect / 4s read / 5s call），慢或拿不到 206 立刻退回原单连接 `DefaultHttpDataSource`，不再拖起播。
-- 修 worker 重试缺陷：原来第二次重试沿用上次的 `pos`，会把同一段字节错位写到后面；现在每次重试都从段起点重写。
-- **边听边缓存不再重下**：延迟 3s → 8s（让播放器 6s 先灌满起播缓冲、PreCache 先补完整首），之后**只轮询本地 `listenraw` 产物**（最多 20s、每 500ms 一次、零网络请求），整首缓存完成才交给 `LocalLib.download` 打标签落盘；超时就本轮跳过，下次 `onQueue` 再试。以前那条「网络回退」分支整条删掉。
-
-## ② 插入歌曲的歌手/专辑在搜索里出现两个，一个有一个没有
-
-`groupsFromSongs()` 用**原始字符串**当 `LinkedHashMap` 的 key。搜索结果里插入歌（专辑名/歌手名来自离线索引）与网易云歌曲（`enrichResult=false` 时 `al.id` / `ar.id` 经常缺失）只要差一个空格、大小写，就造出两张同名 Group：
-
-| 卡 | nmId | 点开后 |
-|---|---|---|
-| 插入歌造的 | 索引里的 `albumId`/`artistId`（如 6355 / 2116） | 走网易云详情页，`merge` 按 id 命中 → **有插入歌** |
-| 网易云歌曲造的 | 0 | `songsOf` 拿不到曲目 → **没有插入歌** |
-
-正好对上「一个有一个没有」。
+搜索歌单接口经常返回多个 `nmId = 0`（或重复 id）的条目，于是多个 item 拿到同一个 `"pl0"` key，Compose 直接抛 `IllegalArgumentException: Key "pl0" was already used` —— **整页闪退**。歌曲列表用 `key = { it.ssid }` 同理：只要两路结果叠出重复 ssid 就崩；最近搜索列表从旧 SharedPreferences 读出来的记录也可能带重复 key。
 
 **改法**：
 
-- `groupsFromSongs` 的 key 统一 `trim().lowercase()`；同名只留一个 Group，封面/副标题取两边较全的一份，id 取任一非零值；缺 id 时用 `InsertLib.albumIdByName()` / `artistIdByName()` 从索引里同名专辑/歌手补上。
-- 新增 `mergeSearchGroups()`：按归一化名字合并，优先保留 `source=SRC_NETEASE && nmId>0` 的真实网易云卡，其次任意 `nmId>0`，最后补 id。接入**搜索首屏聚合、命中缓存、封面回填、专辑/歌手翻页**四处；`groupKey` 对专辑/歌手也改成按名字去重（歌单仍按 id，不受影响），翻页同名不同 id 不再叠出第二张。
-- **名字兜底**：`InsertLib.merge(kind, id, base, name)` 现在同时按 `forAlbum/forArtist(id)` 与 `byName(kind, name)` 查插入歌，合并去重后再按页型插入（专辑第 1 首、歌手第 21 首不变）。`openNmGroup` 传入卡片的专辑/歌手名，所以即使搜索卡带的 id 与索引写的 `albumId`/`artistId` 对不上，点开后也一定有插入歌。
+- 歌单横排、综合页「歌曲」、歌曲分类页全部改 `itemsIndexed`，用**位置**作唯一 key；歌曲列表先 `distinctBy { it.ssid }`，最近搜索先 `distinctBy { it.key }`。
+- `playSong` / `openGroup` 里 `recordRecentSong`、`playSongs`、`openPlayer`、`recordRecentGroup`、`openNmGroup` 各自 `runCatching`，单次失败不再让进程崩。
+- `mergeSearchGroups` 的循环内局部函数 `score` 提为成员 `groupScore`；聚合整体包 `runCatching`，异常退回原列表。
+- `groupsFromSongs` 与 `fillGroupId` 里用插入索引补 albumId / artistId 的调用全部包 `runCatching`。
+- 三处 `putAggregateCache(k, aggregate!!)` 改成赋值前的局部值，杜绝并发回调把 `aggregate` 置 null 时的 NPE。
+
+## ② 播放闪退：并行音频源的数组与竞态
+
+26.12.44 把等待单位细化到 64 KiB 片，但 `sliceLatches = Array(sliceTotal)` **没有上限**：服务端返回畸形或超大 `Content-Range` 时，`sliceTotal` 可能是天文数字，直接 OOM 或 `NegativeArraySizeException`。
+
+另一个是竞态：`close()` 会把 `sliceLatches` 换成 `emptyArray()`、`sliceState` 换成长度 0 的新数组；正在执行的 `read()` 在 `idx >= sliceState.length()` 检查通过之后、取 `sliceLatches[idx]` 之前被切歌打断，就抛 `ArrayIndexOutOfBoundsException` —— **切歌/退出播放时闪退**。
+
+**改法**：
+
+- 体积上限 **1 GiB**、片数上限 **16384**（= 512 段 × 32 片）；`Content-Length` 超限 / 非法 / 探测失败一律退回单连接，绝不硬开数组。片数组恒覆盖整个文件，不会出现 read 越界。
+- 整个并行准备过程（建数组、建临时文件、起线程池）包 `try/catch`；任何异常先 `resetParallel()` 清干净资源，再 `openDelegate()` 回原单连接实现。`buildHeaders` 的 header 异常也单独兜底。
+- `read()` 开头先 `if (closed) return C.RESULT_END_OF_INPUT`，随后 `sliceLatches` / `sliceState` / 索引全部用**局部快照**；`markSlice`、`close()` 同样用快照。close 之后再没有任何路径能碰到被换掉的数组。
+- 保持 26.12.44 的 64 KiB 起播放行、乱序逐字节一致、片失败单连接续读等特性不变。
+
+## ③ 半首缓存被当成完整文件
+
+`PreCache.cacheWhole` 原来把 `ds.read()` 返回的 `-1` 一律当作「整首读到 EOF」，于是播放器被关闭 / 切歌时读到的 -1 也会让 `part.renameTo(raw)` —— 半首歌被当成完整文件交给「边听边缓存」打标签落盘，后续播放解码出错甚至崩溃。现在记下 `ds.open(spec)` 声明的总长，只有 `total >= expected` 才标完成，否则删掉 `.part`。
+
+## ④ 播放链路其它兜底
+
+- `toItem` / `updateQuality` 拼 `gomusic:///<ssid>?q=…&nl=…` 时改用 `Uri.encode`，特殊字符不再破坏 query、`getQueryParameter` 不再返回 null。
+- `playSongs` 的 `setMediaItems / prepare / play` 包 `runCatching`，MediaController 刚被释放 / 会话重建时不再闪退。
+- 播放解析 resolver 里 `InsertLib.ensure`、`LocalLib.audioUri`、`InsertLib.playUrlWithLevel` 全部包 `runCatching`，索引解析异常不影响取地址。
 
 ## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| 50 MB 文件第一批数据 | 旧等 2048 KiB → 新等 64 KiB（32x）；片 0 到达即放行，其余 799 片仍在网络中 ✅ |
-| 97 片乱序完成 | 输出与原文件逐字节一致 ✅ |
-| 第 5 片失败 | 前 327680 字节来自并发片 + 之后单连接 Range 续读，拼接一致 ✅ |
-| 探测慢 / 无 206 | 最多 5s 退回单连接，不再白等 25s ✅ |
-| 边听边缓存 0/3/6/8/20/26s | 8s 前完全不发请求，之后只轮询本地文件，超时跳过等下轮 ✅ |
-| 插入歌 + 网易云同名（空格/大小写差异）4 张卡 | 合并成 2 张，都带 nmId，封面取较全的一份 ✅ |
-| 完全没 id 的卡 | 用索引 albumId/artistId 补齐 ✅ |
-| 卡 id=99999、索引 albumId=6355 | 按名字仍命中插入歌，点开有歌 ✅ |
-| 翻页追加同名不同 id | 仍只有 1 张 ✅ |
+| `Content-Length` 为 0 / 负数 / 2⁶² / 超 1 GiB | 一律退回单连接，不开数组 ✅ |
+| 512KB / 50MB / 900MB / 1GiB | 8 / 800 / 14400 / 16384 片，片数组 ≤ 16384 且覆盖全长 ✅ |
+| close 后对 idx 0 / 50 / 99 / 100 / 999 继续 read | 全部返回 -1，无越界 ✅ |
+| 3 个 `nmId=0` 的歌单：旧 key `pl0` 重复 → CRASH | 位置 key → OK ✅ |
+| 重复 ssid 的歌曲列表：旧 → CRASH | 去重 + 位置 key → OK ✅ |
+| 搜索聚合遇到异常输入 | 退回原列表，页面不崩 ✅ |
+| 只读到 3MB / 声明 10MB 就关闭 | 不 rename，坏文件不落盘 ✅ |
+| ssid / 档位含 `& # ?` | URI 编码后 query 结构完整 ✅ |
 
 ## 说明
 
-- 64 KiB 只是**放行单位**，不是请求单位：HTTP 仍按 2 MiB 段并发，连接数/请求数没变，不会增加服务端压力；片数随文件大小增长（50 MB ≈ 800 片），只在内存里存 latch 与状态。
-- 降级仍覆盖全部非理想场景：不支持 Range、小文件、seek、非 http、探测失败、任一片失败，行为与 26.12.42 之前一致。
-- 「标题+歌手」去重只在详情页列表生效；搜索歌曲列表仍按各自 `ssid` 展示。
-- 沙盒直连该域仍 403，**未做实机播放 / 画面验收**，以 CI 编译＋签名校验为准；建议实机对比起播时间，并把开发者日志里的 `音频并发` / `降级` 行贴回来。
-- 26.12.43（音频并发 + 专辑去重/搜索首轮/最佳匹配/歌手页第 21 首）及更早改动全部保留。
+- 1 GiB 上限只影响**是否启用并发分段**，超限走 26.12.42 之前的单连接 `DefaultHttpDataSource`，仍能正常播放，只是不并发。
+- 位置 key 会让列表重排时少一点动画，但搜索结果本来就随关键词整批替换；换来的是不会再因重复 key 崩页。
+- 沙盒直连该域仍 403，**未做实机播放 / 画面验收**，以 CI 编译＋签名校验为准；若仍有闪退，请把开发者日志或崩溃堆栈贴回来继续定位。
+- 26.12.44（起播不等整段缓存、同名歌手/专辑卡合并）及更早改动全部保留。

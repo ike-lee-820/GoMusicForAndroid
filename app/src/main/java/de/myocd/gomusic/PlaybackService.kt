@@ -202,13 +202,17 @@ class PlaybackService : MediaSessionService() {
                 val q = spec.uri.getQueryParameter("q")?.takeIf { it.isNotBlank() } ?: p.quality
                 val nl = spec.uri.getQueryParameter("nl")?.takeIf { it.isNotBlank() } ?: p.nmLevel
                 // 26.12.18：插入曲库歌曲切档位时也走 nl（updateQuality 写在 nl 上）
-                InsertLib.ensure(applicationContext)
+                // 26.12.45：索引解析 / 首选项读取任何异常都不许炸播放解析线程
+                runCatching { InsertLib.ensure(applicationContext) }
                 val wantQuality = if (
                     (neteaseIdOf(ssid) != null || InsertLib.isInsert(ssid)) && nl.isNotBlank()
                 ) nl else q
-                val local = LocalLib.audioUri(applicationContext, ssid, wantQuality)
-                val ins = if (InsertLib.isInsert(ssid))
-                    InsertLib.playUrlWithLevel(ssid, wantQuality) else null
+                val local = runCatching {
+                    LocalLib.audioUri(applicationContext, ssid, wantQuality)
+                }.getOrNull()
+                val ins = if (InsertLib.isInsert(ssid)) runCatching {
+                    InsertLib.playUrlWithLevel(ssid, wantQuality)
+                }.getOrNull() else null
                 if (local != null) {
                     spec.withUri(local)
                 } else if (ins != null) {

@@ -72,6 +72,10 @@ class ParallelHttpDataSource(
         /** 26.12.44：播放器 read 的等待单位，起播只等 64 KiB */
         private const val SLICE = 64L * 1024L
         private const val MAX_SEGMENTS = 512
+        /** 26.12.45：片数组硬上限，杜绝畸形 Content-Length 直接 OOM */
+        private const val MAX_SLICES = 16_384
+        /** 超过这个体积直接退回单连接：段数封顶 512，声明长度不能大于实际下载范围 */
+        private const val MAX_PARALLEL_BYTES = 1024L * 1024L * 1024L
         private const val SLICE_WAIT_MS = 12_000L
         private const val BUF_SIZE = 64 * 1024
 
@@ -150,7 +154,9 @@ class ParallelHttpDataSource(
         dataSpec = spec
         position = spec.position
         url = spec.uri.toString()
-        reqHeaders = buildHeaders(spec.httpRequestHeaders)
+        // 26.12.45：header 名/值异常也不许炸 open，退回空头由 CDN 自行处理
+        reqHeaders = runCatching { buildHeaders(spec.httpRequestHeaders) }
+            .getOrDefault(Headers.Builder().build())
         val scheme = spec.uri.scheme?.lowercase()
         val eligible = (scheme == "http" || scheme == "https") &&
             spec.position == 0L &&
@@ -159,32 +165,41 @@ class ParallelHttpDataSource(
         if (!eligible) return openDelegate(spec)
 
         val size = probe(url, reqHeaders)
-        if (size == null || size < MIN_PARALLEL_BYTES) return openDelegate(spec)
+        // 26.12.45：畸形 / 超大 Content-Length 会让 Array(sliceTotal) 直接 OOM
+        // 或 NegativeArraySizeException；超限一律退回单连接，绝不硬开数组。
+        if (size == null || size < MIN_PARALLEL_BYTES || size > MAX_PARALLEL_BYTES)
+            return openDelegate(spec)
         total = size
 
         segmentCount = ((size + CHUNK - 1) / CHUNK).toInt()
             .coerceAtLeast(1).coerceAtMost(MAX_SEGMENTS)
         val sliceTotal = ((size + SLICE - 1) / SLICE).toInt()
-        sliceLatches = Array(sliceTotal) { CountDownLatch(1) }
-        sliceState = AtomicIntegerArray(sliceTotal)
-        val dir = File(cacheDir, "parallel").apply { mkdirs() }
-        val f = File(dir, "p${(url.hashCode().toLong() and 0x7fffffffL)}_${System.nanoTime()}.tmp")
-        val ch = try {
-            RandomAccessFile(f, "rw").channel
-        } catch (e: Exception) {
-            f.delete()
-            return openDelegate(spec)
+            .coerceAtLeast(1).coerceAtMost(MAX_SLICES)
+        // 26.12.45：整个并行准备过程任何异常（建数组 / 建临时文件 / 起线程池）
+        // 都不能炸播放器，清干净后一律退回原来的单连接实现。
+        return try {
+            val latches = Array(sliceTotal) { CountDownLatch(1) }
+            val states = AtomicIntegerArray(sliceTotal)
+            val dir = File(cacheDir, "parallel").apply { mkdirs() }
+            val f = File(dir, "p${(url.hashCode().toLong() and 0x7fffffffL)}_${System.nanoTime()}.tmp")
+            val ch = RandomAccessFile(f, "rw").channel
+            sliceLatches = latches
+            sliceState = states
+            channel = ch
+            tmpFile = f
+            parallel = true
+            val n = threads.coerceAtMost(segmentCount).coerceAtLeast(1)
+            val ex = Executors.newFixedThreadPool(n)
+            executor = ex
+            repeat(n) { ex.execute { worker(segmentCount) } }
+            NmLog.note("音频并发：${n} 线程 / ${segmentCount} 段 / ${sliceTotal} 片 / ${size / 1024 / 1024}MB $url")
+            fireStart(spec)
+            size
+        } catch (e: Throwable) {
+            NmLog.note("音频并发准备失败，退回单连接：${e.javaClass.simpleName}")
+            resetParallel()
+            openDelegate(spec)
         }
-        channel = ch
-        tmpFile = f
-        parallel = true
-        val n = threads.coerceAtMost(segmentCount)
-        val ex = Executors.newFixedThreadPool(n)
-        executor = ex
-        repeat(n) { ex.execute { worker(segmentCount) } }
-        NmLog.note("音频并发：${n} 线程 / ${segmentCount} 段 / ${sliceTotal} 片 / ${size / 1024 / 1024}MB $url")
-        fireStart(spec)
-        return size
     }
 
     private fun buildHeaders(specHeaders: Map<String, String>): Headers {
@@ -215,12 +230,14 @@ class ParallelHttpDataSource(
 
     /** 标记一片就绪/失败并唤醒等待它的 read（幂等） */
     private fun markSlice(i: Int, state: Int) {
-        if (i < 0 || i >= sliceState.length()) return
-        if (sliceState.compareAndSet(i, PENDING, state)) {
-            sliceLatches[i].countDown()
-        } else if (state == FAILED && sliceState.get(i) == READY) {
-            // 已放行的片不再回退：后续字节由单连接续读负责
+        // 26.12.45：取局部快照，close() 换数组时不会越界 / 空指针
+        val states = sliceState
+        val latches = sliceLatches
+        if (i < 0 || i >= states.length() || i >= latches.size) return
+        if (states.compareAndSet(i, PENDING, state)) {
+            latches[i].countDown()
         }
+        // 已放行的片不再回退：后续字节由单连接续读负责
     }
 
     /** 把 [from, to) 区间的片标记就绪（按字节绝对位置） */
@@ -308,6 +325,8 @@ class ParallelHttpDataSource(
 
     override fun read(buffer: ByteArray, offset: Int, readLength: Int): Int {
         if (readLength == 0) return 0
+        // 26.12.45：close() 之后一律结束，杜绝切歌竞态下的数组越界闪退
+        if (closed) return C.RESULT_END_OF_INPUT
         val fb = fallback
         if (fb != null) return readFallback(fb, buffer, offset, readLength)
         if (!parallel) {
@@ -315,10 +334,13 @@ class ParallelHttpDataSource(
             return readFallback(d, buffer, offset, readLength)
         }
         if (position >= total) return C.RESULT_END_OF_INPUT
+        // 26.12.45：全程用局部快照，close() 替换字段不影响本次读取
+        val latches = sliceLatches
+        val states = sliceState
         val idx = (position / SLICE).toInt()
-        if (idx >= sliceState.length()) return C.RESULT_END_OF_INPUT
-        if (!sliceLatches[idx].await(SLICE_WAIT_MS, TimeUnit.MILLISECONDS) ||
-            sliceState.get(idx) == FAILED
+        if (idx >= latches.size || idx >= states.length()) return C.RESULT_END_OF_INPUT
+        if (!latches[idx].await(SLICE_WAIT_MS, TimeUnit.MILLISECONDS) ||
+            states.get(idx) == FAILED
         ) {
             if (!startFallback()) throw errorRef.get() ?: IOException("音频并发分片失败")
             return readFallback(fallback!!, buffer, offset, readLength)
@@ -410,15 +432,33 @@ class ParallelHttpDataSource(
     override fun getResponseHeaders(): Map<String, List<String>> =
         (fallback ?: delegate)?.responseHeaders ?: emptyMap()
 
+    /** 26.12.45：只清并行资源，不动 delegate / fallback，供 open 失败回滚复用 */
+    private fun resetParallel() {
+        runCatching { executor?.shutdownNow() }
+        executor = null
+        val latches = sliceLatches
+        for (l in latches) runCatching { l.countDown() }
+        runCatching { channel?.close() }
+        channel = null
+        tmpFile?.let { runCatching { it.delete() } }
+        tmpFile = null
+        parallel = false
+        sliceLatches = emptyArray()
+        sliceState = AtomicIntegerArray(0)
+        nextIndex.set(0)
+        errorRef.set(null)
+    }
+
     override fun close() {
         if (closed && !parallel && delegate == null && fallback == null) return
         closed = true
+        val latches = sliceLatches
         for (c in activeCalls) runCatching { c.cancel() }
         activeCalls.clear()
         runCatching { executor?.shutdownNow() }
         executor = null
         // 唤醒所有还在等片的 read，close 后不再有人卡在 latch 上
-        for (l in sliceLatches) runCatching { l.countDown() }
+        for (l in latches) runCatching { l.countDown() }
         runCatching { channel?.close() }
         channel = null
         tmpFile?.let { runCatching { it.delete() } }

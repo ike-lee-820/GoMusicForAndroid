@@ -3405,7 +3405,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         val uri = s.audioUri?.takeIf { it.isNotBlank() }
             ?.let { runCatching { Uri.parse(it) }.getOrNull() }
             ?: Uri.parse(
-                "gomusic:///${s.ssid}?q=${quality}&nl=${toItemLevel(s.ssid)}"
+                "gomusic:///${Uri.encode(s.ssid)}" +
+                    "?q=${Uri.encode(quality)}&nl=${Uri.encode(toItemLevel(s.ssid))}"
             )
         return MediaItem.Builder()
             .setMediaId(s.ssid)
@@ -3441,9 +3442,12 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { prefetchCurrent(list, index) }
         }
-        c.setMediaItems(list.map(::toItem), index.coerceIn(0, list.lastIndex), 0)
-        c.prepare()
-        c.play()
+        // 26.12.45：控制器可能刚被释放 / 会话重建，单点异常不该让进程闪退
+        runCatching {
+            c.setMediaItems(list.map(::toItem), index.coerceIn(0, list.lastIndex), 0)
+            c.prepare()
+            c.play()
+        }.onFailure { NmLog.err("playSongs 提交队列失败", it) }
         // 队列刚建立就把后面两首也预热上。以前只靠切歌回调触发预取，
         // 而 ExoPlayer 会在当前首快结束时提前解析下一首 —— 那时缓存还是空的，
         // 预取永远比播放解析晚一步，于是「切下一首卡半天」。
@@ -4039,7 +4043,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val exist = al[key]
                 val id = s.nmAlbumId.takeIf { it > 0 }
                     ?: exist?.nmId?.takeIf { it > 0 }
-                    ?: InsertLib.albumIdByName(albumName)
+                    ?: runCatching { InsertLib.albumIdByName(albumName) }.getOrDefault(0L)
                 if (exist == null) {
                     al[key] = Group(
                         title = albumName, subtitle = s.artist, cover = s.coverUrl,
@@ -4061,7 +4065,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 val exist = ar[key]
                 val id = s.nmArtistId.takeIf { it > 0 }
                     ?: exist?.nmId?.takeIf { it > 0 }
-                    ?: InsertLib.artistIdByName(artistName)
+                    ?: runCatching { InsertLib.artistIdByName(artistName) }.getOrDefault(0L)
                 if (exist == null) {
                     ar[key] = Group(
                         title = artistName, subtitle = "", cover = s.coverUrl,
@@ -4087,7 +4091,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 其次任意 nmId>0；封面/副标题取两边较全的一份。没有 id 的用插入
      * 索引里同名专辑/歌手补 id，保证点开后也有插入歌曲。
      */
+    /** 26.12.45：提到成员方法，避免循环内局部函数的边界问题 */
+    private fun groupScore(x: Group): Int =
+        (if (x.source == SRC_NETEASE && x.nmId > 0) 4 else 0) +
+            (if (x.nmId > 0) 2 else 0) +
+            (if (!x.cover.isNullOrBlank()) 1 else 0)
+
     private fun mergeSearchGroups(list: List<Group>): List<Group> {
+        // 26.12.45：任何一步异常都退回原列表，绝不因为聚合把搜索页搞崩
+        return runCatching { mergeSearchGroupsInner(list) }.getOrDefault(list)
+    }
+
+    private fun mergeSearchGroupsInner(list: List<Group>): List<Group> {
         if (list.size <= 1) return list.map { fillGroupId(it) }
         val out = LinkedHashMap<String, Group>()
         for (g in list) {
@@ -4095,11 +4110,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (key.isEmpty()) continue
             val old = out[key]
             if (old == null) { out[key] = g; continue }
-            fun score(x: Group): Int =
-                (if (x.source == SRC_NETEASE && x.nmId > 0) 4 else 0) +
-                    (if (x.nmId > 0) 2 else 0) +
-                    (if (!x.cover.isNullOrBlank()) 1 else 0)
-            val best = if (score(g) > score(old)) g else old
+            val best = if (groupScore(g) > groupScore(old)) g else old
             val other = if (best === g) old else g
             out[key] = best.copy(
                 cover = best.cover?.takeIf { it.isNotBlank() } ?: other.cover,
@@ -4115,8 +4126,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun fillGroupId(g: Group): Group {
         if (g.nmId > 0 || g.title.isBlank()) return g
-        val id = if (g.nmKind == "artist") InsertLib.artistIdByName(g.title)
-        else InsertLib.albumIdByName(g.title)
+        val id = runCatching {
+            if (g.nmKind == "artist") InsertLib.artistIdByName(g.title)
+            else InsertLib.albumIdByName(g.title)
+        }.getOrDefault(0L)
         return if (id > 0) g.copy(nmId = id, source = SRC_NETEASE) else g
     }
 
@@ -4199,9 +4212,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     }.getOrDefault(emptyList())
                     if (seq != searchSeq) return@launch
                     val cur = aggregate ?: return@launch
-                    aggregate = cur.copy(playlists = pl)
+                    val updated = cur.copy(playlists = pl)
+                    aggregate = updated
                     searchHasMorePlaylists = pl.size >= 20
-                    putAggregateCache(k, aggregate!!)
+                    putAggregateCache(k, updated)
                 }
             }
             return
@@ -4241,9 +4255,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     pendingPlaylists = pl
                     pendingPlaylistMore = pl.size >= 20
                 } else {
-                    aggregate = cur.copy(playlists = pl)
+                    val updated = cur.copy(playlists = pl)
+                    aggregate = updated
                     searchHasMorePlaylists = pl.size >= 20
-                    putAggregateCache(k, aggregate!!)
+                    putAggregateCache(k, updated)
                 }
             }
             val result = runCatching {
@@ -4365,10 +4380,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 else artistCovers[g.title]?.cover?.let { g.copy(cover = it) } ?: g
             }
             // 26.12.15：补封面时同样要保住歌单结果
-            aggregate = Netease.Aggregate(
+            val updated = Netease.Aggregate(
                 songs, mergeSearchGroups(albums), mergeSearchGroups(artists),
                 cur.playlists)
-            putAggregateCache(k, aggregate!!)
+            aggregate = updated
+            putAggregateCache(k, updated)
         }
     }
 
@@ -4625,7 +4641,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 之前要回头查 songsByIds 找 Song，查不到就静默放弃、什么都不发生
             // 插入歌用会话档位，网易云 / 本地仍用 prefs.nmLevel
             val nl = if (ins) insertLevelState else prefs.nmLevel
-            val uri = "gomusic:///${old.mediaId}?q=$quality&nl=$nl"
+            val uri = "gomusic:///${Uri.encode(old.mediaId.orEmpty())}" +
+                "?q=${Uri.encode(quality)}&nl=${Uri.encode(nl)}"
             val item = old.buildUpon().setUri(Uri.parse(uri)).build()
             val wasPlaying = c.isPlaying
             c.replaceMediaItem(i, item)

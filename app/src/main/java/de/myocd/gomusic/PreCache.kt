@@ -200,7 +200,9 @@ object PreCache {
             .setLength(C.LENGTH_UNSET.toLong())
             .build()
         return try {
-            ds.open(spec)
+            // 26.12.45：记住源声明的总长，close() 后读到的 -1 不算整首完成，
+            // 免得半首歌被 rename 成 raw 产物、播放时解码出错甚至崩溃
+            val expected = ds.open(spec)
             val buf = ByteArray(BUF_SIZE)
             total = 0L
             val t0 = System.currentTimeMillis()
@@ -209,7 +211,10 @@ object PreCache {
                 // （CoroutineScope 没有 isActive 属性）
                 if (job?.isActive != true || total >= MAX_PER_SONG) break
                 val n = ds.read(buf, 0, buf.size)
-                if (n < 0) { complete = true; break }   // C.RESULT_END_OF_INPUT
+                if (n < 0) {
+                    complete = expected == C.LENGTH_UNSET.toLong() || total >= expected
+                    break
+                }   // C.RESULT_END_OF_INPUT
                 total += n
                 // 26.12.39：同一份字节顺手写一份，边听边缓存直接复用
                 out?.write(buf, 0, n)

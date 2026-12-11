@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -362,7 +363,9 @@ private fun MixedResults(
         if (songs.isNotEmpty()) {
             item { SectionTitle(go, "歌曲", "查看全部") { vm.chooseSearchFilter(3) } }
             // 26.11.65：不再固定 take(6)，翻页新到的歌曲要能直接看见
-            items(songs, key = { it.ssid }) { s -> SongRow(vm, go, s) }
+            // 26.12.45：先按 ssid 去重再用位置 key，任何来源叠出的重复条目
+            // 都不会让 LazyColumn 抛 "Key was already used"
+            itemsIndexed(songs.distinctBy { it.ssid }) { _, s -> SongRow(vm, go, s) }
         }
         if (artists.isNotEmpty()) {
             item { SectionTitle(go, "艺人") }
@@ -579,7 +582,9 @@ private fun PlaylistRow(vm: MainViewModel, go: GoColors, list: List<Group>) {
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        items(list.take(12), key = { "pl${it.nmId}" }) { g ->
+        // 26.12.45：旧 key 只用 nmId，搜索歌单返回多个 id=0 / 重复 id 时
+        // LazyRow 会因为 key 重复直接抛异常闪退；改用位置作唯一 key
+        itemsIndexed(list.take(12)) { _, g ->
             Column(Modifier.width(110.dp).clickable { openGroup(vm, g) }) {
                 Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 12.dp, hd = true)
                 Spacer(Modifier.height(6.dp))
@@ -640,7 +645,7 @@ private fun SongResults(vm: MainViewModel, go: GoColors, list: List<Song>) {
         state = rememberSearchListState(vm),
         contentPadding = PaddingValues(bottom = 96.dp),
     ) {
-        items(list, key = { it.ssid }) { s -> SongRow(vm, go, s) }
+        itemsIndexed(list.distinctBy { it.ssid }) { _, s -> SongRow(vm, go, s) }
         item { SearchFooter(vm, go) }
     }
 }
@@ -727,15 +732,16 @@ private fun GoColors.appleAccent(): Color =
 
 /** 搜索结果里点歌曲：先记最近搜索，再播放 */
 private fun playSong(vm: MainViewModel, s: Song) {
-    vm.recordRecentSong(s)
-    vm.playSongs(listOf(s), 0)
-    vm.openPlayer()
+    // 26.12.45：搜索结果点歌的整条链路做兜底，单点失败不再让进程闪退
+    runCatching { vm.recordRecentSong(s) }
+    runCatching { vm.playSongs(listOf(s), 0) }
+    runCatching { vm.openPlayer() }
 }
 
 /** 搜索结果里点艺人 / 专辑：先记最近搜索，再同步入栈 */
 private fun openGroup(vm: MainViewModel, g: Group) {
-    vm.recordRecentGroup(g)
-    vm.openNmGroup(g)
+    runCatching { vm.recordRecentGroup(g) }
+    runCatching { vm.openNmGroup(g) }
 }
 
 @Composable
@@ -768,7 +774,7 @@ private fun RecentSearchList(vm: MainViewModel, go: GoColors) {
                     .background(go.separator),
             )
         }
-        items(recent, key = { it.key }) { it ->
+        items(recent.distinctBy { it.key }, key = { it.key }) { it ->
             RecentRow(vm, go, it)
         }
     }

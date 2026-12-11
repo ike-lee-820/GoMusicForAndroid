@@ -1,61 +1,71 @@
-# GoMusic 26.12.48
+# GoMusic 26.12.49
 
-versionCode 252 / versionName `26.12.48`。**系统返回改成「界面返回」，只有第一界面才退出应用**。
+versionCode 253 / versionName `26.12.49`。**修复「插入歌曲点击跳转专辑/歌手闪退」**。
 
-改动前建了回滚点：远端 tag `backup-26.12.47` 与分支 `backup/pre-26.12.48`，均指向 `398ec5c`（26.12.47）。
+改动前建了回滚点：远端 tag `backup-26.12.48` 与分支 `backup/pre-26.12.49`，均指向 `e804104`（26.12.48）。
 
-## 问题
+## 真因：26.12.47 的直接回归
 
-过去按系统返回时，只有 `MainScreen` 的四个条件式 `BackHandler` 和部分弹层自带的 `BackHandler` 会响应：
+26.12.47 为修「有插入歌曲的专辑会丢失部分原本歌曲」，把 `InsertLib.merge` / `mergeByName` 里的
 
-- 首页 / 我的 / 搜索 / 资料库 / 社交这**五个底栏页本身没有任何 handler**；
-- 更新弹窗（`UpdateScreen`，在 MainActivity 最外层）、录制历史（`RecorderHistoryScreen`）也是整页覆盖但没有挂 handler。
+```kotlin
+val rest = cleanBase.filterNot { norm(it.title) in insTitles }
+```
 
-于是在这些界面按返回，Compose 的 `OnBackPressedDispatcher` 里没有 enabled callback，**系统默认直接 finish Activity → 退出应用**，而不是退回上一个界面。
+改成了只保留 `cleanBase`，然后 `ins + cleanBase`。这一步是对的：**不能再按标题删任何原本歌曲**。但漏了一件事——旧代码那句 `filterNot` 恰好也把 `cleanBase` 里**同一首插入歌自身**删掉了（它和 `ins` 同名），误打误撞避免了重复。
+
+链条是这样的：
+
+1. 点插入歌曲播放 → `playSongs()` 把整份队列写进 `queueSongs` 和 `snapshots`；
+2. 点该歌的专辑名 / 歌手名 → 因为 `source = SRC_INSERT`（不是 `SRC_NETEASE`），走 `Screen.Album` / `Screen.Artist` **本地按名字分组页**；
+3. `songsForGroup()` 先查 `vm.songs`，查不到就走 `pool = queueSongs.values + nmKnown.values + snapshots.values + downloads…` —— **第 1 步写进去的那首插入歌就在 pool 里**，且 `artist`/`album` 严格相等必然命中；
+4. `InsertLib.mergeByName(artist, album, pool…)` 里 `ins`（索引给出）与 `cleanBase`（pool 去重后）**都含同一个 `ins_xxx` ssid**；
+5. `ins + cleanBase` → 同一个 ssid 出现两遍；
+6. `AppleAlbumBody` / `AppleArtistBody` 的 `LazyColumn` 用 `key = { s.ssid }` → Compose 抛 `IllegalArgumentException: Key "ins_xxx" was already used` → **闪退**。
+
+网易云详情页的 `merge` 同理：缓存快照或翻页残留里混入 `ins_` 条目时也会拼重复。
 
 ## 改法
 
-在 `MainActivity.setContent` 里挂两层返回处理，利用 `OnBackPressedDispatcher` 的 **LIFO（后注册先响应）**：
+**① 数据源：拼接后整体去重，且一首原本歌曲都不删**
 
-| 层 | 位置 | enabled | 作用 |
-|---|---|---|---|
-| **A 高优先级** | `MainScreen(vm)` **之后**注册 | 仅 `vm.hasBareOverlay` | 只处理没有自带 handler 的裸覆盖层：更新弹窗、录制历史 |
-| **B 兜底（最低）** | `MainScreen(vm)` **之前**注册 | 恒 `true` | 调 `vm.onSystemBack()` 逐层「界面返回」；返回 `false` 才 `finish()` |
+`mergeByName` 与 `merge` 的最后一行改为对**拼接结果**再跑一次 `dedupPageSongs`：
 
-因为 B 注册最早 → 优先级最低，`MainScreen` 的四个专用 handler、以及所有 `GoSheet` / `PlayerCardSheet` / `WebViewUi` / `RecorderScreen` / `PlayerMoreSheet` / 全量列表页自带的 handler 都注册得更晚、优先响应。**既有返回行为一行未改**：播放器内页→封面→收起、详情页栈、歌手「查看所有」全量列表、WebView 页内 `goBack`、MV 关闭、输入法收起（IME 在 window 层先消费返回，不会被抢）。
+```kotlin
+return dedupPageSongs(ins + cleanBase)
+// / dedupPageSongs(rest.take(at) + ins + rest.drop(at))
+```
 
-A 之所以要单独一层且注册最晚：更新弹窗 / 录制历史盖在播放器上时，若只靠 B，会被 MainScreen 的播放器 handler 抢走，变成「按返回先收起播放器而不是关弹窗」。A 只在裸覆盖层打开时 enabled，不会抢 GoSheet 等自带 handler 的弹层。
+`dedupPageSongs` 在 26.12.47 已改成：插入曲库条目按「标题+歌手」去重（索引列多遍仍合并），**网易云曲目只按 id 去接口重复对象、全部保留**。所以这一步只消掉「同一首插入歌自身」的重复，不会碰任何原本歌曲，26.12.47 的修复语义完整保留。
 
-`vm.onSystemBack()` 的逐层顺序（**一次只退一层**）：
+**② UI：列表 key 加位置下标兜底**
 
-1. 裸覆盖层（更新弹窗 → `closeUpdate()` 一并清进度 / 录制历史）
-2. 播放器（内页 → 封面 → 收起）
-3. 二级页面栈 / 歌手页「查看所有」全量视图（复用 `popPage()`）
-4. 非首页底部 Tab（我的 / 搜索 / 资料库 / 社交）→ `chooseTab3(TAB3_HOME)` 回首页
-5. **第一界面**（首页且以上皆空）→ 返回 `false` → `finish()` 退出应用
+`ApplePages.kt` 六处列表（专辑页歌曲、歌手页热门歌曲、专辑横排、相似歌手横排、「查看所有歌曲」全量列表、「查看所有专辑」两列网格）的 key 全部带上 `itemsIndexed` 的位置下标，与 26.12.45 修搜索页时做法一致。今后即使有别的地方再拼出重复 ssid，Compose 也不会崩页。顺手删掉改后不再使用的 `items` import。
 
-「第一界面」= `tab3 == TAB3_HOME` 且无播放器、无栈、无全量视图、无覆盖层。首页内部的 NavRail 五个分类（`tab`）视为同一界面的分段，不算独立一层，因此在首页任意分类按返回都是退出，符合「第一界面系统返回即为退出」。
+本地专辑/歌手页与网易云专辑/歌手页共用这两套 Body，`NmUi.kt` 的歌单列表原本就带位置下标，因此跳转链路全覆盖。
 
-## 等效验证（12 组状态机）
+## 等效验证
 
-| 场景 | 返回序列 |
-|---|---|
-| ① 第一界面（首页） | 按 1 次 → `finish()` 退出 ✅ |
-| ②③④⑤ 搜索 / 我的 / 资料库 / 社交 Tab | 第 1 次回首页，第 2 次退出 ✅ |
-| ⑥ 搜索 Tab + 2 层详情页栈 | pop → pop → 回首页 → 退出 ✅ |
-| ⑦ 搜索 Tab + 播放器歌词页 | 内页→封面 → 收起 → 回首页 → 退出 ✅ |
-| ⑧ 更新弹窗盖在播放器上 | **先关弹窗**（不误伤播放器）→ 内页→封面 → 收起 → 退出 ✅ |
-| ⑨ 录制历史盖在播放器上 | 先关录制历史 → 收起播放器 → 退出 ✅ |
-| ⑩ GoSheet 设置弹层 + 我的 Tab | 先关弹层（自带 handler 优先）→ 回首页 → 退出 ✅ |
-| ⑪ WebView 页内可回退 2 页 | `goBack` ×2 → 回首页 → 退出 ✅ |
-| ⑫ 歌手全量列表 + 详情页 | 全量→概览 → pop → 退出 ✅ |
+数据：pool = 2 首**已播放过的插入歌** + 11 首网易云原曲（含 2 首同名不同 id 的「前奏」、1 首与插入歌同名不同歌手的「因为爱情 / 王菲」、1 首同名 Live 版）；索引给出 2 首本专辑插入歌 + 1 首别专辑插入歌。
 
-静态检查：`B(兜底) < MainScreen < A(裸覆盖层)` 的注册顺序成立；`finish()` 只在 `onSystemBack()` 返回 `false` 时调用；两个文件括号平衡与 26.12.47 完全一致。
+| 场景 | 修复前（26.12.48） | 修复后 |
+|---|---|---|
+| 本地专辑页列表 | 15 条，`ins_1` / `ins_2` 各重复 1 次 | 13 条，**零重复** ✅ |
+| `LazyColumn` key | `Key "ins_1" was already used` → **闪退** | OK ✅ |
+| 网易云专辑页 `merge` | 同样重复 → 闪退 | 零重复 ✅ |
+| 网易云原本歌曲 | — | **11 / 11 全在** ✅ |
+| 同名不同 id 的「前奏」 | — | 2 首都在 ✅ |
+| 与插入歌同名不同歌手 / 不同版本 | — | 都在 ✅ |
+| 插入歌位置 | — | 专辑页第 1、2 首 ✅ |
+| 歌手页 | — | 25 首原本歌曲全在，插入歌仍第 **21、22** 首 ✅ |
+| 索引内同一首列多遍 | — | 仍合并成 1 首 ✅ |
+| 3 条完全相同 ssid | 旧 key 闪退 | 新位置 key OK ✅ |
+
+静态检查：两个改动文件的括号平衡与 26.12.48 完全一致；`ApplePages.kt` 已无 `items(` 调用。
 
 ## 说明
 
-- 从非首页 Tab 返回一律**先回首页**，再按一次才退出；这是「界面返回」的层级，不是双击退出确认。
-- 弹层自身的返回语义（如「更多」菜单子页先退、WebView 页内回退）完全保留，因为它们的 handler 优先级更高。
-- 输入法弹出时系统返回仍先收起键盘（IME 在 window 层消费），26.12.15 修的平板输入法闪退不受影响。
-- 沙盒直连该域仍 403，**未做实机手势/画面验收**，以 CI 编译＋签名校验为准。建议实机走一遍：我的页按返回 → 应回首页；首页按返回 → 退出；打开更新弹窗时按返回 → 只关弹窗。
-- 26.12.47 及更早改动全部保留。
+- 从「我的 / 搜索」等入口点插入歌的**封面**时走的是 `openNmSongAlbum()` 的 `SRC_INSERT` 分支（直接进 `Screen.NmSongs` 详情页），那条链路本就走 `filterNot { isInsert }` 的缓存快照，不受本次重复影响；本次修的是**点专辑名 / 歌手名**进的本地分组页，以及 `merge` 拼接残留的通用风险。
+- 位置 key 会让列表插入/重排时少一点动画，与 26.12.45 搜索页的取舍一致。
+- 沙盒直连该域仍 403，**未做实机手势/画面验收**，以 CI 编译＋签名校验为准。建议实机走一遍：播一首插入歌 → 点专辑名 → 应正常进专辑页且不闪退；再点歌手名 → 正常进歌手页。
+- 26.12.48 及更早改动全部保留。

@@ -1089,7 +1089,14 @@ try {
         val cleanBase = dedupPageSongs(base)
         // 26.12.47：不再因「与插入歌同名」删掉本地专辑/歌手页的原有曲目。
         // 插入歌是额外加入的，原本的歌一首都不能少。
-        return ins + cleanBase
+        // 26.12.49：**拼接后必须再整体去重一次**。播放过的插入歌会进
+        // queueSongs / snapshots，songsForGroup 的 pool 里就有同一条
+        // ins_ 记录；上面 ins 又给了一次 → 同一个 ssid 出现两遍，
+        // 详情页 LazyColumn 用 ssid 作 key 会直接抛「Key 已使用」闪退。
+        // dedupPageSongs 只对插入曲库条目按「标题+歌手」去重、网易云
+        // 曲目只按 id 去重复对象，因此这里既消掉自身重复，又一首原本
+        // 歌曲都不删（26.12.47 语义完整保留）。
+        return dedupPageSongs(ins + cleanBase)
 } catch (e: Throwable) { Robustness.log("InsertLib.mergeByName", e); throw e }
     }
 
@@ -1125,7 +1132,9 @@ try {
         // 真正的重复对象已在 dedupPageSongs 里按 id 去掉。
         val rest = cleanBase
         val at = if (kind == "artist") minOf(ARTIST_INSERT_AFTER, rest.size) else 0
-        return rest.take(at) + ins + rest.drop(at)
+        // 26.12.49：同 mergeByName —— 拼接后再整体去重，避免缓存快照 /
+        // 翻页残留里混入的 ins_ 条目与 ins 本身同 ssid 造成列表 key 重复闪退。
+        return dedupPageSongs(rest.take(at) + ins + rest.drop(at))
 } catch (e: Throwable) { Robustness.log("InsertLib.merge", e); throw e }
     }
 

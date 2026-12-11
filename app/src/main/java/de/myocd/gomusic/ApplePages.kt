@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -297,7 +296,9 @@ private fun AppleAlbumBody(
                     Spacer(Modifier.height(12.dp))
                 }
             }
-            itemsIndexed(songs, key = { _, s -> s.ssid }) { i, song ->
+            // 26.12.49：key 带位置，任何来源的重复 ssid 都不会让 Compose 抛
+            // 「Key 已使用」（插入歌自身重复的根因已在 InsertLib 修掉，这里是兜底）
+            itemsIndexed(songs, key = { i, s -> "$i#${s.ssid}" }) { i, song ->
                 AppleNumberedSong(vm, i + 1, song, songs)
             }
             item {
@@ -451,7 +452,7 @@ private fun AppleArtistBody(
                 // Top Songs：概览只放 20 首；入口放在这一区**下方**
                 if (songs.isNotEmpty()) {
                     item { AppleSectionTitle("热门歌曲") }
-                    itemsIndexed(songs.take(20), key = { _, s -> "top${s.ssid}" }) { i, song ->
+                    itemsIndexed(songs.take(20), key = { i, s -> "top$i#${s.ssid}" }) { i, song ->
                         AppleNumberedSong(vm, i + 1, song, songs)
                     }
                     // 26.12.17：文案不再带数字。26.12.16 修的是「第一页正好
@@ -476,7 +477,8 @@ private fun AppleArtistBody(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            items(albums.take(10), key = { "ea${it.nmId}${it.title}" }) { g ->
+                            itemsIndexed(albums.take(10),
+                                key = { i, g -> "ea$i#${g.nmId}#${g.title}" }) { _, g ->
                                 Column(Modifier.width(150.dp).clickable { onAlbum(g) }) {
                                     Cover(g.cover, Modifier.fillMaxWidth().aspectRatio(1f), 10.dp, hd = true)
                                     Spacer(Modifier.height(6.dp))
@@ -512,7 +514,8 @@ private fun AppleArtistBody(
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            items(vm.artistSimilar, key = { "sim${it.id}" }) { b ->
+                            itemsIndexed(vm.artistSimilar,
+                                key = { i, b -> "sim$i#${b.id}" }) { _, b ->
                                 Column(
                                     Modifier.width(84.dp).clickable { onSimilar(b) },
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -601,12 +604,12 @@ private fun ArtistFullListPager(
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             if (mode == 1) {
-                itemsIndexed(songs, key = { _, x -> "all${x.ssid}" }) { i, song ->
+                itemsIndexed(songs, key = { i, x -> "all$i#${x.ssid}" }) { i, song ->
                     AppleNumberedSong(vm, i + 1, song, songs)
                 }
             } else {
-                items(albums.chunked(2),
-                    key = { r -> r.joinToString { "${it.nmId}${it.title}" } }) { row ->
+                itemsIndexed(albums.chunked(2),
+                    key = { i, r -> "ar$i#" + r.joinToString { "${it.nmId}${it.title}" } }) { _, row ->
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

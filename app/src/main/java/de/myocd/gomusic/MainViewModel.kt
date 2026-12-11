@@ -2186,7 +2186,8 @@ try {
             val l = InsertLib.dedupPageSongs(bundle.first)
             keepNetease(l)
             // 26.12.18：albumId / artistId 命中的插入歌曲接在详情页最前面
-            // 26.12.43：专辑页第一首、歌手页第 21 首；同名曲目只留一条
+            // 26.12.43：专辑页第一首、歌手页第 21 首
+            // 26.12.47：原本歌曲一首不删，重复只按 id 去（见 InsertLib）
             nmPageSongs = InsertLib.merge(kind, id, l, groupNameHint(g, kind))
             nmPageSongOffset = NM_PAGE_SIZE
             nmPageSongsHasMore = kind == "artist" && l.size >= NM_PAGE_SIZE
@@ -2236,8 +2237,8 @@ try {
                     keepNetease(add)
                     val seen = nmPageSongs.map { it.ssid }.toHashSet()
                     val real = add.filter { it.ssid !in seen }
-                    // 26.12.43：下一页里与插入歌 / 已有歌同名同歌手的也要去掉，
-                    // 翻页后不再出现「同一首歌多遍」；插入歌位置保持第 21 首
+                    // 26.12.47：翻页只按 id 去掉接口重复对象，同名不同 id
+                    // 的曲目全部保留；插入歌位置保持专辑第 1 / 歌手第 21 首
                     nmPageSongs = InsertLib.dedupPageSongs(nmPageSongs + real)
                     nmPageSongOffset = off + NM_PAGE_SIZE
                     nmPageSongsHasMore = real.isNotEmpty()

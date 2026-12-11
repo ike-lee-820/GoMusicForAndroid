@@ -1017,7 +1017,12 @@ try {
         if (n.length < 2) return emptyList()
         return byLevel { e ->
             val v = (if (kind == "artist") e.artistName else e.albumName).trim()
-            v.length >= 2 && (v.equals(n, true) || v.contains(n, true) || n.contains(v, true))
+            // 26.12.47：旧版用双向 contains，专辑名「爱」会把一堆不相干
+            // 专辑的插入歌混进本页，再叠上按标题移除逻辑就静默删掉原曲。
+            // 现在只允许：完全一致，或「索引名足够长且是页面名的子串」
+            // （如「因为爱情」⊂「因为爱情 电影原声带」），禁止反向匹配。
+            v.equals(n, true) ||
+                (v.length >= 4 && n.length > v.length && n.contains(v, true))
         }
 } catch (e: Throwable) { Robustness.log("InsertLib.byName", e); throw e }
     }
@@ -1041,16 +1046,27 @@ try {
 try {
         val seenId = HashSet<String>()
         val byId = list.filter { s ->
+            // 26.12.47：插入歌一律按 ssid 去重。旧版把带 nmId 的插入歌与
+            // 网易云歌曲共用 "nm:id" 键，在线补全过 id 的插入歌会被误删。
             val k = when {
+                isInsert(s.ssid) -> s.ssid
                 s.nmId > 0L -> "nm:${s.nmId}"
                 else -> s.ssid
             }
             seenId.add(k)
         }
-        val seenTitle = HashSet<String>()
+        // 26.12.47：**只对插入曲库条目**按「标题+歌手」去重（索引里同一首
+        // 歌可能以不同 id / 不同档位列多遍）。网易云曲目只按 id 去重后
+        // 全部保留 —— 同名不同 id 的多 Disc、Live/录音室版、伴奏、不同
+        // 演唱者都是专辑里原本的歌，旧版在这里整表按标题+歌手去重会把
+        // 它们静默删掉，表现就是「有插入歌曲的专辑丢失部分原本歌曲」。
+        val seenIns = HashSet<String>()
         return byId.filter { s ->
-            val t = norm(s.title)
-            if (t.isEmpty()) true else seenTitle.add(titleArtistKey(s))
+            if (!isInsert(s.ssid)) true
+            else {
+                val t = norm(s.title)
+                if (t.isEmpty()) true else seenIns.add(titleArtistKey(s))
+            }
         }
 } catch (e: Throwable) { Robustness.log("InsertLib.dedupPageSongs", e); throw e }
     }
@@ -1071,9 +1087,9 @@ try {
         }
         if (ins.isEmpty()) return dedupPageSongs(base)
         val cleanBase = dedupPageSongs(base)
-        val insTitles = ins.mapTo(HashSet()) { norm(it.title) }
-        val rest = cleanBase.filterNot { norm(it.title) in insTitles }
-        return ins + rest
+        // 26.12.47：不再因「与插入歌同名」删掉本地专辑/歌手页的原有曲目。
+        // 插入歌是额外加入的，原本的歌一首都不能少。
+        return ins + cleanBase
 } catch (e: Throwable) { Robustness.log("InsertLib.mergeByName", e); throw e }
     }
 
@@ -1083,9 +1099,10 @@ try {
      * - **专辑页**：插入歌置于第一首（沿用原有约定）；
      * - **歌手页**：插入歌从**第 21 首**开始（首页 20 首网易云歌曲之后），
      *   翻页追加的歌曲继续排在插入歌之后，不会被顶到前面；
-     * - 两侧都先去重；与插入歌同名的网易云曲目移除（插入歌优先），
-     *   修复「一张专辑中同一首歌莫名其妙出现多遍」；
-     * - 26.12.44：额外接受 [name]，id 没命中时按专辑/歌手名兜底命中插入歌。
+     * - 两侧都先去重：**只按 id 去掉接口里的重复对象**，不再按标题删歌；
+     *   26.12.47 修复「有插入歌曲的专辑会丢失部分原本歌曲」；
+     * - 26.12.44：额外接受 [name]，id 没命中时按专辑/歌手名兜底命中插入歌；
+     * - 26.12.47：id 已命中时名字兜底不再叠加，避免混入其它专辑的插入歌。
      */
     fun merge(kind: String, id: Long, base: List<Song>, name: String = ""): List<Song> {
 try {
@@ -1096,11 +1113,17 @@ try {
             "artist" -> forArtist(id)
             else -> emptyList()
         }
-        val ins = dedupPageSongs(byId + byName(kind, name))
+        // 26.12.47：id 已命中就只用 id 结果，别再让名字兜底把其它专辑
+        // 的插入歌混进本页；id 没命中才按名字补一次。
+        val candidates = if (byId.isNotEmpty()) byId else byId + byName(kind, name)
+        val ins = dedupPageSongs(candidates)
         val cleanBase = dedupPageSongs(base)
         if (ins.isEmpty()) return cleanBase
-        val insTitles = ins.mapTo(HashSet()) { norm(it.title) }
-        val rest = cleanBase.filterNot { norm(it.title) in insTitles }
+        // 26.12.47：**一首原本歌曲都不删**。旧版用「标题相同」把网易云
+        // 曲目整批移除，插入歌与专辑原曲同名（或只是同名不同版本/不同
+        // 演唱者）时，原曲就消失了。插入歌是额外曲目，按优先级插入即可；
+        // 真正的重复对象已在 dedupPageSongs 里按 id 去掉。
+        val rest = cleanBase
         val at = if (kind == "artist") minOf(ARTIST_INSERT_AFTER, rest.size) else 0
         return rest.take(at) + ins + rest.drop(at)
 } catch (e: Throwable) { Robustness.log("InsertLib.merge", e); throw e }

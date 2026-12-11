@@ -21,6 +21,8 @@ import pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = "app/src/main/java/de/myocd/gomusic"
 BASE = "backup-26.12.45"
+# 容器 / CI 里仓库属主可能不同，显式声明安全目录，脚本在任何环境都能直接跑
+GIT = ['git', '-c', f'safe.directory={ROOT}']
 
 
 def clean(line: str) -> str:
@@ -59,12 +61,12 @@ def balance(text: str):
 
 def git_show(path: str) -> str:
     return subprocess.check_output(
-        ['git', 'show', f'{BASE}:{path}'], cwd=ROOT, text=True)
+        GIT + ['show', f'{BASE}:{path}'], cwd=ROOT, text=True)
 
 
 def main():
     files = subprocess.check_output(
-        ['git', 'ls-tree', '-r', '--name-only', BASE, SRC],
+        GIT + ['ls-tree', '-r', '--name-only', BASE, SRC],
         cwd=ROOT, text=True).splitlines()
     total_added = 0
     checked = 0

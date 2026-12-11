@@ -2040,6 +2040,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         return out
     }
 
+    /** 26.12.44：详情页合并插入歌时的名字兜底（id 对不上也能命中） */
+    private fun groupNameHint(g: Group, kind: String): String =
+        if (kind == "artist") g.artist.ifBlank { g.title }
+        else g.album.ifBlank { g.title }
+
     /** 打开网易云专辑 / 歌手的歌曲列表 */
     fun openNmGroup(g: Group) = openNmGroup(g, push = true)
 
@@ -2098,7 +2103,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             // 按 level 接到前面；缓存本身不混入 ins_ 条目，翻页 offset 不受影响。
             // 26.12.43：旧快照若已混入 ins_，先滤掉再合并，避免二次插入重复。
             nmPageSongs = InsertLib.merge(
-                kind, id, hit.songs.filterNot { InsertLib.isInsert(it.ssid) })
+                kind, id, hit.songs.filterNot { InsertLib.isInsert(it.ssid) },
+                groupNameHint(g, kind))
             nmPageAlbums = hit.albums
             nmPageLoading = false
             nmPageAlbumsLoading = false
@@ -2164,7 +2170,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             keepNetease(l)
             // 26.12.18：albumId / artistId 命中的插入歌曲接在详情页最前面
             // 26.12.43：专辑页第一首、歌手页第 21 首；同名曲目只留一条
-            nmPageSongs = InsertLib.merge(kind, id, l)
+            nmPageSongs = InsertLib.merge(kind, id, l, groupNameHint(g, kind))
             nmPageSongOffset = NM_PAGE_SIZE
             nmPageSongsHasMore = kind == "artist" && l.size >= NM_PAGE_SIZE
             nmPageLoading = false
@@ -4012,27 +4018,106 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         searchLocalCount = 0
     }
 
-    /** type=10 / 100 返回空时，用已经拿到的歌曲在本地聚合，零额外请求 */
+    /**
+     * 26.12.44：type=10 / 100 返回空时，用已经拿到的歌曲在本地聚合。
+     *
+     * 以前用**原始字符串**当 key，插入歌的专辑/歌手名与网易云返回的
+     * 只要差一个空格/大小写，就会造出两个同名 Group：一个带 nmId（点开
+     * 有插入歌），一个 nmId=0（点开没有）。现在统一按归一化名字聚合，
+     * 缺 id 的用插入索引里同名 albumId/artistId 补上。
+     */
+    private fun normGroupName(s: String): String = s.trim().lowercase()
+
     private fun groupsFromSongs(list: List<Song>): Pair<List<Group>, List<Group>> {
         val al = LinkedHashMap<String, Group>()
         val ar = LinkedHashMap<String, Group>()
         list.forEach { s ->
-            if (s.album.isNotBlank() && !al.containsKey(s.album)) {
-                al[s.album] = Group(
-                    title = s.album, subtitle = s.artist, cover = s.coverUrl,
-                    songs = emptyList(), album = s.album, source = s.source,
-                    nmId = s.nmAlbumId, nmKind = "album",
-                )
+            val albumName = s.album.trim()
+            val artistName = s.artist.trim()
+            if (albumName.isNotEmpty()) {
+                val key = normGroupName(albumName)
+                val exist = al[key]
+                val id = s.nmAlbumId.takeIf { it > 0 }
+                    ?: exist?.nmId?.takeIf { it > 0 }
+                    ?: InsertLib.albumIdByName(albumName)
+                if (exist == null) {
+                    al[key] = Group(
+                        title = albumName, subtitle = s.artist, cover = s.coverUrl,
+                        songs = emptyList(), album = albumName, source = s.source,
+                        nmId = id, nmKind = "album",
+                    )
+                } else {
+                    al[key] = exist.copy(
+                        cover = exist.cover?.takeIf { it.isNotBlank() } ?: s.coverUrl,
+                        subtitle = exist.subtitle.ifBlank { s.artist },
+                        album = exist.album.ifBlank { albumName },
+                        nmId = exist.nmId.takeIf { it > 0 } ?: id,
+                        source = if (exist.nmId > 0 || id > 0) SRC_NETEASE else exist.source,
+                    )
+                }
             }
-            if (s.artist.isNotBlank() && !ar.containsKey(s.artist)) {
-                ar[s.artist] = Group(
-                    title = s.artist, subtitle = "", cover = s.coverUrl,
-                    songs = emptyList(), artist = s.artist, source = s.source,
-                    nmId = s.nmArtistId, nmKind = "artist",
-                )
+            if (artistName.isNotEmpty()) {
+                val key = normGroupName(artistName)
+                val exist = ar[key]
+                val id = s.nmArtistId.takeIf { it > 0 }
+                    ?: exist?.nmId?.takeIf { it > 0 }
+                    ?: InsertLib.artistIdByName(artistName)
+                if (exist == null) {
+                    ar[key] = Group(
+                        title = artistName, subtitle = "", cover = s.coverUrl,
+                        songs = emptyList(), artist = artistName, source = s.source,
+                        nmId = id, nmKind = "artist",
+                    )
+                } else {
+                    ar[key] = exist.copy(
+                        cover = exist.cover?.takeIf { it.isNotBlank() } ?: s.coverUrl,
+                        artist = exist.artist.ifBlank { artistName },
+                        nmId = exist.nmId.takeIf { it > 0 } ?: id,
+                        source = if (exist.nmId > 0 || id > 0) SRC_NETEASE else exist.source,
+                    )
+                }
             }
         }
         return al.values.toList().take(10) to ar.values.toList().take(10)
+    }
+
+    /**
+     * 26.12.44：搜索结果里的专辑/歌手按归一化名字合并成**一个**。
+     * 优先保留真实网易云 id（点开走详情页并按 albumId/artistId 插入歌），
+     * 其次任意 nmId>0；封面/副标题取两边较全的一份。没有 id 的用插入
+     * 索引里同名专辑/歌手补 id，保证点开后也有插入歌曲。
+     */
+    private fun mergeSearchGroups(list: List<Group>): List<Group> {
+        if (list.size <= 1) return list.map { fillGroupId(it) }
+        val out = LinkedHashMap<String, Group>()
+        for (g in list) {
+            val key = normGroupName(g.title)
+            if (key.isEmpty()) continue
+            val old = out[key]
+            if (old == null) { out[key] = g; continue }
+            fun score(x: Group): Int =
+                (if (x.source == SRC_NETEASE && x.nmId > 0) 4 else 0) +
+                    (if (x.nmId > 0) 2 else 0) +
+                    (if (!x.cover.isNullOrBlank()) 1 else 0)
+            val best = if (score(g) > score(old)) g else old
+            val other = if (best === g) old else g
+            out[key] = best.copy(
+                cover = best.cover?.takeIf { it.isNotBlank() } ?: other.cover,
+                subtitle = best.subtitle.ifBlank { other.subtitle },
+                album = best.album.ifBlank { other.album },
+                artist = best.artist.ifBlank { other.artist },
+                nmId = best.nmId.takeIf { it > 0 } ?: other.nmId,
+                source = if (best.nmId > 0 || other.nmId > 0) SRC_NETEASE else best.source,
+            )
+        }
+        return out.values.map { fillGroupId(it) }
+    }
+
+    private fun fillGroupId(g: Group): Group {
+        if (g.nmId > 0 || g.title.isBlank()) return g
+        val id = if (g.nmKind == "artist") InsertLib.artistIdByName(g.title)
+        else InsertLib.albumIdByName(g.title)
+        return if (id > 0) g.copy(nmId = id, source = SRC_NETEASE) else g
     }
 
     /** 本机曲库匹配：直接遍历列表，不再走 derivedStateOf 的 associateBy 建全量 Map */
@@ -4098,7 +4183,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 (it.ssid.startsWith("nm_") || it.ssid in curIds) &&
                     !it.ssid.startsWith(INSERT_PREFIX)
             }
-            aggregate = e.agg.copy(songs = (freshLocal + keepOnline).distinctBy { it.ssid })
+            aggregate = e.agg.copy(
+                songs = (freshLocal + keepOnline).distinctBy { it.ssid },
+                albums = mergeSearchGroups(e.agg.albums),
+                artists = mergeSearchGroups(e.agg.artists),
+            )
             searchLocalCount = freshLocal.size
             searchBusy = false; searchHint = ""
             // 26.11.94：即便命中缓存，歌单为空时仍单独补一次 cloudsearch 歌单，
@@ -4182,7 +4271,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     }
                     // 26.12.15：保住已经回来的歌单结果
                     aggregate = Netease.Aggregate(
-                        newSongs, newAlbums, newArtists, cur.playlists)
+                        newSongs,
+                        mergeSearchGroups(newAlbums),
+                        mergeSearchGroups(newArtists),
+                        cur.playlists)
                     if (firstRound) {
                         // 首轮已到：清掉慢提示，并把先到的歌单状态补上
                         searchHint = ""
@@ -4273,13 +4365,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 else artistCovers[g.title]?.cover?.let { g.copy(cover = it) } ?: g
             }
             // 26.12.15：补封面时同样要保住歌单结果
-            aggregate = Netease.Aggregate(songs, albums, artists, cur.playlists)
+            aggregate = Netease.Aggregate(
+                songs, mergeSearchGroups(albums), mergeSearchGroups(artists),
+                cur.playlists)
             putAggregateCache(k, aggregate!!)
         }
     }
 
+    /** 26.12.44：专辑/歌手按归一化名字去重，同名不同 id 不再叠出两张卡 */
     private fun groupKey(g: Group): String =
-        if (g.nmId > 0) "nm${g.nmId}" else "loc${g.title}"
+        if (g.nmKind == "album" || g.nmKind == "artist") "name:" + normGroupName(g.title)
+        else if (g.nmId > 0) "nm${g.nmId}" else "loc${g.title}"
 
     /**
      * 26.11.65：聚合搜索页触底翻页。
@@ -4348,13 +4444,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                     10 -> {
                         val seen = now.albums.map { groupKey(it) }.toHashSet()
                         val real = page.albums.filter { groupKey(it) !in seen }
-                        aggregate = now.copy(albums = now.albums + real)
+                        aggregate = now.copy(albums = mergeSearchGroups(now.albums + real))
                         searchHasMoreAlbums = page.size >= NM_PAGE_SIZE && real.isNotEmpty()
                     }
                     100 -> {
                         val seen = now.artists.map { groupKey(it) }.toHashSet()
                         val real = page.artists.filter { groupKey(it) !in seen }
-                        aggregate = now.copy(artists = now.artists + real)
+                        aggregate = now.copy(artists = mergeSearchGroups(now.artists + real))
                         searchHasMoreArtists = page.size >= NM_PAGE_SIZE && real.isNotEmpty()
                     }
                     else -> {

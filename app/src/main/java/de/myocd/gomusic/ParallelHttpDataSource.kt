@@ -26,25 +26,26 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 26.12.43：音频直链的**多连接并发分段读取**。
+ * 26.12.44：修复「没有缓存完毕就不能播放」。
  *
- * 取地址接口早就有并发（OkHttp Dispatcher），但音频流本身一直走
- * `DefaultHttpDataSource` 的**单条 HTTP 连接顺序读** —— 服务端/CDN 对单连接
- * 限速时，地址拿到了、缓冲却慢慢爬，就是「加载很慢」。提高 API 的线程数
- * 对这条流一点用都没有。
+ * 26.12.43 的 `read()` 等的是**整段 2 MiB** 的 latch，播放器第一批数据
+ * 必须等第一段整段下完才拿得到；再叠上同步探测请求的长超时（8s connect /
+ * 25s read），起播就被硬生生拖成「缓存跑完才出声」。
  *
- * 这里在 DataSource 层把一首歌切成 2MiB 一段，用 N 条独立连接同时拉
- * （`Range: bytes=start-end`），按绝对位置写进临时文件；播放器的 read
- * 仍按顺序消费，哪段没到就只等那一段，不阻塞整条流。
+ * 现在把等待单位细化到 **64 KiB 片**：HTTP 请求仍按 2 MiB 段并发，但
+ * worker 每写满一片就立刻放行，播放器的 read 只等当前位置所在的那一片。
+ * 起播最多等 64 KiB，不等整段、更不等整首；段乱序完成也不影响字节顺序。
  *
- * 降级是硬要求，任何一步不对都回到原来的单连接 `DefaultHttpDataSource`：
+ * 降级仍是硬要求，任何一步不对都回到原单连接 `DefaultHttpDataSource`：
  *  - 非 http/https、seek（position != 0 / 指定了 length）、线程数 < 2；
- *  - 探测请求不是 206、拿不到 Content-Range、文件太小；
- *  - 某段重试后仍失败 → 从当前位置开一条带 Range 的单连接续读，
- *    已播出的字节不会错位，也不会中断播放。
+ *  - 探测请求不是 206 / 拿不到 Content-Range / 探测超时 / 文件太小；
+ *  - 某片失败或等待超时 → 从当前绝对位置开一条带 Range 的单连接续读，
+ *    已播出的字节严格衔接，播放不中断。
  */
 class ParallelHttpDataSource(
     private val baseFactory: DefaultHttpDataSource.Factory,
@@ -66,10 +67,18 @@ class ParallelHttpDataSource(
     companion object {
         /** 小于这个体积不值得开多条连接（探测的 1 RTT 比省下的时间还多） */
         private const val MIN_PARALLEL_BYTES = 512L * 1024L
+        /** HTTP Range 请求单位；段边界与片边界严格对齐 */
         private const val CHUNK = 2L * 1024L * 1024L
+        /** 26.12.44：播放器 read 的等待单位，起播只等 64 KiB */
+        private const val SLICE = 64L * 1024L
         private const val MAX_SEGMENTS = 512
-        private const val SEG_WAIT_MS = 20_000L
+        private const val SLICE_WAIT_MS = 12_000L
         private const val BUF_SIZE = 64 * 1024
+
+        /** 0=未到 / 1=已就绪 / 2=失败（失败要让 read 立刻降级，不能干等） */
+        private const val PENDING = 0
+        private const val READY = 1
+        private const val FAILED = 2
 
         /** 设置里可选的连接数；默认 6，弱网/单连接限速明显时可调到 8/12 */
         val THREAD_CHOICES = listOf(4, 6, 8, 12)
@@ -90,11 +99,20 @@ class ParallelHttpDataSource(
                 .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
                 .build()
         }
-    }
 
-    private class Seg {
-        val done = CountDownLatch(1)
-        @Volatile var ok = false
+        /**
+         * 26.12.44：探测专用短超时客户端。
+         * 探测是同步跑在播放器加载线程上的，用数据流的 25s read 会让起播
+         * 白等一整个 RTT；探测慢/拿不到 206 就立刻退回单连接，绝不拖起播。
+         */
+        private val probeClient: OkHttpClient by lazy {
+            client.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
     }
 
     private val listeners = CopyOnWriteArrayList<TransferListener>()
@@ -108,7 +126,10 @@ class ParallelHttpDataSource(
     private var reqHeaders: Headers = Headers.Builder().build()
     private var total = 0L
     private var position = 0L
-    private var segments: Array<Seg> = emptyArray()
+    private var segmentCount = 0
+    /** 每片一个 latch；read 只等当前片，不等整段 */
+    private var sliceLatches: Array<CountDownLatch> = emptyArray()
+    private var sliceState = AtomicIntegerArray(0)
     private var channel: FileChannel? = null
     private var tmpFile: File? = null
     private var executor: ExecutorService? = null
@@ -141,8 +162,11 @@ class ParallelHttpDataSource(
         if (size == null || size < MIN_PARALLEL_BYTES) return openDelegate(spec)
         total = size
 
-        val count = ((size + CHUNK - 1) / CHUNK).toInt()
+        segmentCount = ((size + CHUNK - 1) / CHUNK).toInt()
             .coerceAtLeast(1).coerceAtMost(MAX_SEGMENTS)
+        val sliceTotal = ((size + SLICE - 1) / SLICE).toInt()
+        sliceLatches = Array(sliceTotal) { CountDownLatch(1) }
+        sliceState = AtomicIntegerArray(sliceTotal)
         val dir = File(cacheDir, "parallel").apply { mkdirs() }
         val f = File(dir, "p${(url.hashCode().toLong() and 0x7fffffffL)}_${System.nanoTime()}.tmp")
         val ch = try {
@@ -153,13 +177,12 @@ class ParallelHttpDataSource(
         }
         channel = ch
         tmpFile = f
-        segments = Array(count) { Seg() }
         parallel = true
-        val n = threads.coerceAtMost(count)
+        val n = threads.coerceAtMost(segmentCount)
         val ex = Executors.newFixedThreadPool(n)
         executor = ex
-        repeat(n) { ex.execute { worker(count) } }
-        NmLog.note("音频并发：${n} 线程 / ${count} 段 / ${size / 1024 / 1024}MB $url")
+        repeat(n) { ex.execute { worker(segmentCount) } }
+        NmLog.note("音频并发：${n} 线程 / ${segmentCount} 段 / ${sliceTotal} 片 / ${size / 1024 / 1024}MB $url")
         fireStart(spec)
         return size
     }
@@ -177,7 +200,7 @@ class ParallelHttpDataSource(
         val req = Request.Builder().url(u).headers(h)
             .header("Range", "bytes=0-0").get().build()
         return try {
-            client.newCall(req).execute().use { r ->
+            probeClient.newCall(req).execute().use { r ->
                 if (r.code != 206) null
                 else {
                     val cr = r.header("Content-Range") ?: return@use null
@@ -190,6 +213,24 @@ class ParallelHttpDataSource(
         }
     }
 
+    /** 标记一片就绪/失败并唤醒等待它的 read（幂等） */
+    private fun markSlice(i: Int, state: Int) {
+        if (i < 0 || i >= sliceState.length()) return
+        if (sliceState.compareAndSet(i, PENDING, state)) {
+            sliceLatches[i].countDown()
+        } else if (state == FAILED && sliceState.get(i) == READY) {
+            // 已放行的片不再回退：后续字节由单连接续读负责
+        }
+    }
+
+    /** 把 [from, to) 区间的片标记就绪（按字节绝对位置） */
+    private fun markReadyRange(from: Long, to: Long) {
+        if (to <= from) return
+        val a = (from / SLICE).toInt()
+        val b = ((to - 1) / SLICE).toInt()
+        for (i in a..b) markSlice(i, READY)
+    }
+
     private fun worker(count: Int) {
         val ch = channel ?: return
         while (!closed) {
@@ -200,6 +241,10 @@ class ParallelHttpDataSource(
             var ok = false
             for (attempt in 0..1) {
                 if (closed) break
+                // 26.12.44：每次重试都从段起点重写，避免接着上次的 pos
+                // 把同一段字节错位写到后面去
+                var pos = start
+                var markedTo = start
                 val req = Request.Builder().url(url).headers(reqHeaders)
                     .header("Range", "bytes=$start-$end").get().build()
                 val call = client.newCall(req)
@@ -210,7 +255,6 @@ class ParallelHttpDataSource(
                             val body = r.body
                             if (body != null) {
                                 val buf = ByteArray(BUF_SIZE)
-                                var pos = start
                                 body.byteStream().use { input ->
                                     while (pos <= end && !closed) {
                                         val want = minOf(buf.size.toLong(), end - pos + 1).toInt()
@@ -227,6 +271,13 @@ class ParallelHttpDataSource(
                                             }
                                             if (w < n) { pos += w; break }
                                             pos += n
+                                            // 26.12.44：写满一片就立刻放行，
+                                            // 起播不必等整段 2 MiB 下完
+                                            val boundary = (pos / SLICE) * SLICE
+                                            if (boundary > markedTo) {
+                                                markReadyRange(markedTo, boundary)
+                                                markedTo = boundary
+                                            }
                                         }
                                     }
                                 }
@@ -239,12 +290,19 @@ class ParallelHttpDataSource(
                 } finally {
                     activeCalls.remove(call)
                 }
-                if (ok) break
+                if (ok) {
+                    // 段读完：末尾不足一片的部分也放行
+                    markReadyRange(markedTo, end + 1)
+                    break
+                }
             }
-            val seg = segments[i]
-            seg.ok = ok
-            seg.done.countDown()
-            if (!ok) errorRef.compareAndSet(null, IOException("并发分段失败 bytes=$start-$end"))
+            if (!ok) {
+                // 该段剩余片全部标失败，等在这些片上的 read 立刻降级
+                val first = (start / SLICE).toInt()
+                val last = (end / SLICE).toInt()
+                for (k in first..last) markSlice(k, FAILED)
+                errorRef.compareAndSet(null, IOException("并发分段失败 bytes=$start-$end"))
+            }
         }
     }
 
@@ -257,15 +315,16 @@ class ParallelHttpDataSource(
             return readFallback(d, buffer, offset, readLength)
         }
         if (position >= total) return C.RESULT_END_OF_INPUT
-        val idx = (position / CHUNK).toInt()
-        if (idx >= segments.size) return C.RESULT_END_OF_INPUT
-        val seg = segments[idx]
-        if (!seg.done.await(SEG_WAIT_MS, TimeUnit.MILLISECONDS) || !seg.ok) {
-            if (!startFallback()) throw errorRef.get() ?: IOException("音频并发分段失败")
+        val idx = (position / SLICE).toInt()
+        if (idx >= sliceState.length()) return C.RESULT_END_OF_INPUT
+        if (!sliceLatches[idx].await(SLICE_WAIT_MS, TimeUnit.MILLISECONDS) ||
+            sliceState.get(idx) == FAILED
+        ) {
+            if (!startFallback()) throw errorRef.get() ?: IOException("音频并发分片失败")
             return readFallback(fallback!!, buffer, offset, readLength)
         }
-        val segEnd = minOf(total, (idx.toLong() + 1) * CHUNK)
-        val want = minOf(readLength.toLong(), segEnd - position, total - position)
+        val sliceEnd = minOf(total, (idx.toLong() + 1) * SLICE)
+        val want = minOf(readLength.toLong(), sliceEnd - position, total - position)
             .coerceAtLeast(1L).toInt()
         val ch = channel ?: return C.RESULT_END_OF_INPUT
         val bb = ByteBuffer.wrap(buffer, offset, want)
@@ -281,7 +340,7 @@ class ParallelHttpDataSource(
             got = 0
         }
         if (got <= 0) {
-            if (!startFallback()) throw errorRef.get() ?: IOException("音频分段读取失败")
+            if (!startFallback()) throw errorRef.get() ?: IOException("音频分片读取失败")
             return readFallback(fallback!!, buffer, offset, readLength)
         }
         position += got
@@ -300,7 +359,7 @@ class ParallelHttpDataSource(
         return n
     }
 
-    /** 某段失败：从当前绝对位置开一条带 Range 的单连接，字节顺序严格衔接 */
+    /** 某片失败：从当前绝对位置开一条带 Range 的单连接，字节顺序严格衔接 */
     private fun startFallback(): Boolean {
         if (fallback != null) return true
         val spec = dataSpec ?: return false
@@ -358,7 +417,8 @@ class ParallelHttpDataSource(
         activeCalls.clear()
         runCatching { executor?.shutdownNow() }
         executor = null
-        for (s in segments) runCatching { s.done.countDown() }
+        // 唤醒所有还在等片的 read，close 后不再有人卡在 latch 上
+        for (l in sliceLatches) runCatching { l.countDown() }
         runCatching { channel?.close() }
         channel = null
         tmpFile?.let { runCatching { it.delete() } }
@@ -372,7 +432,8 @@ class ParallelHttpDataSource(
             for (l in listeners) runCatching { l.onTransferEnd(this, spec, true) }
         }
         parallel = false
-        segments = emptyArray()
+        sliceLatches = emptyArray()
+        sliceState = AtomicIntegerArray(0)
         nextIndex.set(0)
         errorRef.set(null)
     }

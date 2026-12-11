@@ -29,8 +29,15 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object ListenSave {
 
-    /** 让播放器先起播，再开始写文件 */
-    private const val START_DELAY_MS = 3_000L
+    /**
+     * 26.12.44：让播放器先起播、PreCache（6s 让路）先补完整首，再写文件。
+     * 以前 3s 就开始，播放缓存还没整首完成时 ListenSave 会自己重新下
+     * 一遍整首 —— 既抢播放带宽，又让人觉得「歌没缓存完就播不了」。
+     */
+    private const val START_DELAY_MS = 8_000L
+    /** 等播放缓存整首产物最多 20 秒，期间不发出任何音频请求 */
+    private const val RAW_WAIT_MS = 20_000L
+    private const val RAW_POLL_MS = 500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -115,10 +122,12 @@ object ListenSave {
                 NmLog.note("边听边缓存跳过 ${song.title}：暂无可用直链")
                 return
             }
-            val raw = PlayCache.rawCacheFile(ctx, url)
-                .takeIf { it.isFile && it.length() > 0 }
-            val how = if (raw != null) "播放缓存导出" else "网络回退"
-            NmLog.note("边听边缓存：开始保存 ${song.title}（$how）")
+            val raw = waitRaw(ctx, url)
+            if (raw == null) {
+                NmLog.note("边听边缓存等待播放缓存完成：${song.title}（本轮不另下）")
+                return
+            }
+            NmLog.note("边听边缓存：开始保存 ${song.title}（播放缓存导出）")
             val rec = LocalLib.download(
                 ctx, song, want,
                 urlOverride = url,
@@ -131,6 +140,22 @@ object ListenSave {
         } finally {
             inFlight.remove(mark)
         }
+    }
+
+    /**
+     * 26.12.44：等 [PreCache] 把整首读进 SimpleCache 并导出完整 raw。
+     * 只轮询本地文件，**绝不发网络请求** —— 播放链路自己会下完这首歌，
+     * 这里再下一遍纯属抢带宽。超时就本轮跳过，下次 onQueue 再试。
+     */
+    private fun waitRaw(ctx: Context, url: String): java.io.File? {
+        val f = PlayCache.rawCacheFile(ctx, url)
+        val deadline = System.currentTimeMillis() + RAW_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            if (job?.isActive != true) return null   // 切歌 / 开关关闭
+            if (f.isFile && f.length() > 0) return f
+            Thread.sleep(RAW_POLL_MS)
+        }
+        return null
     }
 
     /** 只取已解析好的直链，绝不新发取地址请求去抢播放带宽 */

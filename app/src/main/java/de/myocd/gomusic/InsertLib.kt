@@ -944,6 +944,34 @@ object InsertLib {
     fun forArtist(id: Long): List<Song> =
         if (id <= 0L) emptyList() else byLevel { idMatches(it.artistId, id) }
 
+    /**
+     * 26.12.44：搜索聚合出来的专辑/歌手卡可能没带网易云 id（搜索接口
+     * enrichResult=false 时 al.id / ar.id 常常缺失）。用索引里同名的
+     * albumId / artistId 补上，点开才走得到网易云详情页、才能插入歌曲。
+     */
+    private fun idByName(kind: String, name: String): Long {
+        val n = name.trim()
+        if (n.length < 2) return 0L
+        val e = items.firstOrNull {
+            val v = if (kind == "artist") it.artistName else it.albumName
+            v.trim().equals(n, true)
+        } ?: return 0L
+        return (if (kind == "artist") e.artistId else e.albumId).toLongOrNull() ?: 0L
+    }
+
+    fun albumIdByName(name: String): Long = idByName("album", name)
+    fun artistIdByName(name: String): Long = idByName("artist", name)
+
+    /** 按名字命中的插入歌；id 与名字两条路的结果会在 merge 里合并去重 */
+    private fun byName(kind: String, name: String): List<Song> {
+        val n = name.trim()
+        if (n.length < 2) return emptyList()
+        return byLevel { e ->
+            val v = (if (kind == "artist") e.artistName else e.albumName).trim()
+            v.length >= 2 && (v.equals(n, true) || v.contains(n, true) || n.contains(v, true))
+        }
+    }
+
     /** 26.12.43：歌手页插入歌曲从**第 21 首**开始（首页 20 首网易云之后） */
     const val ARTIST_INSERT_AFTER = 20
 
@@ -1002,14 +1030,18 @@ object InsertLib {
      * - **歌手页**：插入歌从**第 21 首**开始（首页 20 首网易云歌曲之后），
      *   翻页追加的歌曲继续排在插入歌之后，不会被顶到前面；
      * - 两侧都先去重；与插入歌同名的网易云曲目移除（插入歌优先），
-     *   修复「一张专辑中同一首歌莫名其妙出现多遍」。
+     *   修复「一张专辑中同一首歌莫名其妙出现多遍」；
+     * - 26.12.44：额外接受 [name]，id 没命中时按专辑/歌手名兜底命中插入歌。
      */
-    fun merge(kind: String, id: Long, base: List<Song>): List<Song> {
-        val ins = when (kind) {
+    fun merge(kind: String, id: Long, base: List<Song>, name: String = ""): List<Song> {
+        // 26.12.44：id 与名字两条路都查 —— 搜索里聚合出来的卡 id 可能与
+        // 索引写的 albumId/artistId 对不上，只按 id 就会「这个页面没有插入歌」
+        val byId = when (kind) {
             "album" -> forAlbum(id)
             "artist" -> forArtist(id)
             else -> emptyList()
         }
+        val ins = dedupPageSongs(byId + byName(kind, name))
         val cleanBase = dedupPageSongs(base)
         if (ins.isEmpty()) return cleanBase
         val insTitles = ins.mapTo(HashSet()) { norm(it.title) }

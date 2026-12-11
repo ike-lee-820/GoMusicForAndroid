@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -125,7 +126,22 @@ class MainActivity : ComponentActivity() {
                         if (lang.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl
                         else androidx.compose.ui.unit.LayoutDirection.Ltr,
                 ) {
+                // 26.12.48：系统返回统一兜底。**注册最早 → 优先级最低**：
+                // MainScreen 的四个专用 BackHandler、以及所有 GoSheet /
+                // WebView / 录制页自带的 BackHandler 都注册得更晚，优先响应。
+                // 只有它们都不 enabled 时才轮到这里，把「按返回直接退出
+                // 应用」改成逐层「界面返回」；onSystemBack() 返回 false
+                // 说明已经在第一界面，此时才真正退出应用。
+                // IME（输入法）在 window 层先消费返回，不会被这里抢走。
+                val backAct = LocalContext.current as? android.app.Activity
+                BackHandler(enabled = true) {
+                    if (!vm.onSystemBack()) backAct?.finish()
+                }
                 MainScreen(vm)
+                // 26.12.48：没有自带 BackHandler 的全屏覆盖层要抢在播放器 /
+                // 详情页的返回处理之前关闭，否则按返回会先收起播放器，
+                // 而不是关掉盖在最上面的更新弹窗 / 录制历史。
+                BackHandler(enabled = vm.hasBareOverlay) { vm.closeBareOverlay() }
                 // 全屏更新弹窗：启动检测到新版本 / 设置里点更新都会弹
                 if (vm.showUpdate) UpdateScreen(vm)
                 // 提示放最外层：否则会被设置等底部弹层盖住看不见

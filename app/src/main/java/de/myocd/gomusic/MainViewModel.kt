@@ -449,6 +449,68 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
     }
 
+    // ------------------------------------------------------------ 系统返回
+
+    /**
+     * 26.12.48：**没有自带 BackHandler 的全屏 / 模态覆盖层**。
+     *
+     * 设置 / 历史 / 下载 / 音质 / 分享选人 / 更多菜单 / 网页 / 录制页等
+     * 都走 GoSheet、PlayerCardSheet 或自己的 BackHandler，它们注册更晚、
+     * 优先级更高，不会被这里抢走。这里只补漏网的两层：更新弹窗（在
+     * MainActivity 最外层组合）和录制历史（整页但没挂 handler）。
+     */
+    val hasBareOverlay: Boolean get() = showUpdate || showRecHistory
+
+    /** 关掉最上面一层「裸覆盖层」，一次只关一层 */
+    fun closeBareOverlay(): Boolean {
+        if (showUpdate) { closeUpdate(); return true }
+        if (showRecHistory) { showRecHistory = false; return true }
+        return false
+    }
+
+    /**
+     * 26.12.48：统一的系统返回语义 —— **除第一界面外一律「界面返回」，不退出应用**。
+     *
+     * 返回 `true` = 已退回一层界面（调用方不要 finish）；
+     * 返回 `false` = 已在第一界面，调用方退出应用。
+     *
+     * 这是 OnBackPressedDispatcher 里**优先级最低**的一层：MainScreen 的四个
+     * 专用 BackHandler、以及所有 GoSheet / WebView / 录制页自带的 BackHandler
+     * 注册得更晚、优先响应。只有它们都不 enabled 时才轮到这里，因此不会改变
+     * 「播放器内页 → 封面 → 收起」「详情页栈」「歌手全量列表」「网页页内回退」
+     * 等既有行为；它只接住过去那些**没有任何 handler、按返回直接退出 App**
+     * 的场景（我的 / 搜索 / 资料库 / 社交四个底栏页、更新弹窗、录制历史等）。
+     *
+     * 逐层顺序（一次只退一层）：
+     * 1. 裸覆盖层（更新弹窗 / 录制历史）
+     * 2. 播放器（内页 → 封面 → 收起）
+     * 3. 二级页面栈 / 歌手页「查看所有」全量视图
+     * 4. 非首页底部 Tab（我的 / 搜索 / 资料库 / 社交）→ 回首页
+     * 5. 第一界面（首页且以上皆空）→ 不拦截，退出应用
+     */
+    fun onSystemBack(): Boolean {
+        if (closeBareOverlay()) return true
+        if (showPlayer) {
+            if (playerPage != PLAYER_COVER) {
+                gotoPlayerPage(PLAYER_COVER)
+                hideLyricBar(false)
+            } else {
+                showPlayer = false
+                hideLyricBar(false)
+            }
+            return true
+        }
+        if (stack.isNotEmpty() || currentNmFullView != 0) {
+            popPage()
+            return true
+        }
+        if (tab3 != TAB3_HOME) {
+            chooseTab3(TAB3_HOME)
+            return true
+        }
+        return false
+    }
+
     var nmPageTab by mutableIntStateOf(0); private set
     /** 分页偏移与「还有下一页」 */
     private var nmPageSongOffset = 0

@@ -2367,7 +2367,7 @@ try {
             val more = (root["more"] as? JsonPrimitive)?.content
             if (arr.size < limit || more == "false") break
         }
-        NmLog.note("用户$kind歌单 ${out.size} 张")
+        NmLog.note("用户${kind}歌单 ${out.size} 张")
         return out
     }
 

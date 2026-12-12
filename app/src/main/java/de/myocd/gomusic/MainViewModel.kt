@@ -5597,6 +5597,9 @@ try {
             return
         }
         nmSyncing = true
+        // 26.12.51：只在主线程取一次是否正在播放，作为本轮同步批并发的依据
+        val playing = isPlaying
+        SyncGate.begin()
         Netease.cookie = prefs.nmCookie
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -5656,7 +5659,10 @@ try {
                 // 每批 4 张并发：既不会一次打出几十个请求挤占播放链路，
                 // 也不会像以前那样一张一张串行等，几十张歌单同步要几分钟。
                 val fetched = ArrayList<Pair<Group, List<Song>?>>()
-                mine.chunked(4).forEach { batch ->
+                // 26.12.51：正在播放时把同步批并发 4→2，别让几十个接口请求
+                // 和音频多连接分段在同一瞬间爆发（同步内容一首都不少）。
+                val batchSize = if (playing) 2 else 4
+                mine.chunked(batchSize).forEach { batch ->
                     val part = coroutineScope {
                         batch.map { g -> async<Pair<Group, List<Song>?>> {
                             val old = existing[g.nmId]
@@ -5871,6 +5877,9 @@ try {
                     pendingForceSync = false
                     syncNmPlaylists(quiet = true, force = true)
                 }
+            } finally {
+                // 26.12.51：无论成功 / 失败 / 排队重跑，音频并发都恢复原配置
+                SyncGate.end()
             }
         }
     }

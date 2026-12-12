@@ -61,7 +61,7 @@ class ParallelHttpDataSource(
         private val defaultHeaders: Map<String, String>,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            ParallelHttpDataSource(baseFactory, cacheDir, threads(), defaultHeaders)
+            ParallelHttpDataSource(baseFactory, cacheDir, effectiveThreads(threads()), defaultHeaders)
     }
 
     companion object {
@@ -87,6 +87,10 @@ class ParallelHttpDataSource(
         /** 设置里可选的连接数；默认 6，弱网/单连接限速明显时可调到 8/12 */
         val THREAD_CHOICES = listOf(4, 6, 8, 12)
         const val DEFAULT_THREADS = 6
+
+        /** 26.12.51：同步期间音频并发连接减半（最低 2），同步结束自动恢复 */
+        fun effectiveThreads(n: Int): Int =
+            if (SyncGate.syncing) (n / 2).coerceAtLeast(2) else n
 
         /** 音频专用客户端：与接口请求完全隔离，互不抢线程池/连接池 */
         private val client: OkHttpClient by lazy {

@@ -1,52 +1,62 @@
-# GoMusic 26.12.50
+# GoMusic 26.12.51
 
-versionCode 254 / versionName `26.12.50`。**修系统返回「按一次连退两层 / 重复」**。
+versionCode 255 / versionName `26.12.51`。**修「歌单同步机制出错」与「播放音乐很卡顿」**。
 
-> 先说清两个「重复」：26.12.49 修的是**插入歌重复 ssid 导致点击跳转专辑/歌手闪退**（索引条目与 pool 里同一条 `ins_` 拼两遍）；本版修的是**系统返回被重复分发导致连退两层**。两者是不同问题，26.12.49 的修复在本版完整保留。
+改动前建了回滚点：远端 tag `backup-26.12.50` 与分支 `backup/pre-26.12.51`，均指向 `a5d49d8`（26.12.50）。
 
-## 真因：重叠的返回入口 + 重复的关闭职责
+## ② 歌单同步机制出错
 
-26.12.48 为了把系统返回改成「界面返回」，在 `MainActivity` 挂了两层 `BackHandler`：
+### A. 可写性靠猜 → 权威分类
 
-- **A 高优先级**（`MainScreen` 之后注册）：`enabled = vm.hasBareOverlay`，管更新弹窗 / 录制历史；
-- **B 兜底**（`MainScreen` 之前注册）：`enabled = true` **恒开**，调 `vm.onSystemBack()` 逐层回退。
+`Netease.userPlaylists(uid)` 用 `/user/playlist`（自建 + 收藏混合列表），靠 `creator.userId` 和 `subscribed` 推 `readOnly`。不同部署这两个字段经常整个缺失或异常：
 
-两个问题叠着：
+- `creator.userId = 0` → `(creatorId != null && creatorId != uid)` 成立，**自建歌单被判只读**，本地改名/加删歌/排序一律不上传；
+- 收藏歌单 `subscribed` 缺失、creator 也缺失 → **被判可写**，强同步去打 `/song/order/update` 得到 `401 无权限操作歌单`（26.12.30 日志里就有一条），删除同步也会走错 `/playlist/delete` 与 `/playlist/subscribe` 分支。
 
-1. **职责重复**：`onSystemBack()` 第一步也调 `closeBareOverlay()`，与 A 层是同一件事的第二份实现；B 又与 MainScreen 四个局部 handler 在「播放器 / 栈 / 全量视图」状态上概念重叠。
-2. **重复分发**：部分 ROM / 预测式返回把**同一次物理返回连着分发两次**，`OnBackPressedDispatcher` 每次都从最上面重新遍历 → 弹窗连关两个、栈连 `pop` 两层、非首页 Tab 一次直接跳到退出、首页重复 `finish()`。
+现在新增 `playlistIdsOf("create"/"collect")` 与 `playlistOwnership(uid)`，按文档走 **`/user/playlist/create`、`/user/playlist/collect`** 分页（`limit=100` + `offset`，`more=false` / 不足一页停止），60 秒内复用。`userPlaylists` 以这两路为准判 `readOnly`（`specialType=5` 的「我喜欢的音乐」仍只读）；**两路都没拿到时退回原推断**，不会因接口偶发失败把全部歌单判错。
 
-## 改法
+### B. 超过 1000 首的歌单丢歌（Issue #452）
 
-**① 单次返回闸门** —— `MainViewModel.claimBack()`：以 `SystemClock.elapsedRealtime()` 记上次消费时刻，**150ms 内的第二次回调直接吞掉**（不 `finish`、不连退）。A、B 以及 `MainScreen` 四个局部 handler **共六处**全部先过这道闸，一次物理返回全局只消费一次。六处共用同一状态，互不冲突（dispatcher 一次只会调最上面那个 enabled callback）。
+`playlistSongs` 依赖 `/playlist/detail` 的 `trackIds` 再按 100 个一批 `/song/detail` 补齐。文档与 Issue #452 说明：`tracks` 只给 10 首，`trackIds` 虽完整但对超大歌单同样会被截断。截断后不只是少同步几百首，随后的 `/song/order/update` 还会**只带半份 id 把云端其它歌挤掉**。
 
-**② 兜底不再恒开** —— 新增 `hasMainBackHandler`（`showPlayer || stack 非空 || currentNmFullView != 0`，即 MainScreen 四个局部 handler 会接管的三种状态）与 `canSystemBackFallback`（`!hasMainBackHandler && !hasBareOverlay`）。B 的 `enabled` 从 `true` 改为该条件，**只在没有任何更高层 handler 会响应时启用**，消除重叠。第一界面仍必然为 true，所以「第一界面按返回即退出」不变。
+现在新增 `playlistAllTracks`：`/playlist/track/all?id=&limit=1000&offset=<歌曲偏移>` 分页（offset 是歌曲偏移，不是页码），在 `trackIds` 为空 / 少于 `trackCount` / 正好卡在 1000 边界时启用；按原 `trackIds` 顺序排好，再把分页里多出来的歌追加到末尾（顺序未知但**一首不丢**）。该接口返回体自带完整歌曲信息，常规补详情逻辑抽成 `finishPlaylistSongs` 复用，只对信息不全的歌打 `/song/detail`。1500 首歌单：旧 1000 首 / 11 个请求 → 新 **1500 首 / 3 个请求**。
 
-**③ 去掉重复关闭路径** —— `onSystemBack()` 首行由 `if (closeBareOverlay()) return true` 改为 `if (hasBareOverlay) return true`（只作防御性吞掉，不重复关）；裸覆盖层由 A 层独占。
+### C. 写接口挤占播放主客户端
 
-`GoSheet` / `PlayerCardSheet` / WebView / 录制页等**自带** handler 未改 —— 它们 26.12.48 之前就存在，不是本次重复的新因素。
+`/playlist/tracks`、`/playlist/create`、`/playlist/delete`、`/playlist/update`、`/playlist/order/update`、`/song/order/update`、`/playlist/subscribe`、`/playlist/rename` 等原先 `get(...)` 不带 `http`，默认走 `Http.client` —— 与搜索、播放解析共用 dispatcher；全量同步一跑，几十个写请求就排在播放解析前面。现在 **10 类写接口全部 `http = syncClient, tries = 1`**，封面上传也从 `Http.client.newCall` 改到 `syncClient`。`get()` 统一拼 `timestamp`，满足文档「v4.29.7 后登录后请求要带 timestamp」的要求。
 
-## 等效验证（状态机，含「重复分发」模拟）
+## ① 播放很卡顿
+
+除了上面的写接口隔离，还有三层同时爆发：强同步每次进 App / 回前台跑（`force=true`，每 4 张歌单一批）、播放器 `ParallelHttpDataSource` 默认 6 条连接分段、`PreCache` 整首预缓存再 3 条连接，外加 `syncClient` 原先 16 个同 host 并发。
+
+新增 **`SyncGate`**（计数式，不是布尔 —— 排队的下一次强制同步会在本轮 try 里起新一轮，外层 finally 不能提前清标记）：
+
+| | 空闲 | 同步中 |
+|---|---|---|
+| 播放器分段连接 | 6 | **3**（`effectiveThreads`，最低 2） |
+| 整首预缓存 | 3 | 挂起等待最多 20s，再继续（任务不取消） |
+| 同步批并发 | 4 张 | **2 张**（播放中） |
+| `syncClient` 同 host 并发 | 16 | **6** |
+
+`SyncGate.begin()` 在 `syncNmPlaylists` 启动，`finally { SyncGate.end() }` 无论成功/失败/排队重跑都复位。用户要求的「每次启动/强制刷新强同步」「播放时优先缓存整首+下一首」都**没跳过**，只是让路：同步结束音频并发立即恢复，预缓存按「当前首 → 下一首」继续。
+
+## 等效验证
 
 | 场景 | 结果 |
 |---|---|
-| ① 首页按一次 | `finish()` 退出 ✅ |
-| ② 首页重复分发 | 只 finish 一次，第二次被吞 ✅ |
-| ③ 搜索 Tab 重复分发 | **只回首页**，不连跳到退出 ✅ |
-| ④ 2 层栈重复分发 | **一次只 pop 一层**，后续按 3 次逐层 → 回首页 → 退出 ✅ |
-| ⑤ 播放器歌词页重复分发 | **只到封面**，不连着收起 ✅ |
-| ⑥ 歌手全量视图重复分发 | **只退概览**，不连着 pop 页面 ✅ |
-| ⑦ 更新弹窗 + 录制历史同时开、重复分发 | **只关最上一层的更新弹窗** ✅ |
-| ⑧ 更新弹窗盖在播放器上 | 弹窗 → 封面 → 收起 → 退出（不误伤）✅ |
-| ⑨ GoSheet 弹层 + 我的 Tab | 先关弹层 → 回首页 → 退出 ✅ |
-| ⑩ WebView 页内回退 | `goBack` ×2 → 回首页 → 退出 ✅ |
-| ⑪ 正常连按（间隔 300ms） | 仍逐次生效，不被闸门误吞 ✅ |
+| 自建歌单 `creator.userId=0` | 旧判只读（错）→ 新判可写 ✅ |
+| 自建歌单 creator/subscribed 全缺失 | 仍可写 ✅ |
+| 收藏歌单 `subscribed` 缺失但 collect 命中 | 旧判可写（会吃 401）→ 新判只读 ✅ |
+| 收藏歌单正常带 subscribed / 我喜欢的音乐 | 仍只读 ✅ |
+| 两路分类接口都失败 | 退回旧推断，不误判 ✅ |
+| 1500 首歌单 | 旧 1000 首、丢 500、11 请求 → **1500 首、丢 0、3 请求**；前 1000 首顺序与 trackIds 一致 ✅ |
+| 常规 300 首歌单 | 不触发分页，请求数不变 ✅ |
+| SyncGate 嵌套排队重跑 | 不提前复位，全部结束才恢复 6 / 3 条 ✅ |
+| 静态 | 14 处 `http = syncClient, tries = 1`、封面上传走同步池、分类/分页/让路全链路齐全 ✅ |
 
-静态检查：`B < MainScreen < A` 注册顺序不变；Screens 四个局部 handler 闸门数 = 4；A/B 闸门、VM 守卫、条件式兜底齐全；三个文件括号平衡与 26.12.49 一致。
+## 说明
 
-## 取舍与说明
-
-- **150ms 内连按两次返回，第二次会被吞**。这是防「同一次返回被分发两次」的必要取舍；正常人手连按间隔远大于 150ms（验证用 300ms 逐次生效）。
-- 26.12.49 的「插入歌重复 ssid」修复（两处合并后统一 `dedupPageSongs`、`ApplePages` 六处列表 key 加位置下标）**完整保留**；若界面上仍看到同名歌曲两次，那是 26.12.47 起「原本歌曲一首不丢」的刻意取舍（同名不同 id 的多 Disc / Live / 不同演唱者会同时显示），请给专辑 id 与两首歌名再按具体条件处理。
-- 沙盒直连该域仍 403，**未做实机手势验收**，以 CI 编译＋签名校验为准。建议实机走：搜索页按返回（应只回首页）、详情页连按返回（应逐层退）、更新弹窗按返回（应只关弹窗）。
-- 26.12.49 及更早改动全部保留。
+- 分页兜底拿到的「超出 trackIds 的那部分歌」只能追加到末尾，云端真实顺序未知；至少保证曲目不丢，也不会再发半份 `/song/order/update` 挤掉云端其它歌。
+- 权威分类接口失败（403 / 超时 / 未登录）时退回 `/user/playlist` 的旧推断，此时可写性判断仍可能与云端不一致，**不会**因此中断同步或删本地歌单。
+- 你附的 30 个链接（含 Issue #452、api-enhanced 封面页、QQ 音乐两个歌单页与 26 个接口地址）解析服务全部报「请求失败」，沙盒直连该域仍 403；以上按你贴出的接口正文实现，**未做实机联网/播放/同步验收**，以 CI 编译＋签名校验为准。建议实机验证：开「输出网络日志」看是否出现 `/user/playlist/create`、`/user/playlist/collect` 与 `/playlist/track/all`，以及同步期间播放是否还卡。
+- 26.12.50 及更早改动全部保留。

@@ -53,6 +53,8 @@ object PreCache {
     /** 让播放器先把起播缓冲填满，再开始补整首，避免抢起播带宽 */
     // 26.12.43：播放器多连接先灌满起播缓冲，预缓存稍后再补尾
     private const val START_DELAY_MS = 6_000L
+    /** 26.12.51：等强同步收尾的最长时间，超时照常开始补整首 */
+    private const val SYNC_WAIT_MS = 20_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val done = ConcurrentHashMap<String, Long>()
@@ -169,8 +171,20 @@ try {
      * 与播放器用的是同一个 SimpleCache / 同一个默认 key 规则（uri.toString()），
      * 所以播放器后续打开这首歌会**直接命中**，不需要改播放链路。
      */
-    private fun cacheWhole(ctx: Context, url: String, tag: String): Boolean {
+    private suspend fun waitForSync() {
+        var waited = 0L
+        while (SyncGate.syncing && job?.isActive == true && waited < SYNC_WAIT_MS) {
+            delay(500L)
+            waited += 500L
+        }
+        if (waited > 0L) NmLog.note("整首预缓存让路歌单同步 ${waited}ms")
+    }
+
+    private suspend fun cacheWhole(ctx: Context, url: String, tag: String): Boolean {
 try {
+        // 26.12.51：同步进行中先让路（在预缓存协程里挂起等待，不占线程），
+        // 等同步跑完再继续补整首，任务本身不取消、优先级顺序不变。
+        waitForSync()
         val now = System.currentTimeMillis()
         val last = done[url]
         val raw = PlayCache.rawCacheFile(ctx, url)

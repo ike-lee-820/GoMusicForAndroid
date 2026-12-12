@@ -1037,9 +1037,13 @@ try {
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(10, TimeUnit.SECONDS)
+        // 26.12.51：全量强同步每次进 App / 回前台都跑，原先 16 个同 host
+        // 并发 + 播放 / 预缓存的多连接分段一起爆发，就是「播放很卡顿」的
+        // 带宽侧来源。同步专用池收紧到 6，写接口与曲目拉取全部走这里，
+        // 与播放主客户端物理隔离。
         .dispatcher(Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 16
+            maxRequests = 12
+            maxRequestsPerHost = 6
         })
         .connectionPool(ConnectionPool(6, 30, TimeUnit.SECONDS))
         .build()
@@ -1807,39 +1811,39 @@ try {
      * 点开歌单页也一样。这里用 trackIds 做骨架，缺的歌按 100 个一批走
      * /song/detail 补齐，最后 enrich 补封面 / 专辑 / 歌手。
      */
-    fun playlistSongs(id: Long, client: OkHttpClient = syncClient): List<Song> {
-try {
-        val root = runCatching {
-            get("/playlist/detail", "id" to id.toString(), http = client, tries = 1)
-        }.getOrNull() ?: return emptyList()
-        val pl = root.obj("playlist") ?: root.obj("result") ?: root
-        val trackArr = ((pl["tracks"] as? JsonElement)?.jsonArray
-            ?: (root["tracks"] as? JsonElement)?.jsonArray)
-            ?.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
-            .orEmpty()
-        val ids = ((pl["trackIds"] as? JsonElement)?.jsonArray)
-            ?.mapNotNull { e ->
-                (e as? JsonObject)?.num("id")
-                    ?: (e as? JsonPrimitive)?.content?.toLongOrNull()
-            }
-            .orEmpty().filter { it > 0L }
-        if (ids.isEmpty()) {
-            NmLog.note("歌单 $id 无 trackIds，沿用 tracks ${trackArr.size} 首")
-            return enrich(trackArr)
+    /**
+     * 26.12.51：/playlist/track/all 分页取歌单全部歌曲。
+     *
+     * Issue #452：/playlist/detail 的 trackIds 对超过 1000 首的歌单会被截断，
+     * 只靠它 + /song/detail 补齐，同步下来永远少一大截，而且随后发的
+     * /song/order/update 只带半份 id 会把云端其它歌挤掉。该接口 offset 是
+     * **歌曲偏移**（limit=50&offset=50 得第 51-100 首），返回体自带完整歌曲信息，
+     * 所以还能省掉成百个 /song/detail 请求 —— 同步请求少了，播放也不卡。
+     */
+    private fun playlistAllTracks(id: Long, client: OkHttpClient, trackCount: Int): List<Song> {
+        val out = ArrayList<Song>()
+        val limit = 1000
+        for (page in 0 until 10) {
+            val root = runCatching {
+                get(
+                    "/playlist/track/all",
+                    "id" to id.toString(),
+                    "limit" to limit.toString(),
+                    "offset" to (page * limit).toString(),
+                    http = client, tries = 1,
+                )
+            }.getOrNull() ?: break
+            val part = resultArray(root, "songs").mapNotNull { e -> toSong(e) }
+            out.addAll(part)
+            if (part.size < limit) break
+            if (trackCount > 0 && out.size >= trackCount) break
         }
-        val byId = HashMap<Long, Song>()
-        trackArr.forEach { so -> if (so.nmId > 0L) byId[so.nmId] = so }
-        val missing = ids.filterNot { byId.containsKey(it) }
-        if (missing.isNotEmpty()) {
-            NmLog.note("歌单 $id 共 ${ids.size} 首，补齐缺失 ${missing.size} 首")
-            missing.chunked(100).forEach { chunk ->
-                runCatching { songDetail(chunk, client) }.getOrDefault(emptyMap())
-                    .forEach { (k, v) -> if (!byId.containsKey(k)) byId[k] = v }
-            }
-        }
-        val ordered = ids.mapNotNull { byId[it] }.ifEmpty { trackArr }
-        // 只对信息不完整的歌补详情。songDetail 已经把 trackIds 里缺的那些
-        // 完整取回来了，再对整张歌单调一遍 enrich 会把请求量直接翻倍。
+        NmLog.note("歌单 $id track/all 分页取回 ${out.size} 首（声明 $trackCount）")
+        return out
+    }
+
+    /** 按 trackIds 顺序排好并只给信息不全的歌补详情，不重复打 /song/detail */
+    private fun finishPlaylistSongs(ordered: List<Song>, client: OkHttpClient): List<Song> {
         val incomplete = ordered.filter {
             it.coverUrl.isNullOrBlank() || it.album.isBlank() || it.artist.isBlank()
         }
@@ -1857,6 +1861,59 @@ try {
                 mvId = s.mvId.takeIf { it > 0L } ?: d.mvId,
             )
         }
+    }
+
+    fun playlistSongs(id: Long, client: OkHttpClient = syncClient): List<Song> {
+try {
+        val root = runCatching {
+            get("/playlist/detail", "id" to id.toString(), http = client, tries = 1)
+        }.getOrNull() ?: return emptyList()
+        val pl = root.obj("playlist") ?: root.obj("result") ?: root
+        val trackCount = (pl["trackCount"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+        val trackArr = ((pl["tracks"] as? JsonElement)?.jsonArray
+            ?: (root["tracks"] as? JsonElement)?.jsonArray)
+            ?.mapNotNull { e -> (e as? JsonObject)?.let { toSong(it) } }
+            .orEmpty()
+        val ids = ((pl["trackIds"] as? JsonElement)?.jsonArray)
+            ?.mapNotNull { e ->
+                (e as? JsonObject)?.num("id")
+                    ?: (e as? JsonPrimitive)?.content?.toLongOrNull()
+            }
+            .orEmpty().filter { it > 0L }
+        // 26.12.51：trackIds 为空、少于声明的 trackCount、或正好卡在 1000
+        // 这一档（Issue #452 的截断边界），一律改走 /playlist/track/all 分页。
+        val pagedNeeded = ids.isEmpty() ||
+            (trackCount > 0 && ids.size < trackCount) || ids.size >= 1000
+        if (pagedNeeded) {
+            val paged = playlistAllTracks(id, client, trackCount)
+            if (paged.isNotEmpty()) {
+                val byId = paged.associateBy { it.nmId }
+                val head = ids.mapNotNull { byId[it] }
+                // trackIds 被截断时，分页里多出来的歌追加到末尾，保证一首不丢
+                val extra = paged.filter { it.nmId !in ids.toSet() }
+                val ordered = (head + extra).ifEmpty { paged }
+                NmLog.note("歌单 $id 分页兜底：trackIds ${ids.size} / 分页 ${paged.size} / 最终 ${ordered.size}")
+                return finishPlaylistSongs(ordered, client)
+            }
+        }
+        if (ids.isEmpty()) {
+            NmLog.note("歌单 $id 无 trackIds，沿用 tracks ${trackArr.size} 首")
+            return enrich(trackArr)
+        }
+        val byId = HashMap<Long, Song>()
+        trackArr.forEach { so -> if (so.nmId > 0L) byId[so.nmId] = so }
+        val missing = ids.filterNot { byId.containsKey(it) }
+        if (missing.isNotEmpty()) {
+            NmLog.note("歌单 $id 共 ${ids.size} 首，补齐缺失 ${missing.size} 首")
+            missing.chunked(100).forEach { chunk ->
+                runCatching { songDetail(chunk, client) }.getOrDefault(emptyMap())
+                    .forEach { (k, v) -> if (!byId.containsKey(k)) byId[k] = v }
+            }
+        }
+        val ordered = ids.mapNotNull { byId[it] }.ifEmpty { trackArr }
+        // 只对信息不完整的歌补详情。songDetail 已经把 trackIds 里缺的那些
+        // 完整取回来了，再对整张歌单调一遍 enrich 会把请求量直接翻倍。
+        return finishPlaylistSongs(ordered, client)
 } catch (e: Throwable) { Robustness.log("Netease.playlistSongs", e); throw e }
     }
 
@@ -2281,10 +2338,67 @@ try {
      *
      * 分页拉到 more=false 或返回不足一页，避免账号歌单超过 1000 张时被截断。
      */
+    /**
+     * 26.12.51：按官方接口分别取「用户创建的歌单」与「收藏的歌单」id 集合。
+     *
+     * /user/playlist 是混合列表，creator.userId / subscribed 在不同部署里
+     * 可能整个缺失，靠它推断可写性会把自建歌单判成只读（改动不上传）、
+     * 把收藏歌单判成可写（/song/order/update 直接 401 无权限操作歌单）。
+     * /user/playlist/create 与 /user/playlist/collect 是权威分类，分页取全。
+     *
+     * 返回 emptySet 表示「这次没拿到」，调用方退回原推断而不是当成「没有」。
+     */
+    private fun playlistIdsOf(kind: String, uid: Long): Set<Long> {
+        if (uid <= 0L) return emptySet()
+        val out = LinkedHashSet<Long>()
+        val limit = 100
+        for (page in 0 until 20) {
+            val root = runCatching {
+                get(
+                    "/user/playlist/$kind",
+                    "uid" to uid.toString(),
+                    "limit" to limit.toString(),
+                    "offset" to (page * limit).toString(),
+                    http = syncClient, tries = 1,
+                )
+            }.getOrNull() ?: break
+            val arr = resultArray(root, "playlist")
+            arr.forEach { o -> idOf(o).takeIf { it > 0L }?.let { out.add(it) } }
+            val more = (root["more"] as? JsonPrimitive)?.content
+            if (arr.size < limit || more == "false") break
+        }
+        NmLog.note("用户$kind歌单 ${out.size} 张")
+        return out
+    }
+
+    /** 一次性拿到 (创建的 id 集合, 收藏的 id 集合)；60 秒内复用，别每次同步都重拉 */
+    @Volatile private var ownerAt = 0L
+    @Volatile private var ownerUid = 0L
+    @Volatile private var ownerCreated: Set<Long> = emptySet()
+    @Volatile private var ownerCollected: Set<Long> = emptySet()
+
+    fun playlistOwnership(uid: Long): Pair<Set<Long>, Set<Long>> {
+        val now = System.currentTimeMillis()
+        if (uid == ownerUid && now - ownerAt < 60_000L && ownerCreated.isNotEmpty())
+            return ownerCreated to ownerCollected
+        val c = playlistIdsOf("create", uid)
+        val k = playlistIdsOf("collect", uid)
+        if (c.isNotEmpty()) {
+            ownerUid = uid
+            ownerAt = now
+            ownerCreated = c
+            ownerCollected = k
+        }
+        return c to k
+    }
+
     fun userPlaylists(uid: Long): List<Group> {
 try {
         if (uid <= 0L) return emptyList()
         val out = LinkedHashMap<Long, Group>()
+        // 26.12.51：权威分类。两路都没拿到时保持下面的原推断逻辑。
+        val (createdIds, collectedIds) = playlistOwnership(uid)
+        val authoritative = createdIds.isNotEmpty()
         val limit = 1000
         for (page in 0 until 10) {
             val root = runCatching {
@@ -2304,11 +2418,16 @@ try {
                 val creatorId = o.obj("creator")?.num("userId")
                 val subscribed = o.flag("subscribed") ||
                     (creatorId != null && creatorId != uid)
+                // 26.12.51：以 /user/playlist/create、/collect 为准，
+                // 不再靠可能缺失的 creator.userId / subscribed 猜。
+                val readOnlyByApi = !createdIds.contains(id) &&
+                    (collectedIds.contains(id) || subscribed)
                 val special = o.num("specialType") ?: 0L
                 // 26.11.71：specialType=5 是「我喜欢的音乐」，合并进本地「我的喜欢」
                 // 而不是当成普通歌单再下载一份；名字兜底防接口不给 specialType。
                 val cloudLike = special == 5L || name == "我喜欢的音乐"
-                val readOnly = subscribed || special > 0L
+                val readOnly = if (authoritative) readOnlyByApi || special > 0L
+                    else subscribed || special > 0L
                 val count = (o.num("trackCount") ?: 0L).toInt()
                 val stamp = "${o.num("updateTime") ?: 0L}-$count"
                 out[id] = Group(
@@ -2380,6 +2499,7 @@ try {
         val r = get(
             "/playlist/tracks",
             "op" to "add", "pid" to pid.toString(), "tracks" to trackIds.joinToString(","),
+            http = syncClient, tries = 1,
         )
         val ok = r.code() == 200
         NmLog.note("歌单加歌 pid=$pid ids=${trackIds.size} -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
@@ -2530,6 +2650,7 @@ try {
         val r = get(
             "/playlist/tracks",
             "op" to "del", "pid" to pid.toString(), "tracks" to trackIds.joinToString(","),
+            http = syncClient, tries = 1,
         )
         val ok = r.code() == 200
         NmLog.note("歌单删歌 pid=$pid ids=${trackIds.size} -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
@@ -2540,7 +2661,8 @@ try {
     /** 改网易云歌单名（/playlist/update） */
     fun playlistRename(pid: Long, name: String): Boolean {
         if (pid <= 0L || name.isBlank()) return false
-        val r = get("/playlist/update", "id" to pid.toString(), "name" to name)
+        val r = get("/playlist/update", "id" to pid.toString(), "name" to name,
+            http = syncClient, tries = 1)
         val ok = r.code() == 200
         NmLog.note("歌单改名 pid=$pid -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
         return ok
@@ -2556,7 +2678,7 @@ try {
     /** 新建云端歌单，返回新歌单 id；失败返回 0 */
     fun playlistCreate(name: String): Long {
         if (name.isBlank()) return 0L
-        val r = get("/playlist/create", "name" to name)
+        val r = get("/playlist/create", "name" to name, http = syncClient, tries = 1)
         if (r.code() != 200) {
             NmLog.note("新建云端歌单失败 code=${r.code()}")
             return 0L
@@ -2578,7 +2700,8 @@ try {
      */
     fun playlistUnsubscribe(pid: Long): Boolean {
         if (pid <= 0L) return false
-        val r = get("/playlist/subscribe", "t" to "0", "id" to pid.toString())
+        val r = get("/playlist/subscribe", "t" to "0", "id" to pid.toString(),
+            http = syncClient, tries = 1)
         val ok = r.code() == 200
         NmLog.note("取消收藏歌单 pid=$pid -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
         return ok
@@ -2586,7 +2709,7 @@ try {
 
     fun playlistDelete(pid: Long): Boolean {
         if (pid <= 0L) return false
-        val r = get("/playlist/delete", "id" to pid.toString())
+        val r = get("/playlist/delete", "id" to pid.toString(), http = syncClient, tries = 1)
         val ok = r.code() == 200
         NmLog.note("删除云端歌单 pid=$pid -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
         return ok
@@ -2600,7 +2723,7 @@ try {
         params += "name" to name
         if (desc.isNotBlank()) params += "desc" to desc
         if (tags.isNotBlank()) params += "tags" to tags
-        val r = get("/playlist/update", *params.toTypedArray())
+        val r = get("/playlist/update", *params.toTypedArray(), http = syncClient, tries = 1)
         return r.code() == 200
     }
 
@@ -2624,7 +2747,8 @@ try {
     fun playlistOrder(ids: List<Long>): Boolean {
         val clean = ids.filter { it > 0L }
         if (clean.isEmpty()) return false
-        val r = get("/playlist/order/update", "ids" to clean.joinToString(",", "[", "]"))
+        val r = get("/playlist/order/update", "ids" to clean.joinToString(",", "[", "]"),
+            http = syncClient, tries = 1)
         val ok = r.code() == 200
         NmLog.note("云端歌单排序 ${clean.size} 个 -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
         return ok
@@ -2638,6 +2762,7 @@ try {
             "/song/order/update",
             "pid" to pid.toString(),
             "ids" to clean.joinToString(",", "[", "]"),
+            http = syncClient, tries = 1,
         )
         val ok = r.code() == 200
         NmLog.note("云端歌曲排序 pid=$pid ${clean.size} 首 -> ${if (ok) "成功" else "失败 code=${r.code()}"}")
@@ -2666,7 +2791,8 @@ try {
         val url = sb.toString()
         return try {
             val req = Request.Builder().url(url).post(body).build()
-            Http.client.newCall(req).execute().use { r ->
+            // 26.12.51：封面上传也走同步专用池，不挤播放主客户端
+            syncClient.newCall(req).execute().use { r ->
                 val t = r.body?.string().orEmpty()
                 NmLog.req(url)
                 NmLog.res(url, r.code, t)

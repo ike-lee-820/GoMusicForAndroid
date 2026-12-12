@@ -129,19 +129,22 @@ class MainActivity : ComponentActivity() {
                 // 26.12.48：系统返回统一兜底。**注册最早 → 优先级最低**：
                 // MainScreen 的四个专用 BackHandler、以及所有 GoSheet /
                 // WebView / 录制页自带的 BackHandler 都注册得更晚，优先响应。
-                // 只有它们都不 enabled 时才轮到这里，把「按返回直接退出
-                // 应用」改成逐层「界面返回」；onSystemBack() 返回 false
-                // 说明已经在第一界面，此时才真正退出应用。
+                // 26.12.49：不再恒开 enabled=true —— 只有更高层 handler
+                // 都不在场时才启用，避免与它们重叠造成重复分发；并加
+                // claimBack() 闸门，一次物理返回只消费一次（防连退两层）。
+                // onSystemBack() 返回 false 说明已在第一界面，才真正退出。
                 // IME（输入法）在 window 层先消费返回，不会被这里抢走。
                 val backAct = LocalContext.current as? android.app.Activity
-                BackHandler(enabled = true) {
-                    if (!vm.onSystemBack()) backAct?.finish()
+                BackHandler(enabled = vm.canSystemBackFallback) {
+                    if (vm.claimBack() && !vm.onSystemBack()) backAct?.finish()
                 }
                 MainScreen(vm)
                 // 26.12.48：没有自带 BackHandler 的全屏覆盖层要抢在播放器 /
                 // 详情页的返回处理之前关闭，否则按返回会先收起播放器，
                 // 而不是关掉盖在最上面的更新弹窗 / 录制历史。
-                BackHandler(enabled = vm.hasBareOverlay) { vm.closeBareOverlay() }
+                BackHandler(enabled = vm.hasBareOverlay) {
+                    if (vm.claimBack()) vm.closeBareOverlay()
+                }
                 // 全屏更新弹窗：启动检测到新版本 / 设置里点更新都会弹
                 if (vm.showUpdate) UpdateScreen(vm)
                 // 提示放最外层：否则会被设置等底部弹层盖住看不见

@@ -461,6 +461,33 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      */
     val hasBareOverlay: Boolean get() = showUpdate || showRecHistory
 
+    /**
+     * 26.12.49：MainScreen 那四个专用 BackHandler 当前是否会接管返回。
+     * 它们覆盖「播放器（含横屏）」「二级页栈 / 全量视图」「MV」三种状态。
+     * 26.12.48 的兜底层恒开 enabled=true，与它们概念重叠；改为只有
+     * 「没有任何更高层 handler 会响应」时才启用兜底，避免重复注册/重复分发。
+     */
+    val hasMainBackHandler: Boolean get() =
+        showPlayer || stack.isNotEmpty() || currentNmFullView != 0
+
+    /** 兜底层是否启用：局部 handler 与裸覆盖层都不在场时才轮到它 */
+    val canSystemBackFallback: Boolean get() = !hasMainBackHandler && !hasBareOverlay
+
+    /**
+     * 26.12.49：**一次物理返回只允许消费一次**。
+     * 26.12.48 挂了两层 BackHandler（裸覆盖层高优先 + 恒开兜底），部分 ROM /
+     * 预测式返回会把同一次返回连着分发给两个 callback，于是「按一次连退
+     * 两层」、弹窗连关两个、首页直接退出 —— 也就是用户看到的「重复」。
+     * A / B 两层都先过这道闸门，第二段回调直接吞掉，不 finish、不连退。
+     */
+    private var lastBackAt = 0L
+    fun claimBack(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastBackAt < 150L) return false
+        lastBackAt = now
+        return true
+    }
+
     /** 关掉最上面一层「裸覆盖层」，一次只关一层 */
     fun closeBareOverlay(): Boolean {
         if (showUpdate) { closeUpdate(); return true }
@@ -481,15 +508,18 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * 等既有行为；它只接住过去那些**没有任何 handler、按返回直接退出 App**
      * 的场景（我的 / 搜索 / 资料库 / 社交四个底栏页、更新弹窗、录制历史等）。
      *
-     * 逐层顺序（一次只退一层）：
-     * 1. 裸覆盖层（更新弹窗 / 录制历史）
+     * 逐层顺序（一次只退一层；26.12.49 起第 1 层由 A 独占，B 不再重复处理）：
+     * 1. 裸覆盖层（更新弹窗 / 录制历史）—— A 层
      * 2. 播放器（内页 → 封面 → 收起）
      * 3. 二级页面栈 / 歌手页「查看所有」全量视图
      * 4. 非首页底部 Tab（我的 / 搜索 / 资料库 / 社交）→ 回首页
      * 5. 第一界面（首页且以上皆空）→ 不拦截，退出应用
      */
     fun onSystemBack(): Boolean {
-        if (closeBareOverlay()) return true
+        // 26.12.49：裸覆盖层由高优先级 A 层独占，这里不再重复关闭
+        // （旧版两处都调 closeBareOverlay 是重复的职责）。B 在
+        // hasBareOverlay 时本就 disabled，此分支只作防御性吞掉。
+        if (hasBareOverlay) return true
         if (showPlayer) {
             if (playerPage != PLAYER_COVER) {
                 gotoPlayerPage(PLAYER_COVER)

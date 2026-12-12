@@ -287,22 +287,30 @@ fun MainScreen(vm: MainViewModel) {
     // playerPage 恒为 LYRICS/QUEUE，以前命中下面那条 → gotoPlayerPage(COVER)，
     // 播放器根层的 LaunchedEffect 又立刻把 COVER 纠正回 LYRICS，返回键
     // 看起来完全没反应，只能点界面上的按钮退出。现在横屏直接收起播放器。
+    // 26.12.49：四个局部 handler 也过同一道 claimBack() 闸门。部分 ROM /
+    // 预测式返回会把同一次物理返回连着分发两次，若不设闸，栈/播放器会
+    // 一次退两层 —— 即用户看到的「重复」。A / B 两层用的是同一闸门，
+    // 一次返回全局只消费一次，互不冲突（dispatcher 只会调最上面一个）。
     BackHandler(enabled = vm.showPlayer && (vm.playerPage == PLAYER_COVER || landscape)) {
-        vm.showPlayer = false
-        vm.hideLyricBar(false) // 下次进来控制区恢复可见
+        if (vm.claimBack()) {
+            vm.showPlayer = false
+            vm.hideLyricBar(false) // 下次进来控制区恢复可见
+        }
     }
     BackHandler(enabled = !vm.showPlayer && (vm.stack.isNotEmpty() || vm.currentNmFullView != 0)) {
         // 26.12.23：先看当前详情页是否停在「查看所有歌曲/专辑」，
         // 是就退回概览；否则才 pop 页面
-        vm.popPage()
+        if (vm.claimBack()) vm.popPage()
     }
     BackHandler(enabled = vm.showPlayer && vm.playerPage != PLAYER_COVER && !landscape) {
-        vm.gotoPlayerPage(PLAYER_COVER)
-        vm.hideLyricBar(false)
+        if (vm.claimBack()) {
+            vm.gotoPlayerPage(PLAYER_COVER)
+            vm.hideLyricBar(false)
+        }
     }
     // 后注册的先响应：MV 在栈顶时返回键关 MV，而不是关下面的播放页
     BackHandler(enabled = vm.stack.lastOrNull() is Screen.Video) {
-        vm.stack.removeAt(vm.stack.lastIndex)
+        if (vm.claimBack()) vm.stack.removeAt(vm.stack.lastIndex)
     }
 
     // 横屏（含平板）：底栏挪到左侧竖排、迷你播放器挪到右侧竖排，

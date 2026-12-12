@@ -1,71 +1,52 @@
 # GoMusic 26.12.49
 
-versionCode 253 / versionName `26.12.49`。**修复「插入歌曲点击跳转专辑/歌手闪退」**。
+versionCode 253 / versionName `26.12.49`。**修 26.12.48 引入的「按一次返回连退两层 / 重复」**。
 
 改动前建了回滚点：远端 tag `backup-26.12.48` 与分支 `backup/pre-26.12.49`，均指向 `e804104`（26.12.48）。
 
-## 真因：26.12.47 的直接回归
+## 真因：重叠的返回入口 + 重复的关闭职责
 
-26.12.47 为修「有插入歌曲的专辑会丢失部分原本歌曲」，把 `InsertLib.merge` / `mergeByName` 里的
+26.12.48 为了把系统返回改成「界面返回」，在 `MainActivity` 挂了两层 `BackHandler`：
 
-```kotlin
-val rest = cleanBase.filterNot { norm(it.title) in insTitles }
-```
+- **A 高优先级**（`MainScreen` 之后注册）：`enabled = vm.hasBareOverlay`，管更新弹窗 / 录制历史；
+- **B 兜底**（`MainScreen` 之前注册）：`enabled = true` **恒开**，调 `vm.onSystemBack()` 逐层回退。
 
-改成了只保留 `cleanBase`，然后 `ins + cleanBase`。这一步是对的：**不能再按标题删任何原本歌曲**。但漏了一件事——旧代码那句 `filterNot` 恰好也把 `cleanBase` 里**同一首插入歌自身**删掉了（它和 `ins` 同名），误打误撞避免了重复。
+两个问题叠着：
 
-链条是这样的：
-
-1. 点插入歌曲播放 → `playSongs()` 把整份队列写进 `queueSongs` 和 `snapshots`；
-2. 点该歌的专辑名 / 歌手名 → 因为 `source = SRC_INSERT`（不是 `SRC_NETEASE`），走 `Screen.Album` / `Screen.Artist` **本地按名字分组页**；
-3. `songsForGroup()` 先查 `vm.songs`，查不到就走 `pool = queueSongs.values + nmKnown.values + snapshots.values + downloads…` —— **第 1 步写进去的那首插入歌就在 pool 里**，且 `artist`/`album` 严格相等必然命中；
-4. `InsertLib.mergeByName(artist, album, pool…)` 里 `ins`（索引给出）与 `cleanBase`（pool 去重后）**都含同一个 `ins_xxx` ssid**；
-5. `ins + cleanBase` → 同一个 ssid 出现两遍；
-6. `AppleAlbumBody` / `AppleArtistBody` 的 `LazyColumn` 用 `key = { s.ssid }` → Compose 抛 `IllegalArgumentException: Key "ins_xxx" was already used` → **闪退**。
-
-网易云详情页的 `merge` 同理：缓存快照或翻页残留里混入 `ins_` 条目时也会拼重复。
+1. **职责重复**：`onSystemBack()` 第一步也调 `closeBareOverlay()`，与 A 层是同一件事的第二份实现；B 又与 MainScreen 四个局部 handler 在「播放器 / 栈 / 全量视图」状态上概念重叠（虽然 dispatcher LIFO 让它们不会同时执行，但恒开兜底意味着任意时刻都存在两个「可响应返回」的入口）。
+2. **重复分发**：部分 ROM / 预测式返回把**同一次物理返回连着分发两次**，`OnBackPressedDispatcher` 每次都从最上面重新遍历 → 弹窗连关两个、栈连 `pop` 两层、非首页 Tab 一次直接跳到退出、首页重复 `finish()`。这就是「现在会出现重复」。
 
 ## 改法
 
-**① 数据源：拼接后整体去重，且一首原本歌曲都不删**
+**① 单次返回闸门** —— `MainViewModel.claimBack()`：以 `SystemClock.elapsedRealtime()` 记上次消费时刻，**150ms 内的第二次回调直接吞掉**（不 `finish`、不连退）。A、B 以及 `MainScreen` 四个局部 handler **共六处**全部先过这道闸，一次物理返回全局只消费一次。六处共用同一状态，互不冲突（dispatcher 一次只会调最上面那个 enabled callback）。
 
-`mergeByName` 与 `merge` 的最后一行改为对**拼接结果**再跑一次 `dedupPageSongs`：
+**② 兜底不再恒开** —— 新增 `hasMainBackHandler`（`showPlayer || stack 非空 || currentNmFullView != 0`，即 MainScreen 四个局部 handler 会接管的三种状态）与 `canSystemBackFallback`（`!hasMainBackHandler && !hasBareOverlay`）。B 的 `enabled` 从 `true` 改为该条件，**只在没有任何更高层 handler 会响应时启用**，消除重叠。第一界面仍必然为 true，所以「第一界面按返回即退出」不变。
 
-```kotlin
-return dedupPageSongs(ins + cleanBase)
-// / dedupPageSongs(rest.take(at) + ins + rest.drop(at))
-```
+**③ 去掉重复关闭路径** —— `onSystemBack()` 首行由 `if (closeBareOverlay()) return true` 改为 `if (hasBareOverlay) return true`（只作防御性吞掉，不重复关）；裸覆盖层由 A 层独占。
 
-`dedupPageSongs` 在 26.12.47 已改成：插入曲库条目按「标题+歌手」去重（索引列多遍仍合并），**网易云曲目只按 id 去接口重复对象、全部保留**。所以这一步只消掉「同一首插入歌自身」的重复，不会碰任何原本歌曲，26.12.47 的修复语义完整保留。
+`GoSheet` / `PlayerCardSheet` / WebView / 录制页等**自带** handler 未改 —— 它们 26.12.48 之前就存在，不是本次重复的新因素；且它们的优先级高于 B，B 在它们组合时通常 disabled 或排在后面。
 
-**② UI：列表 key 加位置下标兜底**
+## 等效验证（状态机，含「重复分发」模拟）
 
-`ApplePages.kt` 六处列表（专辑页歌曲、歌手页热门歌曲、专辑横排、相似歌手横排、「查看所有歌曲」全量列表、「查看所有专辑」两列网格）的 key 全部带上 `itemsIndexed` 的位置下标，与 26.12.45 修搜索页时做法一致。今后即使有别的地方再拼出重复 ssid，Compose 也不会崩页。顺手删掉改后不再使用的 `items` import。
+| 场景 | 结果 |
+|---|---|
+| ① 首页按一次 | `finish()` 退出 ✅ |
+| ② 首页重复分发 | 只 finish 一次，第二次被吞 ✅ |
+| ③ 搜索 Tab 重复分发 | **只回首页**，不连跳到退出 ✅ |
+| ④ 2 层栈重复分发 | **一次只 pop 一层**，后续按 3 次逐层 → 回首页 → 退出 ✅ |
+| ⑤ 播放器歌词页重复分发 | **只到封面**，不连着收起 ✅ |
+| ⑥ 歌手全量视图重复分发 | **只退概览**，不连着 pop 页面 ✅ |
+| ⑦ 更新弹窗 + 录制历史同时开、重复分发 | **只关最上一层的更新弹窗** ✅ |
+| ⑧ 更新弹窗盖在播放器上 | 弹窗 → 封面 → 收起 → 退出（不误伤）✅ |
+| ⑨ GoSheet 弹层 + 我的 Tab | 先关弹层 → 回首页 → 退出 ✅ |
+| ⑩ WebView 页内回退 | `goBack` ×2 → 回首页 → 退出 ✅ |
+| ⑪ 正常连按（间隔 300ms） | 仍逐次生效，不被闸门误吞 ✅ |
 
-本地专辑/歌手页与网易云专辑/歌手页共用这两套 Body，`NmUi.kt` 的歌单列表原本就带位置下标，因此跳转链路全覆盖。
+静态检查：`B < MainScreen < A` 注册顺序不变；Screens 四个局部 handler 闸门数 = 4；A/B 闸门、VM 守卫、条件式兜底齐全；三个文件括号平衡与 26.12.48 一致。
 
-## 等效验证
+## 取舍与说明
 
-数据：pool = 2 首**已播放过的插入歌** + 11 首网易云原曲（含 2 首同名不同 id 的「前奏」、1 首与插入歌同名不同歌手的「因为爱情 / 王菲」、1 首同名 Live 版）；索引给出 2 首本专辑插入歌 + 1 首别专辑插入歌。
-
-| 场景 | 修复前（26.12.48） | 修复后 |
-|---|---|---|
-| 本地专辑页列表 | 15 条，`ins_1` / `ins_2` 各重复 1 次 | 13 条，**零重复** ✅ |
-| `LazyColumn` key | `Key "ins_1" was already used` → **闪退** | OK ✅ |
-| 网易云专辑页 `merge` | 同样重复 → 闪退 | 零重复 ✅ |
-| 网易云原本歌曲 | — | **11 / 11 全在** ✅ |
-| 同名不同 id 的「前奏」 | — | 2 首都在 ✅ |
-| 与插入歌同名不同歌手 / 不同版本 | — | 都在 ✅ |
-| 插入歌位置 | — | 专辑页第 1、2 首 ✅ |
-| 歌手页 | — | 25 首原本歌曲全在，插入歌仍第 **21、22** 首 ✅ |
-| 索引内同一首列多遍 | — | 仍合并成 1 首 ✅ |
-| 3 条完全相同 ssid | 旧 key 闪退 | 新位置 key OK ✅ |
-
-静态检查：两个改动文件的括号平衡与 26.12.48 完全一致；`ApplePages.kt` 已无 `items(` 调用。
-
-## 说明
-
-- 从「我的 / 搜索」等入口点插入歌的**封面**时走的是 `openNmSongAlbum()` 的 `SRC_INSERT` 分支（直接进 `Screen.NmSongs` 详情页），那条链路本就走 `filterNot { isInsert }` 的缓存快照，不受本次重复影响；本次修的是**点专辑名 / 歌手名**进的本地分组页，以及 `merge` 拼接残留的通用风险。
-- 位置 key 会让列表插入/重排时少一点动画，与 26.12.45 搜索页的取舍一致。
-- 沙盒直连该域仍 403，**未做实机手势/画面验收**，以 CI 编译＋签名校验为准。建议实机走一遍：播一首插入歌 → 点专辑名 → 应正常进专辑页且不闪退；再点歌手名 → 正常进歌手页。
+- **150ms 内连按两次返回，第二次会被吞**。这是防「同一次返回被分发两次」的必要取舍；正常人手连按间隔远大于 150ms（验证用 300ms 逐次生效）。
+- 若你说的「重复」其实指的是**歌曲/专辑/歌单条目重复**而不是返回行为，请给具体页面和条目名 —— 26.12.47 的「有插入歌曲的专辑丢原曲」修复本版完整保留，未改动任何去重逻辑。
+- 沙盒直连该域仍 403，**未做实机手势验收**，以 CI 编译＋签名校验为准。建议实机走：搜索页按返回（应只回首页）、详情页连按返回（应逐层退）、更新弹窗按返回（应只关弹窗）。
 - 26.12.48 及更早改动全部保留。

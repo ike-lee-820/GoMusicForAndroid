@@ -150,6 +150,9 @@ data class DlStatus(
 /** 网易云搜索每次请求的条数（翻页步长） */
 const val NM_PAGE_SIZE = 20
 
+/** 26.12.52：同时并行下载的歌曲数（同步 / 播放中自动降到 2） */
+private const val DL_PARALLEL = 3
+
 /** 26.11.43 起底栏三个；26.11.82 扩成五个，展示顺序见 HigUi.TAB3_ITEMS */
 const val TAB3_MINE = 0
 const val TAB3_HOME = 1
@@ -6509,7 +6512,17 @@ try {
     )
 
     var downloadTasks by mutableStateOf<List<DownloadTask>>(emptyList()); private set
-    private var dlWorker: Job? = null
+
+    /**
+     * 26.12.52：**并行下载**。
+     * 旧版只有一个 dlWorker「一次只跑一首」，批量下载十几首得一首一首排队。
+     * 现在每个任务一个 Job，同一时刻最多 [DL_PARALLEL] 首在跑；
+     * 歌单同步 / 播放中自动降一档，不和上一版的带宽让路措施打架。
+     * 仅在 Main 线程读写，任务状态、通知栏、下载条统一由 [refreshDlStatus] 汇总。
+     */
+    private val dlJobs = LinkedHashMap<String, Job>()
+    private val dlNoti by lazy { Noti(app).also { it.ensureChannel() } }
+    private fun dlParallel(): Int = if (SyncGate.syncing || isPlaying) 2 else DL_PARALLEL
 
     private fun updateTask(id: String, f: (DownloadTask) -> DownloadTask) {
         downloadTasks = downloadTasks.map { if (it.id == id) f(it) else it }
@@ -6521,7 +6534,7 @@ try {
         val wasRunning = t.state == RUNNING
         updateTask(id) { it.copy(state = CANCEL, error = "") }
         downloading = downloading - t.song.ssid
-        if (wasRunning) dlWorker?.cancel()
+        if (wasRunning) dlJobs[t.id]?.cancel()
         toast("已取消：${t.song.title}")
     }
 
@@ -6549,105 +6562,127 @@ try {
             if (it.state == WAIT || it.state == RUNNING) it.copy(state = CANCEL) else it
         }
         downloading = emptySet()
-        if (running) dlWorker?.cancel()
+        if (running) {
+            dlJobs.values.forEach { it.cancel() }
+            dlJobs.clear()
+        }
         toast("已取消全部下载任务")
     }
 
-    /** 队列驱动器：一次只跑一首，逐首更新任务状态、通知栏与 DownloadBar */
+    /** 汇总所有正在跑的任务，写下载条与通知栏（仅 Main 线程调用） */
+    private fun refreshDlStatus() {
+        val run = downloadTasks.filter { it.state == RUNNING }
+        if (run.isEmpty()) {
+            dlStatus = null
+            dlNoti.cancel()
+            return
+        }
+        val done = run.sumOf { it.done.coerceAtLeast(0L) }
+        val size = run.filter { it.size > 0L }.sumOf { it.size }
+        val bps = run.sumOf { it.bps }
+        val total = downloadTasks.size
+        val index = downloadTasks.indexOfFirst { it.id == run.first().id } + 1
+        val title = if (run.size == 1) run.first().song.title else "${run.size} 首并行下载"
+        dlStatus = DlStatus(title, index, total, done, if (size > 0L) size else -1L, bps)
+        val pct = if (size > 0L) (done * 100 / size).toInt().coerceIn(0, 100) else -1
+        dlNoti.progress(
+            title, index, total, pct, Noti.speed(bps),
+            if (size > 0L) "${Noti.size(done)} / ${Noti.size(size)}" else Noti.size(done),
+        )
+    }
+
+    /** 跑完一条任务：进度 → 落盘记录 → 状态 → 通知 → 补译文 */
+    private suspend fun runDownloadTask(t: DownloadTask) {
+        var lastBytes = 0L
+        var lastTime = System.currentTimeMillis()
+        val r = runCatching {
+            // 26.12.39：download 新增 urlOverride / audioSource 后，
+            // trailing lambda 会被当成最后一个 File? 参数，必须显式命名。
+            LocalLib.download(app, t.song, t.quality, onProgress = { got, size ->
+                val now = System.currentTimeMillis()
+                val dt = now - lastTime
+                if (dt < 400 && got < size) return@download
+                val bps = if (dt > 0) (got - lastBytes) * 1000 / dt else 0
+                lastBytes = got
+                lastTime = now
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    updateTask(t.id) { it.copy(done = got, size = size, bps = bps) }
+                    refreshDlStatus()
+                }
+            })
+        }
+        var rec: DownloadRecord? = null
+        withContext(Dispatchers.Main) {
+            val cur = downloadTasks.firstOrNull { it.id == t.id }
+            downloading = downloading - t.song.ssid
+            if (cur?.state == CANCEL) {
+                dlNoti.done("${t.song.title} 已取消")
+            } else r.fold(
+                onSuccess = { rc ->
+                    val l = prefs.downloads.filter {
+                        !(it.ssid == rc.ssid && it.quality == rc.quality)
+                    } + rc
+                    prefs.downloads = l
+                    downloads = l
+                    if (offline) songs = LocalLib.songs(app, l)
+                    rec = rc
+                    updateTask(t.id) { it.copy(state = DONE, error = "") }
+                    insertDownloadedSong(rc)
+                    dlNoti.done("${t.song.title} 下载完成")
+                    toast("已下载：${t.song.title}（${qualityLabel(rc.quality)}）")
+                },
+                onFailure = { e ->
+                    updateTask(t.id) {
+                        it.copy(state = FAIL, error = e.message.orEmpty())
+                    }
+                    dlNoti.done("${t.song.title} 下载失败")
+                    toast("下载失败：${t.song.title}")
+                },
+            )
+        }
+        rec?.let { ensureTranslations(listOf(t.song to it)) }
+    }
+
+    /** 队列驱动器：补满并行槽位，每完成一条立刻补下一条 */
     private fun pumpDownloads() {
-try {
-        if (dlWorker?.isActive == true) return
-        dlWorker = viewModelScope.launch(Dispatchers.IO) {
-            val noti = Noti(app)
-            noti.ensureChannel()
-            val done = ArrayList<Pair<Song, DownloadRecord>>()
+        viewModelScope.launch(Dispatchers.Main.immediate) {
             try {
-                while (true) {
-                    val t = withContext(Dispatchers.Main) {
-                        downloadTasks.firstOrNull { it.state == WAIT }
-                    } ?: break
-                    val (index, totalAll) = withContext(Dispatchers.Main) {
-                        val i = downloadTasks.indexOfFirst { it.id == t.id } + 1
-                        i to downloadTasks.size
+                dlJobs.entries.removeAll { !it.value.isActive }
+                val room = dlParallel() - dlJobs.size
+                if (room <= 0) return@launch
+                val todo = downloadTasks
+                    .filter { it.state == WAIT && !dlJobs.containsKey(it.id) }
+                    .take(room)
+                if (todo.isEmpty()) { refreshDlStatus(); return@launch }
+                todo.forEach { t ->
+                    updateTask(t.id) {
+                        it.copy(state = RUNNING, done = 0L, size = -1L, bps = 0L, error = "")
                     }
-                    withContext(Dispatchers.Main) {
-                        updateTask(t.id) {
-                            it.copy(state = RUNNING, done = 0L, size = -1L, bps = 0L, error = "")
-                        }
-                        dlStatus = DlStatus(t.song.title, index, totalAll, 0L, -1L, 0L)
-                    }
-                    noti.progress(t.song.title, index, totalAll, -1, "", "")
-                    var lastBytes = 0L
-                    var lastTime = System.currentTimeMillis()
-                    val r = runCatching {
-                        // 26.12.39：download 新增 urlOverride / audioSource 后，
-                        // trailing lambda 会被当成最后一个 File? 参数，必须显式命名。
-                        LocalLib.download(app, t.song, t.quality, onProgress = { got, size ->
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastTime
-                            if (dt < 400 && got < size) return@download
-                            val bps = if (dt > 0) (got - lastBytes) * 1000 / dt else 0
-                            lastBytes = got
-                            lastTime = now
-                            val pct = if (size > 0) (got * 100 / size).toInt() else -1
-                            viewModelScope.launch(Dispatchers.Main) {
-                                updateTask(t.id) { it.copy(done = got, size = size, bps = bps) }
-                                dlStatus = DlStatus(t.song.title, index, totalAll, got, size, bps)
-                                noti.progress(
-                                    t.song.title, index, totalAll, pct,
-                                    Noti.speed(bps),
-                                    if (size > 0) "${Noti.size(got)} / ${Noti.size(size)}" else Noti.size(got),
-                                )
-                            }
-                        })
-                    }
-                    withContext(Dispatchers.Main) {
-                        val cur = downloadTasks.firstOrNull { it.id == t.id }
-                        downloading = downloading - t.song.ssid
-                        if (cur?.state == CANCEL) {
-                            noti.done("${t.song.title} 已取消")
-                        } else r.fold(
-                            onSuccess = { rec ->
-                                val l = prefs.downloads.filter {
-                                    !(it.ssid == rec.ssid && it.quality == rec.quality)
-                                } + rec
-                                prefs.downloads = l
-                                downloads = l
-                                if (offline) songs = LocalLib.songs(app, l)
-                                done += t.song to rec
-                                updateTask(t.id) { it.copy(state = DONE, error = "") }
-                                insertDownloadedSong(rec)
-                                noti.done("${t.song.title} 下载完成")
-                                toast("已下载：${t.song.title}（${qualityLabel(rec.quality)}）")
-                            },
-                            onFailure = { e ->
-                                updateTask(t.id) {
-                                    it.copy(state = FAIL, error = e.message.orEmpty())
+                    val job = viewModelScope.launch(Dispatchers.IO) {
+                        try {
+                            runDownloadTask(t)
+                        } finally {
+                            withContext(Dispatchers.Main + NonCancellable) {
+                                // 只清自己这条，绝不误伤其它并行中的任务
+                                downloadTasks = downloadTasks.map {
+                                    if (it.id == t.id && it.state == RUNNING) {
+                                        downloading = downloading - it.song.ssid
+                                        it.copy(state = CANCEL)
+                                    } else it
                                 }
-                                noti.done("${t.song.title} 下载失败")
-                                toast("下载失败：${t.song.title}")
-                            },
-                        )
+                                dlJobs.remove(t.id)
+                                refreshDlStatus()
+                                pumpDownloads()
+                            }
+                        }
                     }
+                    dlJobs[t.id] = job
                 }
-            } finally {
-                // 取消当前任务时清理「仍停在 running」的那条，并接着跑剩下的队列
-                withContext(Dispatchers.Main + NonCancellable) {
-                    downloadTasks = downloadTasks.map {
-                        if (it.state == RUNNING) {
-                            downloading = downloading - it.song.ssid
-                            it.copy(state = CANCEL)
-                        } else it
-                    }
-                    dlStatus = null
-                    noti.cancel()
-                    dlWorker = null
-                    if (downloadTasks.any { it.state == WAIT }) pumpDownloads()
-                }
-                if (done.isNotEmpty()) ensureTranslations(done)
+                refreshDlStatus()
+            } catch (e: Throwable) {
+                Robustness.log("MainViewModel.pumpDownloads", e)
             }
         }
-} catch (e: Throwable) { Robustness.log("MainViewModel.pumpDownloads", e); throw e }
     }
 
     /** 重新下载某一音质（文件丢失 / 损坏时用） */

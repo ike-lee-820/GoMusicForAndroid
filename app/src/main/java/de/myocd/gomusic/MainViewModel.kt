@@ -5449,19 +5449,25 @@ try {
     private fun uploadLocalPlaylist(localId: String) {
         if (!canSyncCloud()) return
         val p = playlists.firstOrNull { it.id == localId } ?: return
+        // 26.12.54：同一张歌单只 create 一次，避免重复建出同名云端歌单
+        if (p.nmId > 0L || !uploadInFlight.add(localId)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val index = withContext(Dispatchers.Main) {
-                songsByIds(p.songs).associateBy { it.ssid }
-            }
-            val pid = runCatching { Netease.playlistCreate(cloudName(p)) }.getOrDefault(0L)
-            if (pid <= 0L) return@launch
-            val (ids, _) = resolveUploadIds(p.songs, index)
-            if (ids.isNotEmpty()) Netease.playlistAddBatch(pid, ids)
-            withContext(Dispatchers.Main) {
-                savePl(playlists.map {
-                    if (it.id == localId && it.nmId <= 0L)
-                        it.copy(nmId = pid, cloudBase = cloudName(it)) else it
-                })
+            try {
+                val index = withContext(Dispatchers.Main) {
+                    songsByIds(p.songs).associateBy { it.ssid }
+                }
+                val pid = runCatching { Netease.playlistCreate(cloudName(p)) }.getOrDefault(0L)
+                if (pid <= 0L) return@launch
+                val (ids, _) = resolveUploadIds(p.songs, index)
+                if (ids.isNotEmpty()) Netease.playlistAddBatch(pid, ids)
+                withContext(Dispatchers.Main) {
+                    savePl(playlists.map {
+                        if (it.id == localId && it.nmId <= 0L)
+                            it.copy(nmId = pid, cloudBase = cloudName(it)) else it
+                    })
+                }
+            } finally {
+                uploadInFlight.remove(localId)
             }
         }
     }
@@ -5484,6 +5490,9 @@ try {
 
     /** ssid -> 解析出的网易云歌曲 id（缓存，避免每次同步重复搜索） */
     private val uploadIdCache = ConcurrentHashMap<String, Long>()
+
+    /** 26.12.54：正在 create 云端歌单的本地 id，防并发/重复触发建出多张同名歌单 */
+    private val uploadInFlight = ConcurrentHashMap.newKeySet<String>()
 
     /** 把一个本地 ssid 尽量解析成网易云歌曲 id：本地歌按歌名+歌手搜索映射 */
     private fun resolveUploadId(ssid: String, index: Map<String, Song>): Long {
@@ -5635,6 +5644,20 @@ try {
         return Triple(paired, conflicted, failed)
     }
 
+    /**
+     * 26.12.54：云端歌单下载到本地时的**唯一**展示名。
+     * 旧写法只要重名就一律 `标题 + " 云"`，云端存在多张同名歌单（或同名
+     * 歌单被反复下载）时会堆出一大堆统一名称的「云」歌单。现在按已占用
+     * 名字递增编号，且绝不返回列表里已有的名字。
+     */
+    private fun cloudDisplayName(title: String, taken: Collection<String>): String {
+        val base = if (title in taken) title + CLOUD_TAG else title
+        if (base !in taken) return base
+        var i = 2
+        while ("$base($i)" in taken) i++
+        return "$base($i)"
+    }
+
     /** 本地封面（content:// 或文件）→ 字节，供上传云端封面 */
     private fun coverBytesOf(local: String?): ByteArray? {
         if (local.isNullOrBlank() || local.startsWith("http")) return null
@@ -5722,8 +5745,7 @@ try {
                         withContext(Dispatchers.Main) {
                             val l = playlists.toMutableList()
                             if (l.none { it.nmId == c.cloudId }) {
-                                val name = if (l.any { it.name == c.cloudName })
-                                    c.cloudName + CLOUD_TAG else c.cloudName
+                                val name = cloudDisplayName(c.cloudName, l.map { it.name })
                                 l.add(
                                     Playlist(
                                         id = UUID.randomUUID().toString(), name = name,
@@ -5792,6 +5814,7 @@ try {
                 withContext(Dispatchers.Main) {
                     val l = playlists.toMutableList()
                     for ((g, songs) in fetched) {
+                        // 26.12.54：按云端 id 严格去重
                         if (l.any { it.nmId == g.nmId }) continue
                         // 26.12.53：声明有歌却一首都没拉回来 = 这次请求失败，
                         // 别在下载一个 0 首的空歌单
@@ -5799,11 +5822,19 @@ try {
                             NmLog.note("歌单 ${g.nmId} 曲目拉取失败，跳过下载空歌单")
                             continue
                         }
-                        val clash = l.any { it.name == g.title || it.cloudBase == g.title }
+                        val ss = songs.map { it.ssid }
+                        // 26.12.54：同名 + 曲目完全一致的云端副本不再重复落一份
+                        if (l.any {
+                                it.cloudBase == g.title && it.songs.toSet() == ss.toSet()
+                            }) {
+                            NmLog.note("歌单 ${g.nmId} 与已有云端副本同名同曲，跳过下载")
+                            continue
+                        }
+                        val name = cloudDisplayName(g.title, l.map { it.name })
                         l.add(
                             Playlist(
                                 id = UUID.randomUUID().toString(),
-                                name = if (clash) g.title + CLOUD_TAG else g.title,
+                                name = name,
                                 songs = songs.map { it.ssid }, cover = g.cover,
                                 nmId = g.nmId, cloudBase = g.title,
                                 cloudReadOnly = g.readOnly, cloudStamp = g.cloudStamp,
@@ -6101,12 +6132,14 @@ try {
                     } else if (g.trackCount > 0 && cloudSsids.isEmpty()) {
                         // 26.12.53：云端曲目拉取失败不算「新歌单」，跳过
                         NmLog.note("歌单 ${g.nmId} 曲目拉取失败，跳过下载空歌单")
+                    } else if (local.any {
+                            it.cloudBase == g.title &&
+                                it.songs.toSet() == cloudSsids.toSet()
+                        }) {
+                        // 26.12.54：同名同曲的云端副本已存在，不再堆「云」歌单
+                        NmLog.note("歌单 ${g.nmId} 与已有云端副本同名同曲，跳过")
                     } else {
-                        val clash = local.any {
-                            it.nmId != g.nmId &&
-                                (it.name == g.title || it.cloudBase == g.title)
-                        }
-                        val name = if (clash) g.title + CLOUD_TAG else g.title
+                        val name = cloudDisplayName(g.title, local.map { it.name })
                         local.add(
                             Playlist(
                                 id = UUID.randomUUID().toString(),
@@ -6212,6 +6245,86 @@ try {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { Netease.playlistOrder(ids) }
         }
+    }
+
+    // ===================================================================
+    // 26.12.54：歌单批量管理（多选 / 全选 / 批量删除 / 批量导出）
+    // ===================================================================
+
+    /** 是否处于批量管理模式 */
+    var plManageMode by mutableStateOf(false); private set
+    /** 批量模式下勾选的本地歌单 id */
+    var plChecked by mutableStateOf<Set<String>>(emptySet()); private set
+
+    fun setPlManageMode(on: Boolean) {
+        plManageMode = on
+        if (!on) plChecked = emptySet()
+    }
+
+    fun togglePlChecked(id: String) {
+        plChecked = if (id in plChecked) plChecked - id else plChecked + id
+    }
+
+    fun checkAllPlaylists() {
+        plChecked = playlists.map { it.id }.toSet()
+    }
+
+    fun invertPlSelection() {
+        plChecked = playlists.map { it.id }.toSet() - plChecked
+    }
+
+    /** 勾选中的歌单（按当前列表顺序，便于直接复用导出弹层） */
+    fun checkedPlaylistIds(): List<String> =
+        playlists.filter { it.id in plChecked }.map { it.id }
+
+    /**
+     * 批量删除勾选的歌单。
+     *
+     * [localOnly] = true：只从本地列表移除并把云端 id 记进黑名单屏蔽，
+     * **绝不发云端删除接口**（适合清理同步异常产生的一堆重复「云」歌单，
+     * 云端原本的歌单保留，但不会再被同步拉回来）。
+     * [localOnly] = false：与逐张删除等价，云端那份也删（失败自动进待删重放队列）。
+     * 两种都跳过「我喜欢的音乐」特殊歌单，且只在最后发一次云端顺序同步。
+     */
+    fun batchDeletePlaylists(localOnly: Boolean): Int {
+        val ids = plChecked.toSet()
+        if (ids.isEmpty()) { toast("还没有勾选歌单"); return 0 }
+        val targets = playlists.filter {
+            it.id in ids &&
+                it.cloudBase != "我喜欢的音乐" &&
+                it.name.removeSuffix(CLOUD_TAG) != "我喜欢的音乐"
+        }
+        if (targets.isEmpty()) { toast("没有可删除的歌单"); return 0 }
+        val rm = targets.map { it.id }.toSet()
+        savePl(playlists.filterNot { it.id in rm })
+        // 清掉这些歌单可能留下的待决冲突，否则点进不存在的歌单会卡住
+        prefs.nmPendingConflicts = prefs.nmPendingConflicts.filterNot { it.localId in rm }
+        val pids = targets.mapNotNull { it.nmId.takeIf { v -> v > 0L } }
+        if (pids.isNotEmpty()) {
+            prefs.nmDeletedPids = prefs.nmDeletedPids + pids.map { it.toString() }
+        }
+        if (!localOnly && pids.isNotEmpty()) {
+            prefs.nmPendingDeletePids = prefs.nmPendingDeletePids + pids.map { it.toString() }
+            if (canSyncCloud()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val ok = HashSet<Long>()
+                    pids.forEach { pid ->
+                        if (runCatching { deleteCloudPlaylist(pid) }.getOrDefault(false)) ok += pid
+                    }
+                    prefs.nmPendingDeletePids = prefs.nmPendingDeletePids
+                        .filterNot { (it.toLongOrNull() ?: 0L) in ok }.toSet()
+                }
+            }
+            syncPlaylistOrder()
+        }
+        plChecked = emptySet()
+        plManageMode = false
+        toast(
+            if (localOnly) "已从本地移除 ${targets.size} 个歌单（云端保留）"
+            else "已删除 ${targets.size} 个歌单"
+        )
+        NmLog.note("批量删除歌单 ${targets.size} 个 localOnly=$localOnly")
+        return targets.size
     }
 
     /** 歌单整体上移 / 下移，并同步云端顺序 */

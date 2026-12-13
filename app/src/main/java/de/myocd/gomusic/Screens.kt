@@ -1348,6 +1348,12 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
     // 导出支持一次选多个歌单；null = 弹层未打开
     var exporting by remember { mutableStateOf(false) }
     var exportPicked by remember { mutableStateOf(setOf<String>()) }
+    // 26.12.54：批量管理（多选清理重复「云」歌单）
+    var batchDeleteAsk by remember { mutableStateOf(false) }
+    // 批量模式下系统返回先退出多选，不直接退页；与 26.12.50 共用单次返回闸门
+    BackHandler(enabled = vm.plManageMode) {
+        if (vm.claimBack()) vm.setPlManageMode(false)
+    }
 
     LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = PaddingValues(bottom = 8.dp)) {
         item {
@@ -1369,6 +1375,38 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
                 }
                 Spacer(Modifier.width(8.dp))
                 GoButton("强制全部同步", icon = Icons.Outlined.Refresh) { vm.syncNmPlaylists(force = true) }
+                Spacer(Modifier.width(8.dp))
+                GoButton(
+                    if (vm.plManageMode) "退出批量" else "批量管理",
+                    icon = if (vm.plManageMode) Icons.Outlined.Close else Icons.Outlined.Edit,
+                ) { vm.setPlManageMode(!vm.plManageMode) }
+            }
+        }
+        // 批量操作条：勾选数 / 全选 / 反选 / 导出 / 删除
+        if (vm.plManageMode) {
+            item {
+                Row(
+                    Modifier
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Txt("已选 ${vm.plChecked.size} / ${vm.playlists.size}", 13, color = go.muted)
+                    HS(10)
+                    GoButton("全选") { vm.checkAllPlaylists() }
+                    HS(6)
+                    GoButton("反选") { vm.invertPlSelection() }
+                    HS(6)
+                    GoButton("导出所选") {
+                        exportPicked = vm.plChecked
+                        exporting = true
+                    }
+                    HS(6)
+                    GoButton("删除所选", primary = true) {
+                        if (vm.plChecked.isEmpty()) vm.toast("还没有勾选歌单")
+                        else batchDeleteAsk = true
+                    }
+                }
             }
         }
         itemsIndexed(list, key = { _, p -> p.id }, contentType = { _, _ -> "playlist" }) { _, p ->
@@ -1392,10 +1430,24 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
                 // 26.11.70：收藏 / 订阅歌单在本地标出来，避免和自建歌单混淆
                 "${songs.size} 首${if (p.cloudReadOnly) " · 云端收藏" else ""}",
                 p.cover ?: songs.firstNotNullOfOrNull { it.coverUrl },
-                onClick = { vm.openPlaylist(p.id) },
+                onClick = {
+                    if (vm.plManageMode) vm.togglePlChecked(p.id) else vm.openPlaylist(p.id)
+                },
                 onAdd = null,
                 trailing = {
-                    Box {
+                    if (vm.plManageMode) {
+                        val sel = p.id in vm.plChecked
+                        Box(
+                            Modifier.size(22.dp).clip(RoundedCornerShape(6.dp))
+                                .background(if (sel) go.primary else go.surfaceHi),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (sel) Box(
+                                Modifier.size(10.dp).clip(RoundedCornerShape(3.dp))
+                                    .background(Color(0xFF1A1A1A)),
+                            )
+                        }
+                    } else Box {
                         IconBtn(Icons.Outlined.MoreVert, "更多操作") { menu = true }
                         DropdownMenu(menu, { menu = false }, Modifier.background(go.surface)) {
                             DropdownMenuItem(text = { Text(S("重命名"), color = go.on) }, onClick = { menu = false; renaming = p })
@@ -1436,6 +1488,45 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
     // 导出：选歌单（可多选）后复制还原字符
     if (exporting) {
         ExportPlaylistSheet(vm, exportPicked, { exporting = false }) { exportPicked = it }
+    }
+    // 26.12.54：批量删除，区分「仅本地移除」与「连云端一起删」
+    if (batchDeleteAsk) {
+        BatchDeleteSheet(vm, vm.plChecked.size) { batchDeleteAsk = false }
+    }
+}
+
+/**
+ * 26.12.54：批量删除确认。
+ *
+ * 「仅本地移除」专门用来清理同步异常产生的一堆重复「云」歌单：本地一次清掉，
+ * 云端原歌单保留、也不会再被同步拉回来；「同步删除云端」与逐张删除等价。
+ */
+@Composable
+fun BatchDeleteSheet(vm: MainViewModel, count: Int, onDismiss: () -> Unit) {
+    val go = LocalGo.current
+    GoSheet(onDismiss, "批量删除歌单") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 20.dp)) {
+            Txt("已选中 $count 个歌单", 17, weight = FontWeight.SemiBold)
+            VS(10)
+            Txt(
+                "仅本地移除：云端歌单保留，但会屏蔽不再同步拉回，适合清理重复的「云」歌单。",
+                13, color = go.muted,
+            )
+            VS(8)
+            Txt("同步删除云端：本地与网易云对应歌单一起删除，失败会自动重试。", 13, color = go.muted)
+            VS(20)
+            GoButton("同步删除云端", primary = true) {
+                vm.batchDeletePlaylists(false)
+                onDismiss()
+            }
+            VS(10)
+            GoButton("仅本地移除") {
+                vm.batchDeletePlaylists(true)
+                onDismiss()
+            }
+            VS(10)
+            GoButton("取消") { onDismiss() }
+        }
     }
 }
 

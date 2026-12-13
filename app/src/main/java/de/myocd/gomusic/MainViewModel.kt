@@ -5539,14 +5539,314 @@ try {
 
     private fun canSyncCloud(): Boolean = nmOn && prefs.nmCookie.isNotBlank()
 
+    // ===================================================================
+    // 26.12.53：进入应用「获取歌单信息」→ 同名配对 / 登记冲突
+    // ===================================================================
+
+    /** 点进歌单时弹出的待决冲突（同名但信息不一致） */
+    var playlistConflictReq by mutableStateOf<PlaylistConflict?>(null); private set
+
+    fun dismissPlaylistConflict() { playlistConflictReq = null }
+
+    /**
+     * 26.12.53：歌单点击统一入口。
+     * 有未决冲突就先问「保留本地 / 保留网易云 / 共存」，选完再进页面；
+     * 没有冲突保持原来的直接进页行为。
+     */
+    fun openPlaylist(id: String) {
+        val c = prefs.nmPendingConflicts.firstOrNull { it.localId == id }
+        if (c != null) { playlistConflictReq = c; return }
+        stack.add(Screen.PlaylistPage(id))
+    }
+
+    private fun dropPlaylistConflict(localId: String) {
+        prefs.nmPendingConflicts = prefs.nmPendingConflicts.filterNot { it.localId == localId }
+    }
+
+    /**
+     * 把云端歌单与本地歌单按**同名**配对：
+     *  · 歌曲集合一致 → 直接把云端 id 赋予本地（cloudBase / cloudStamp /
+     *    cloudReadOnly 一并存好），云端那份不再重复下载；
+     *  · 信息不一致 → 只**登记**待决冲突（连云端曲目一起存下），不动本地、
+     *    不下载云端，等用户点进该歌单再问；
+     *  · 云端拉取曲目失败（声明有歌却返回空）→ 本轮不判，留给下一次同步，
+     *    绝不把「请求失败」当成「云端空歌单」去覆盖本地。
+     *
+     * 返回 (已自动配对的云端 id 集合, 已登记冲突的云端 id 集合)。
+     */
+    private suspend fun pairCloudPlaylists(
+        cloud: List<Group>,
+    ): Triple<Set<Long>, Set<Long>, Set<Long>> {
+        val paired = HashSet<Long>()
+        val conflicted = HashSet<Long>()
+        /** 云端曲目没取回来的，本轮既不判冲突也不下载空歌单 */
+        val failed = HashSet<Long>()
+        if (cloud.isEmpty()) return Triple(paired, conflicted, failed)
+        val deleted = prefs.nmDeletedPids
+        val conflicts = prefs.nmPendingConflicts.toMutableList()
+        for (g in cloud) {
+            if (g.cloudLike || g.nmId <= 0L || g.nmId.toString() in deleted) continue
+            val local = withContext(Dispatchers.Main) { playlists.toList() }
+            // 已经按 id 配好对的，不再重复处理
+            if (local.any { it.nmId == g.nmId }) { paired += g.nmId; continue }
+            val same = local.filter {
+                it.nmId <= 0L && (cloudName(it) == g.title || it.name == g.title)
+            }
+            if (same.isEmpty()) continue
+            val cloudSongs = runCatching { Netease.playlistSongs(g.nmId) }
+                .getOrDefault(emptyList())
+            if (g.trackCount > 0 && cloudSongs.isEmpty()) {
+                failed += g.nmId
+                NmLog.note("歌单 ${g.nmId} 云端曲目拉取失败，本轮不判同名冲突、不下载空歌单")
+                continue
+            }
+            val cloudSsids = cloudSongs.map { it.ssid }
+            // 一张云端歌单只对应一个本地歌单，取第一个同名者
+            val pl = same.first()
+            if (pl.songs.toSet() == cloudSsids.toSet()) {
+                withContext(Dispatchers.Main) {
+                    savePl(playlists.map {
+                        if (it.id == pl.id) it.copy(
+                            nmId = g.nmId, cloudBase = g.title,
+                            cloudStamp = g.cloudStamp, cloudReadOnly = g.readOnly,
+                        ) else it
+                    })
+                    rememberSongs(cloudSongs)
+                }
+                paired += g.nmId
+                NmLog.note("歌单同名且歌曲一致，赋予云端 id：${pl.name} -> ${g.nmId}")
+            } else {
+                conflicts.removeAll { it.localId == pl.id || it.cloudId == g.nmId }
+                conflicts.add(
+                    PlaylistConflict(
+                        localId = pl.id, cloudId = g.nmId, cloudName = g.title,
+                        cloudCover = g.cover, cloudSongs = cloudSsids,
+                        cloudStamp = g.cloudStamp, cloudReadOnly = g.readOnly,
+                    )
+                )
+                conflicted += g.nmId
+                withContext(Dispatchers.Main) { rememberSongs(cloudSongs) }
+                NmLog.note(
+                    "歌单同名但信息不一致，登记冲突：${pl.name} 本地 ${pl.songs.size} / 云端 ${cloudSsids.size}"
+                )
+            }
+        }
+        prefs.nmPendingConflicts = conflicts
+        return Triple(paired, conflicted, failed)
+    }
+
+    /** 本地封面（content:// 或文件）→ 字节，供上传云端封面 */
+    private fun coverBytesOf(local: String?): ByteArray? {
+        if (local.isNullOrBlank() || local.startsWith("http")) return null
+        return runCatching {
+            app.contentResolver.openInputStream(Uri.parse(local))?.use { it.readBytes() }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * 26.12.53：解决同名冲突。
+     * 0 保留本地 → 本地信息**完全上传覆盖云端**并储存云端 id；
+     * 1 保留网易云 → 云端信息覆盖本地并赋予 id；
+     * 2 共存 → 新建云端歌单、新 id 赋予本地版本并上传，原云端歌单另存一份到本地。
+     * 三种都会清掉该冲突，随后进入歌单页。
+     */
+    fun resolvePlaylistConflict(choice: Int) {
+        val c = playlistConflictReq ?: return
+        playlistConflictReq = null
+        val pl = playlists.firstOrNull { it.id == c.localId }
+        if (pl == null) { dropPlaylistConflict(c.localId); return }
+        Netease.cookie = prefs.nmCookie
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                when (choice) {
+                    0 -> {
+                        withContext(Dispatchers.Main) {
+                            savePl(playlists.map {
+                                if (it.id == c.localId) it.copy(
+                                    nmId = c.cloudId, cloudBase = pl.name,
+                                    cloudStamp = c.cloudStamp,
+                                    cloudReadOnly = c.cloudReadOnly,
+                                ) else it
+                            })
+                        }
+                        if (!c.cloudReadOnly && Netease.playlistWritable(c.cloudId)) {
+                            runCatching { Netease.playlistUpdate(c.cloudId, pl.name) }
+                            val index = withContext(Dispatchers.Main) {
+                                songsByIds(pl.songs).associateBy { it.ssid }
+                            }
+                            val (ids, miss) = resolveUploadIds(pl.songs, index)
+                            val cloudIds = c.cloudSongs.mapNotNull { neteaseIdOf(it) }
+                                .filter { it > 0L }.toSet()
+                            val set = ids.toSet()
+                            val toAdd = ids.filter { it !in cloudIds }.distinct()
+                            val toDel = cloudIds.filter { it !in set }
+                            if (toAdd.isNotEmpty()) runCatching { Netease.playlistAddBatch(c.cloudId, toAdd) }
+                            if (toDel.isNotEmpty()) runCatching { Netease.playlistDel(c.cloudId, toDel) }
+                            if (miss == 0 && ids.size >= 2)
+                                runCatching { Netease.songOrder(c.cloudId, ids) }
+                            coverBytesOf(pl.cover)?.let {
+                                runCatching { Netease.playlistCover(c.cloudId, it) }
+                            }
+                        }
+                        NmLog.note("冲突[保留本地]：${pl.name} 已覆盖云端 ${c.cloudId}")
+                    }
+                    1 -> {
+                        withContext(Dispatchers.Main) {
+                            savePl(playlists.map {
+                                if (it.id == c.localId) it.copy(
+                                    name = c.cloudName, songs = c.cloudSongs,
+                                    cover = c.cloudCover, nmId = c.cloudId,
+                                    cloudBase = c.cloudName, cloudStamp = c.cloudStamp,
+                                    cloudReadOnly = c.cloudReadOnly,
+                                ) else it
+                            })
+                        }
+                        NmLog.note("冲突[保留网易云]：${c.cloudName} 已覆盖本地并赋予 ${c.cloudId}")
+                    }
+                    2 -> {
+                        val pid = runCatching { Netease.playlistCreate(pl.name) }.getOrDefault(0L)
+                        if (pid > 0L) {
+                            val index = withContext(Dispatchers.Main) {
+                                songsByIds(pl.songs).associateBy { it.ssid }
+                            }
+                            val (ids, _) = resolveUploadIds(pl.songs, index)
+                            if (ids.isNotEmpty()) Netease.playlistAddBatch(pid, ids)
+                            withContext(Dispatchers.Main) {
+                                savePl(playlists.map {
+                                    if (it.id == c.localId && it.nmId <= 0L)
+                                        it.copy(nmId = pid, cloudBase = pl.name) else it
+                                })
+                            }
+                        }
+                        // 云端那份也留下来，才是「两者共存」
+                        withContext(Dispatchers.Main) {
+                            val l = playlists.toMutableList()
+                            if (l.none { it.nmId == c.cloudId }) {
+                                val name = if (l.any { it.name == c.cloudName })
+                                    c.cloudName + CLOUD_TAG else c.cloudName
+                                l.add(
+                                    Playlist(
+                                        id = UUID.randomUUID().toString(), name = name,
+                                        songs = c.cloudSongs, cover = c.cloudCover,
+                                        nmId = c.cloudId, cloudBase = c.cloudName,
+                                        cloudReadOnly = c.cloudReadOnly,
+                                        cloudStamp = c.cloudStamp,
+                                    )
+                                )
+                            }
+                            savePl(l)
+                        }
+                        NmLog.note("冲突[共存]：本地版本 -> 新云端 $pid，原云端 ${c.cloudId} 另存本地")
+                    }
+                }
+                dropPlaylistConflict(c.localId)
+                withContext(Dispatchers.Main) {
+                    toast("歌单冲突已处理")
+                    stack.add(Screen.PlaylistPage(c.localId))
+                }
+            } catch (e: Throwable) {
+                Robustness.log("MainViewModel.resolvePlaylistConflict", e)
+            }
+        }
+    }
+
+    /**
+     * 26.12.53：**首次进入应用**获取歌单信息。
+     * 只跑一次（nmFirstSyncDone）：同名配对 / 登记冲突 → 云端独有下载 →
+     * 本地独有上传。之后进入应用 / 回前台都不再拉云端覆盖本地，
+     * 一切修改以本地为准、每处修改即时上传；只有手动「强制全部同步」才重跑全量。
+     */
+    private fun initialPlaylistSync() {
+        if (!canSyncCloud() || offline || nmSyncing || prefs.nmFirstSyncDone) return
+        nmSyncing = true
+        SyncGate.begin()
+        Netease.cookie = prefs.nmCookie
+        // 只在主线程取一次是否正在播放，作为本轮批并发的依据
+        val playing = isPlaying
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                var uid = prefs.nmUid
+                if (uid <= 0L) {
+                    uid = runCatching { Netease.uid() }.getOrDefault(0L)
+                    if (uid > 0L) prefs.nmUid = uid
+                }
+                if (uid <= 0L) { NmLog.note("首同步取不到 uid，下次进入再试"); return@launch }
+                val cloudAll = runCatching { Netease.userPlaylists(uid) }.getOrDefault(emptyList())
+                val (paired, conflicted, failed) = pairCloudPlaylists(cloudAll)
+                val deleted = prefs.nmDeletedPids
+                val mine = cloudAll.filterNot {
+                    it.cloudLike || it.nmId.toString() in deleted ||
+                        it.nmId in paired || it.nmId in conflicted || it.nmId in failed
+                }
+                // 云端独有 → 下载到本地
+                val fetched = ArrayList<Pair<Group, List<Song>>>()
+                mine.chunked(if (playing) 2 else 4).forEach { batch ->
+                    val part = coroutineScope {
+                        batch.map { g -> async {
+                            g to runCatching { Netease.playlistSongs(g.nmId) }
+                                .getOrDefault(emptyList())
+                        } }.awaitAll()
+                    }
+                    fetched.addAll(part)
+                }
+                withContext(Dispatchers.Main) {
+                    val l = playlists.toMutableList()
+                    for ((g, songs) in fetched) {
+                        if (l.any { it.nmId == g.nmId }) continue
+                        // 26.12.53：声明有歌却一首都没拉回来 = 这次请求失败，
+                        // 别在下载一个 0 首的空歌单
+                        if (g.trackCount > 0 && songs.isEmpty()) {
+                            NmLog.note("歌单 ${g.nmId} 曲目拉取失败，跳过下载空歌单")
+                            continue
+                        }
+                        val clash = l.any { it.name == g.title || it.cloudBase == g.title }
+                        l.add(
+                            Playlist(
+                                id = UUID.randomUUID().toString(),
+                                name = if (clash) g.title + CLOUD_TAG else g.title,
+                                songs = songs.map { it.ssid }, cover = g.cover,
+                                nmId = g.nmId, cloudBase = g.title,
+                                cloudReadOnly = g.readOnly, cloudStamp = g.cloudStamp,
+                            )
+                        )
+                        rememberSongs(songs)
+                    }
+                    savePl(l)
+                }
+                // 本地独有（未配对、无待决冲突）→ 在云端新建并上传
+                val todo = withContext(Dispatchers.Main) {
+                    playlists.filter {
+                        it.nmId <= 0L && !it.cloudReadOnly &&
+                            prefs.nmPendingConflicts.none { c -> c.localId == it.id }
+                    }.map { it.id }
+                }
+                todo.forEach { uploadLocalPlaylist(it) }
+                // 云端列表拉空多半是接口偶发失败，不置位，下次进入再试配对
+                if (cloudAll.isNotEmpty()) prefs.nmFirstSyncDone = true
+                NmLog.note(
+                    "首同步完成：云端 ${cloudAll.size} 张，自动配对 ${paired.size}，" +
+                        "登记冲突 ${conflicted.size}，下载 ${fetched.size}，上传 ${todo.size}"
+                )
+            } catch (e: Throwable) {
+                Robustness.log("MainViewModel.initialPlaylistSync", e)
+            } finally {
+                withContext(Dispatchers.Main) { nmSyncing = false }
+                SyncGate.end()
+            }
+        }
+    }
+
     /** 进入应用时静默强同步；手动按钮仍走 syncNmPlaylists() */
     private fun autoSyncNmPlaylists(forceNow: Boolean = false) {
-        if (!canSyncCloud() || nmSyncing) return
+        // 26.12.53：**第一次同步之后，自动进入应用 / 回前台不再拉云端覆盖本地**。
+        // 只有首次进入（未配对过）才做一次「获取歌单信息 + 同名配对」；
+        // 之后除非用户手动点「强制全部同步」，一切修改以本地为准并逐处上传。
+        if (!canSyncCloud() || nmSyncing || offline) return
+        if (prefs.nmFirstSyncDone) return
         val now = System.currentTimeMillis()
         if (!forceNow && now - lastAutoSyncAt < 30_000L) return
         lastAutoSyncAt = now
-        // 26.11.91：静默同步也走强制全量，指纹不再拦住本地改动
-        syncNmPlaylists(quiet = true, force = true)
+        initialPlaylistSync()
     }
 
     /**
@@ -5563,11 +5863,12 @@ try {
         runCatching { probeRoutes() }
         runCatching { autoInsertLib() }
         runCatching { replayPendingDeletes() }
+        // 26.12.53：回前台不再强制全量同步，只在从未首同步时补一次配对
+        runCatching { autoSyncNmPlaylists() }
         if (!canSyncCloud() || offline) return
         val now = System.currentTimeMillis()
         if (now - lastForegroundAt < 30_000L) return
         lastForegroundAt = now
-        autoSyncNmPlaylists(forceNow = true)
 } catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.onAppForeground", e) }
     }
 
@@ -5621,6 +5922,9 @@ try {
                     return@launch
                 }
                 val cloudAll = runCatching { Netease.userPlaylists(uid) }.getOrDefault(emptyList())
+                // 26.12.53：手动同步也先做同名配对 / 冲突登记，
+                // 待决冲突的云端歌单不参与本轮全量对账，等用户点进去决定。
+                val (pairedIds, conflictIds, failedIds) = pairCloudPlaylists(cloudAll)
                 // 26.11.91：云端列表拉空时不能直接退出——本地歌单仍要全部上传，
                 // 否则「本地有、云端没有」的那部分永远不会同步上去。
                 if (cloudAll.isEmpty() && !quiet) {
@@ -5640,8 +5944,13 @@ try {
                 // 26.11.71：「我喜欢的音乐」不与本地歌单并列，单独合并进「我的喜欢」
                 val likeGroup = cloudAll.firstOrNull { it.cloudLike }
                 val mine = cloudAll.filterNot {
-                    it.cloudLike || it.nmId.toString() in deleted
+                    it.cloudLike || it.nmId.toString() in deleted ||
+                        it.nmId in conflictIds || it.nmId in failedIds
                 }
+                NmLog.note(
+                    "手动同步：自动配对 ${pairedIds.size} 张，待决冲突 ${conflictIds.size} 张，" +
+                        "拉取失败 ${failedIds.size} 张"
+                )
                 if (likeGroup != null) prefs.nmLikePid = likeGroup.nmId
                 val local = withContext(Dispatchers.Main) { playlists.toMutableList() }
                 // 清掉 26.11.70 把它当普通收藏歌单下载下来的那一份，避免重复显示。
@@ -5789,6 +6098,9 @@ try {
                             }
                         }
                         if (songs == null) skipped++ else updated++
+                    } else if (g.trackCount > 0 && cloudSsids.isEmpty()) {
+                        // 26.12.53：云端曲目拉取失败不算「新歌单」，跳过
+                        NmLog.note("歌单 ${g.nmId} 曲目拉取失败，跳过下载空歌单")
                     } else {
                         val clash = local.any {
                             it.nmId != g.nmId &&
@@ -5817,7 +6129,10 @@ try {
                 // 云端这次返回的自建歌单 id 集合：本地仍带着某个 nmId、但云端
                 // 已经没有这张歌单时，说明它是在别处被删掉的。以前这种歌单
                 // nmId>0 直接跳过，永远同步不回来；现在重新 create 并回填新 id。
-                val returnedIds = mine.map { it.nmId }.toHashSet()
+                // 26.12.53：已配对 / 待决冲突的也算「云端仍在」，
+                // 不能因它们被排除出 mine 就误判成云端已删、重新 create。
+                val returnedIds =
+                    (mine.map { it.nmId } + pairedIds + conflictIds + failedIds).toHashSet()
                 for (i in local.indices) {
                     val pl = local[i]
                     if (pl.cloudReadOnly) continue

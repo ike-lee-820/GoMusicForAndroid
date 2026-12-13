@@ -411,6 +411,8 @@ fun MainScreen(vm: MainViewModel) {
         // 26.11.96：下载先查询、再选音质。放在最外层，盖住播放器与所有二级页
         vm.downloadPick?.let { DownloadQualitySheet(vm, it) }
         vm.pickReq?.let { PickSheet(vm, it) }
+        // 26.12.53：点进同名但信息不一致的歌单时，先问保留哪一份
+        vm.playlistConflictReq?.let { PlaylistConflictSheet(vm, it) }
 
         // MV：放在所有内容之后组合，才在最上层。
         // 之前它在二级页的 AnimatedContent 里，而 FullPlayer 组合在它之后，
@@ -1390,7 +1392,7 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
                 // 26.11.70：收藏 / 订阅歌单在本地标出来，避免和自建歌单混淆
                 "${songs.size} 首${if (p.cloudReadOnly) " · 云端收藏" else ""}",
                 p.cover ?: songs.firstNotNullOfOrNull { it.coverUrl },
-                onClick = { vm.stack.add(Screen.PlaylistPage(p.id)) },
+                onClick = { vm.openPlaylist(p.id) },
                 onAdd = null,
                 trailing = {
                     Box {
@@ -1545,6 +1547,36 @@ fun ExportPlaylistSheet(
                 }
             }
             VS(16)
+        }
+    }
+}
+
+/**
+ * 26.12.53：同名歌单冲突询问。
+ *
+ * 进入应用时只登记冲突、不打断用户；等用户**点进该歌单**才弹这一层，
+ * 三选一后由 VM 执行「本地覆盖云端 / 云端覆盖本地 / 共存」并进入歌单页。
+ */
+@Composable
+fun PlaylistConflictSheet(vm: MainViewModel, c: PlaylistConflict) {
+    val local = vm.playlists.firstOrNull { it.id == c.localId }
+    GoSheet({ vm.dismissPlaylistConflict() }, "歌单冲突") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 20.dp)) {
+            Txt("「${c.cloudName}」在本地与网易云的内容不一致", 17, weight = FontWeight.SemiBold)
+            VS(10)
+            Txt("本地 ${local?.songs?.size ?: 0} 首 · 网易云 ${c.cloudSongs.size} 首", 14)
+            VS(8)
+            Txt("请选择保留方式，选完会直接进入歌单", 14)
+            VS(20)
+            GoButton("保留本地（覆盖网易云）", primary = true) {
+                vm.resolvePlaylistConflict(0)
+            }
+            VS(10)
+            GoButton("保留网易云（覆盖本地）") { vm.resolvePlaylistConflict(1) }
+            VS(10)
+            GoButton("两者共存") { vm.resolvePlaylistConflict(2) }
+            VS(12)
+            GoButton("稍后再说") { vm.dismissPlaylistConflict() }
         }
     }
 }

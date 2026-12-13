@@ -100,6 +100,24 @@ data class Playlist(
     val cloudStamp: String? = null,
 )
 
+/**
+ * 26.12.53：首同步发现的「同名但信息不一致」待决冲突。
+ *
+ * 进入应用只登记、不弹窗、不改本地也不下载云端那份；等用户**点进该歌单**
+ * 再问「保留本地 / 保留网易云 / 共存」。把云端曲目一并存下来，点击时不用
+ * 再发一轮请求，也不会因为接口偶发失败把冲突弄丢。
+ */
+@Serializable
+data class PlaylistConflict(
+    val localId: String,
+    val cloudId: Long,
+    val cloudName: String,
+    val cloudCover: String? = null,
+    val cloudSongs: List<String> = emptyList(),
+    val cloudStamp: String? = null,
+    val cloudReadOnly: Boolean = false,
+)
+
 /** 对应网页端 localStorage：play_counts / user_playlists / play_mode / quality / theme_color */
 class Prefs(ctx: Context) {
     private val app = ctx.applicationContext
@@ -412,6 +430,24 @@ class Prefs(ctx: Context) {
     var nmLikeStamp: String
         get() = sp.getString("nm_like_stamp", "").orEmpty()
         set(v) { sp.edit().putString("nm_like_stamp", v).apply() }
+
+    /**
+     * 26.12.53：首次进入应用已经完成过「获取歌单信息 + 同名配对」。
+     * 之后除非用户手动同步，不再自动拉云端覆盖本地；一切修改以本地为准，
+     * 每处修改即时上传网易云。
+     */
+    var nmFirstSyncDone: Boolean
+        get() = sp.getBoolean("nm_first_sync_done", false)
+        set(v) { sp.edit().putBoolean("nm_first_sync_done", v).apply() }
+
+    /** 26.12.53：待用户在点进歌单时决定去留的同名冲突 */
+    var nmPendingConflicts: List<PlaylistConflict>
+        get() = runCatching {
+            json.decodeFromString<List<PlaylistConflict>>(
+                sp.getString("nm_pending_conflicts", "[]")!!
+            )
+        }.getOrDefault(emptyList())
+        set(v) { sp.edit().putString("nm_pending_conflicts", json.encodeToString(v)).apply() }
 
     /** 搜索记录（最近在前），提交时才写，去重后最多 20 条 */
     var searchHistory: List<String>

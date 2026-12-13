@@ -6256,7 +6256,7 @@ try {
     /** 批量模式下勾选的本地歌单 id */
     var plChecked by mutableStateOf<Set<String>>(emptySet()); private set
 
-    fun setPlManageMode(on: Boolean) {
+    fun togglePlManageMode(on: Boolean) {
         plManageMode = on
         if (!on) plChecked = emptySet()
     }

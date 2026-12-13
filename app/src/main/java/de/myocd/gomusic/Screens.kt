@@ -1352,7 +1352,7 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
     var batchDeleteAsk by remember { mutableStateOf(false) }
     // 批量模式下系统返回先退出多选，不直接退页；与 26.12.50 共用单次返回闸门
     BackHandler(enabled = vm.plManageMode) {
-        if (vm.claimBack()) vm.setPlManageMode(false)
+        if (vm.claimBack()) vm.togglePlManageMode(false)
     }
 
     LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = PaddingValues(bottom = 8.dp)) {
@@ -1379,7 +1379,7 @@ fun PlaylistsTab(vm: MainViewModel, state: LazyListState) {
                 GoButton(
                     if (vm.plManageMode) "退出批量" else "批量管理",
                     icon = if (vm.plManageMode) Icons.Outlined.Close else Icons.Outlined.Edit,
-                ) { vm.setPlManageMode(!vm.plManageMode) }
+                ) { vm.togglePlManageMode(!vm.plManageMode) }
             }
         }
         // 批量操作条：勾选数 / 全选 / 反选 / 导出 / 删除

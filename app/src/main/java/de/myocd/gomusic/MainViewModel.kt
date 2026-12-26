@@ -3554,6 +3554,51 @@ try {
 } catch (e: Throwable) { Robustness.log("MainViewModel.toItem", e); throw e }
     }
 
+    // ================= 26.12.59：播放状态上报 =================
+
+    @Volatile private var stateSsid = ""
+    @Volatile private var stateAt = 0L
+
+    /**
+     * 26.12.59：每一次切歌 / 播放歌曲请求一次
+     * `/relay/play/state/submit?id=<歌曲 id>&progress=<当前音乐的总秒数>`。
+     *
+     * - 只有网易云歌曲有可提交的歌曲 id；本地 / 插入曲库歌跳过（记日志）。
+     * - `playSongs` 提交队列紧接着会触发 `onMediaItemTransition`，600ms 内
+     *   同一首只算一次，避免「点一次播发两遍」；稍后重新点同一首仍会发。
+     * - MediaController 的 getter 只能在主线程读：先在主线程最多等 600ms
+     *   拿总时长，再切 IO 发请求，全程仍只发一次，不阻塞起播。
+     * - sessionId 不传，由后端自动生成（接口说明）。
+     */
+    private fun reportPlayState(ssid: String?) {
+        if (ssid.isNullOrBlank()) return
+        val nid = neteaseIdOf(ssid)
+        if (nid == null || nid <= 0L) {
+            NmLog.note("提交播放状态跳过：无网易云歌曲 id ssid=$ssid")
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (ssid == stateSsid && now - stateAt < 600L) return
+        stateSsid = ssid
+        stateAt = now
+        val ck = runCatching { Prefs(app).nmCookie.takeIf { it.isNotBlank() } }.getOrNull()
+        viewModelScope.launch {
+            var sec = 0L
+            for (k in 0 until 6) {
+                val d = runCatching { controller?.duration }.getOrNull()
+                if (d != null && d != C.TIME_UNSET && d > 0) {
+                    sec = d / 1000L
+                    break
+                }
+                delay(120)
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { Netease.submitPlayState(nid, sec, ck) }
+                    .onFailure { NmLog.err("提交播放状态异常", it) }
+            }
+        }
+    }
+
     fun playSongs(list: List<Song>, index: Int) {
 try {
         if (list.isEmpty()) return
@@ -3581,6 +3626,8 @@ try {
             c.prepare()
             c.play()
         }.onFailure { NmLog.err("playSongs 提交队列失败", it) }
+        // 26.12.59：主动点播也是一次「播放歌曲」，提交一次播放状态
+        reportPlayState(list[index.coerceIn(0, list.lastIndex)].ssid)
         // 队列刚建立就把后面两首也预热上。以前只靠切歌回调触发预取，
         // 而 ExoPlayer 会在当前首快结束时提前解析下一首 —— 那时缓存还是空的，
         // 预取永远比播放解析晚一步，于是「切下一首卡半天」。
@@ -4831,6 +4878,9 @@ try {
                 if (isPlaying) playerEverPlayed = true
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // 26.12.59：自动下一首 / 上一首 / 点队列 / 拖动切歌都走这里，
+                // 每次切歌提交一次播放状态（与 playSongs 的重叠由幂等窗口合并）
+                reportPlayState(mediaItem?.mediaId)
                 onItem(mediaItem, true)
                 prefetchAhead()
             }
@@ -4845,6 +4895,8 @@ try {
         if (c.isPlaying) playerEverPlayed = true
         refreshQueue()
         onItem(c.currentMediaItem, false)
+        // 26.12.59：服务重连回来时若正在播，补一次播放状态
+        if (c.isPlaying) reportPlayState(c.currentMediaItem?.mediaId)
         afterConnect?.let { afterConnect = null; it() }
 } catch (e: Throwable) { Robustness.log("MainViewModel.attach", e); throw e }
     }

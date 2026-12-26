@@ -2938,6 +2938,48 @@ try {
         )
     }
 
+    // ================= 26.12.59：播放状态上报 =================
+
+    /**
+     * 切歌 / 起播上报专用客户端：与播放链路（Http.client）、歌单同步
+     * （syncClient）物理隔开，上报再慢也不抢起播连接，也不会被全量同步挤掉。
+     */
+    private val playStateClient: OkHttpClient = OkHttpClient.Builder()
+        .devLogged()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * 26.12.59：每次切歌 / 播放歌曲提交一次播放状态。
+     *
+     * `GET /relay/play/state/submit?id=<歌曲 id>&progress=<当前音乐的总秒数>`
+     * 接口说明支持会话追踪与播放模式记录，未传 sessionId 时后端自动生成，
+     * 所以这里不传 sessionId。单次、不重试、fire-and-forget，失败只记日志。
+     * 凭证只作本次请求的 [cookieOverride]，绝不改全局 [cookie]
+     * （26.12.30 的全局 cookie 踩踏就是这么来的）。
+     */
+    fun submitPlayState(id: Long, progressSec: Long, cookieOverride: String? = null): Boolean {
+        if (id <= 0L) return false
+        val sec = progressSec.coerceAtLeast(0L)
+        val r = runCatching {
+            get(
+                "/relay/play/state/submit",
+                "id" to id.toString(),
+                "progress" to sec.toString(),
+                http = playStateClient, tries = 1,
+                cookieOverride = cookieOverride,
+            )
+        }.getOrNull() ?: return false
+        val ok = r.code() == 200
+        NmLog.note(
+            "提交播放状态 id=$id progress=${sec}s -> " +
+                if (ok) "成功" else "失败 code=${r.code()}",
+        )
+        return ok
+    }
+
     // ================= 26.11.82：私信 / 播客通用桥 =================
     /**
      * 私信、通知、播客这一批接口都走同一套 GET（自动带 cookie / timestamp /

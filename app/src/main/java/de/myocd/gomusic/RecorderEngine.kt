@@ -31,6 +31,8 @@ data class RecJob(
     val rows: List<LyricRow>,
     val cover: Bitmap?,
     val typeface: Typeface?,
+    /** 26.12.55：信息栏独立字体；null 时退回歌词字体 */
+    val infoTypeface: Typeface? = null,
     val durationMs: Long,
     /** 实际拿到并嵌入的音质档位（严格等于界面所选档位） */
     val actualQuality: String = "",
@@ -103,7 +105,7 @@ class RecorderEngine(private val ctx: Context) {
             job.cfg.vocalStrength.coerceIn(0f, 1f) else 0f
         NmLog.note(
             "录制引擎：人声=${job.cfg.vocalMode} 强度=${(strength * 100).toInt()}% " +
-                "比例=${job.cfg.aspect} 分辨率=${job.cfg.resolution} 样式=${job.cfg.style}"
+                "比例=${job.cfg.aspect} 分辨率=${job.cfg.resolution} 画面=横屏原生样式"
         )
 
         onProgress(RecProgress(30, "步骤 2/3 · 音频处理", "读取音轨与真实时长…"))
@@ -210,6 +212,7 @@ class RecorderEngine(private val ctx: Context) {
                             ),
                             job.cfg,
                             job.typeface,
+                            job.infoTypeface,
                         )
                         ok = true
                     } catch (e: Throwable) {

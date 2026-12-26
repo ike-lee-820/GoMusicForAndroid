@@ -13,19 +13,10 @@ enum class RecAspect(val label: String, val rw: Float, val rh: Float) {
 }
 
 /**
- * 画面样式：
- * 经典 = 录制功能默认的「左封面信息 + 右居中歌词」；
- * 圆盘 = 横屏播放器（WidePlayerPane）的歌词显示版本：左封面信息区 +
- * 右侧圆弧旋转歌词（ArcLyrics 的几何）。UI 上仍叫「圆盘」，但不是黑胶唱片。
+ * 26.12.55：删除全部录制样式（原「经典 / 圆盘」两套）。
+ * 录制画面只有一种 —— 与当前横屏播放器原生样式一致（见 HigPlayerRoot 的
+ * land 分支：左 CoverPane + 右 WordLyricsList 大字歌词，模糊封面底）。
  */
-enum class RecStyle(val label: String) {
-    CLASSIC("经典"),
-    DISC("圆盘");
-
-    companion object {
-        fun of(s: String): RecStyle = values().firstOrNull { it.label == s } ?: CLASSIC
-    }
-}
 
 /** 短边分辨率档位 */
 val REC_RESOLUTIONS = listOf(480, 720, 1080, 1440)
@@ -43,6 +34,13 @@ val REC_FONT_MODES = listOf("系统默认", "思源宋体", "思源黑体", "导
 val REC_BG_MODES = listOf("高斯模糊", "雨季", "雪天")
 
 /** 字号范围：歌词 8–96sp、信息区 10–64sp，两者互不影响 */
+/** 26.12.55：行距倍率范围（歌词 / 信息栏各自独立） */
+const val REC_SPACING_MIN = 0.70f
+const val REC_SPACING_MAX = 2.00f
+/** 字重范围（可变字体 wght 轴，系统字体退化为伪粗体） */
+const val REC_WEIGHT_MIN = 100
+const val REC_WEIGHT_MAX = 900
+
 const val REC_LYRIC_MIN_SP = 8
 const val REC_LYRIC_MAX_SP = 96
 const val REC_INFO_MIN_SP = 10
@@ -57,12 +55,14 @@ data class RecorderConfig(
     val fps: Int = 30,
     /** 音质档位：录制严格取这一档的文件 */
     val quality: String = "higher",
-    /** 画面样式：经典 / 圆盘 */
-    val style: String = "经典",
     /** 歌词字号（sp，按输出高度归一化） */
-    val lyricSizeSp: Int = 22,
-    /** 左侧信息区 / 封面区宽度占比，0.18–0.60；两种样式共用，默认 0.34 与横屏播放器一致 */
-    val infoRatio: Float = 0.34f,
+    val lyricSizeSp: Int = 46,
+    /** 左信息区宽度占比，0.18–0.60；默认 0.5 与横屏播放器左右各半一致 */
+    val infoRatio: Float = 0.50f,
+    /** 歌词行距倍率，见 [REC_SPACING_MIN] / [REC_SPACING_MAX] */
+    val lyricSpacing: Float = 1.00f,
+    /** 信息栏行距倍率 */
+    val infoSpacing: Float = 1.00f,
     /** 歌词全体偏移：正数 = 整体提前（快进），负数 = 延迟，单位毫秒 */
     val lyricOffsetMs: Long = 0L,
     /** 自定义 LRC 全文；空 = 用下载到的原歌词，点「重置」回到空 */
@@ -71,20 +71,28 @@ data class RecorderConfig(
     val vocalMode: String = "原声",
     /** 人声减弱强度 0–1，1 约等于伴奏 */
     val vocalStrength: Float = 0.85f,
-    /** 字体来源，见 [REC_FONT_MODES] */
+    /** 歌词字体来源，见 [REC_FONT_MODES] */
     val fontMode: String = "系统默认",
-    /** 导入字体在私有目录的绝对路径，空 = 未导入 */
+    /** 导入的歌词字体在私有目录的绝对路径，空 = 未导入 */
     val fontPath: String = "",
-    /** 可变字体 wght 轴字重；系统默认字体不使用 */
-    val fontWeight: Int = WGHT_DEFAULT,
+    /** 歌词字重（可变字体 wght 轴；系统字体按 >=600 退化为伪粗体） */
+    val fontWeight: Int = 700,
+    /** 信息栏字体来源，与歌词字体互相独立 */
+    val infoFontMode: String = "系统默认",
+    /** 导入的信息栏字体绝对路径 */
+    val infoFontPath: String = "",
+    /** 信息栏字重 */
+    val infoWeight: Int = 600,
     /** 是否把译文一起录进画面 */
     val showTrans: Boolean = true,
     /** 视频码率 Mbps */
     val bitrateMbps: Int = 8,
     /** 歌曲信息区独立字号（sp，按输出高度归一化），与歌词字号分开控制 */
-    val infoSizeSp: Int = 22,
+    val infoSizeSp: Int = 30,
     /** 背景效果，见 [REC_BG_MODES] */
     val bgMode: String = "高斯模糊",
+    /** 26.12.55：自定义专辑图片在私有目录的绝对路径，空 = 用歌曲原封面 */
+    val customCoverPath: String = "",
 )
 
 object RecorderPrefs {
@@ -97,7 +105,21 @@ object RecorderPrefs {
         // 26.11.30：液态玻璃已移除，旧配置回退到高斯模糊
         val c = if (c0.bgMode !in REC_BG_MODES) c0.copy(bgMode = "高斯模糊") else c0
         // 兼容旧版：以前只有 fontPath，没有 fontMode；有导入文件时迁移成「导入」
-        if (c.fontMode == "系统默认" && c.fontPath.isNotBlank()) c.copy(fontMode = "导入") else c
+        val migrated = if (c.fontMode == "系统默认" && c.fontPath.isNotBlank())
+            c.copy(fontMode = "导入") else c
+        // 26.12.55：旧配置（没有 lyricSpacing 键）说明还带着「经典 / 圆盘」
+        // 时代的排版参数。样式已删，直接换成横屏播放器原生样式的默认排版，
+        // 但比例 / 分辨率 / 音质 / 自定义歌词 / 音频设置等用户选择保留。
+        if (raw.isNotBlank() && !raw.contains("\"lyricSpacing\"")) {
+            val d = RecorderConfig()
+            migrated.copy(
+                lyricSizeSp = d.lyricSizeSp, infoRatio = d.infoRatio,
+                lyricSpacing = d.lyricSpacing, infoSpacing = d.infoSpacing,
+                fontWeight = d.fontWeight, infoWeight = d.infoWeight,
+                infoSizeSp = d.infoSizeSp, infoFontMode = d.infoFontMode,
+                infoFontPath = "", customCoverPath = "",
+            )
+        } else migrated
     }.getOrDefault(RecorderConfig())
 
     fun save(ctx: Context, c: RecorderConfig) {

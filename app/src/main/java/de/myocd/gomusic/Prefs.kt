@@ -423,6 +423,16 @@ class Prefs(ctx: Context) {
             ).toSet()
         }.getOrDefault(emptySet())
         set(v) {
+
+    /**
+     * 26.12.55：本地歌单改动在「未登录 / 离线 / 云端不可写」时没能即时上传，
+     * 记下本地歌单 id，恢复联网 / 登录 / 回前台时逐张补传（本地优先）。
+     */
+    var nmPendingUploadIds: Set<String>
+        get() = runCatching {
+            json.decodeFromString<Set<String>>(sp.getString("nm_pending_upload_ids", "[]")!!)
+        }.getOrDefault(emptySet())
+        set(v) { sp.edit().putString("nm_pending_upload_ids", json.encodeToString(v)).apply() }
             sp.edit().putString("nm_pending_delete_pids", json.encodeToString(v.toList())).apply()
         }
 

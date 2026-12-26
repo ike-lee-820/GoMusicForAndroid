@@ -1758,6 +1758,7 @@ try {
             refreshNmAccount()
             lastAutoSyncAt = 0L
             autoSyncNmPlaylists(forceNow = true)
+            replayPendingUploads()
         }
     }
 
@@ -1780,6 +1781,7 @@ try {
         // 26.11.66：启动时若还没登录，那次自动同步没跑；登录成功后立刻补一次
         lastAutoSyncAt = 0L
         autoSyncNmPlaylists(forceNow = true)
+        replayPendingUploads()
         viewModelScope.launch(Dispatchers.IO) {
             val n = name?.takeIf { it.isNotBlank() }
                 ?: runCatching { Netease.accountName() }.getOrNull()
@@ -6092,8 +6094,8 @@ try {
                     val at = local.indexOfFirst { it.nmId == g.nmId && g.nmId > 0L }
                     if (at >= 0) {
                         val old = local[at]
-                        val name = if (old.cloudBase != null && old.name.endsWith(CLOUD_TAG))
-                            g.title + CLOUD_TAG else g.title
+                        // 26.12.55：本地优先 —— 手动同步不再用云端标题盖掉本地改名
+                        val name = old.name
                         // 26.11.91：双向曲目对账。以前直接拿云端曲目覆盖本地，
                         // 本地后加的歌一同步就被抹掉；现在两边取并集：
                         // 本地独有的补传云端，云端独有的补回本地，两边最终都有全部歌。
@@ -6108,7 +6110,7 @@ try {
                         local[at] = old.copy(
                             name = name, cloudBase = g.title,
                             songs = merged,
-                            cover = g.cover ?: old.cover,
+                            cover = old.cover ?: g.cover,
                             cloudReadOnly = g.readOnly,
                             cloudStamp = g.cloudStamp,
                         )
@@ -6621,13 +6623,27 @@ try {
      * 收藏 / 订阅歌单（cloudReadOnly）不允许写，保持本地可编辑、云端不同步。
      */
     private fun reconcilePlaylistToCloud(id: String) {
-        if (!canSyncCloud()) return
         val cur = playlists.firstOrNull { it.id == id } ?: return
+        // 26.12.55：改动发生在未登录 / 离线时先入队，恢复后逐张补传，
+        // 不让「每一处修改上传网易云」被一次网络状态判空悄悄吞掉。
+        if (!canSyncCloud() || offline) {
+            prefs.nmPendingUploadIds = prefs.nmPendingUploadIds + id
+            NmLog.note("歌单改动待补传：${cur.name}（当前不可同步）")
+            return
+        }
         if (cur.nmId <= 0L) { uploadLocalPlaylist(id); return }
-        if (cur.cloudReadOnly) return
+        if (cur.cloudReadOnly) {
+            prefs.nmPendingUploadIds = prefs.nmPendingUploadIds - id
+            return
+        }
         val pid = cur.nmId
-        // 26.12.30：服务端已明确 401/403 的 pid 本次会话不再重试写接口
-        if (!Netease.playlistWritable(pid)) return
+        // 26.12.30：服务端已明确 401/403 的 pid 本次会话不再重试写接口；
+        // 26.12.55：写熔断期间留在补传队列，下次会话/重登后再试
+        if (!Netease.playlistWritable(pid)) {
+            prefs.nmPendingUploadIds = prefs.nmPendingUploadIds + id
+            NmLog.note("歌单 pid=$pid 本次会话不可写，改动留在补传队列")
+            return
+        }
         val localSsids = cur.songs
         viewModelScope.launch(Dispatchers.IO) {
             Netease.cookie = prefs.nmCookie
@@ -6649,7 +6665,25 @@ try {
             // 会把云端其它歌挤掉，所以只在全部可映射时对齐。
             if (miss == 0 && localIds.size >= 2)
                 runCatching { Netease.songOrder(pid, localIds) }
+            withContext(Dispatchers.Main) {
+                prefs.nmPendingUploadIds = prefs.nmPendingUploadIds - id
+            }
+            NmLog.note(
+                "歌单改动已对账：pid=$pid add=${toAdd.size} del=${toDel.size} " +
+                    "order=${miss == 0 && localIds.size >= 2}"
+            )
         }
+    }
+
+    /** 26.12.55：恢复联网 / 登录 / 回前台时，把没传成功的本地改动重放一次 */
+    private fun replayPendingUploads() {
+        val ids = prefs.nmPendingUploadIds.toList()
+        if (ids.isEmpty() || !canSyncCloud() || offline) return
+        ids.forEach { id ->
+            if (playlists.any { it.id == id }) runCatching { reconcilePlaylistToCloud(id) }
+            else prefs.nmPendingUploadIds = prefs.nmPendingUploadIds - id
+        }
+        if (ids.isNotEmpty()) NmLog.note("待补传歌单重放 ${ids.size} 张")
     }
 
     // ================= MV =================

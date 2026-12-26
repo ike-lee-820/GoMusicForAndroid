@@ -77,6 +77,8 @@ object RecorderJobStore {
                 runCatching { BitmapFactory.decodeFile(spec.coverPath) }.getOrNull() else null
             val tf = runCatching { RecorderFlow.recTypeface(ctx, spec.cfg) }
                 .getOrDefault(Typeface.DEFAULT)
+            val infoTf = runCatching { RecorderFlow.recInfoTypeface(ctx, spec.cfg) }
+                .getOrDefault(Typeface.DEFAULT)
             RecJob(
                 cfg = spec.cfg,
                 song = song,
@@ -84,6 +86,7 @@ object RecorderJobStore {
                 rows = emptyList(),
                 cover = cover,
                 typeface = tf,
+                infoTypeface = infoTf,
                 durationMs = spec.durationMs,
                 actualQuality = spec.actualQuality,
             )

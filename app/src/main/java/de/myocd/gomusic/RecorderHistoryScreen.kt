@@ -104,7 +104,7 @@ private fun RecHistoryCard(ctx: Context, r: RecRecord) {
         }
         Spacer(Modifier.height(6.dp))
         Txt(
-            "${r.style} · ${r.quality} · ${r.resolution}p · ${r.aspect} · ${r.fps}fps · ${fmtRecDate(r.startedAt)}",
+            "${r.quality} · ${r.resolution}p · ${r.aspect} · ${r.fps}fps · ${fmtRecDate(r.startedAt)}",
             11, color = go.muted,
         )
 

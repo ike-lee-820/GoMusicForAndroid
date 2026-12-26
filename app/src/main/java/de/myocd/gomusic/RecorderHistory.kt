@@ -11,7 +11,6 @@ data class RecRecord(
     val id: String,
     val title: String = "",
     val artist: String = "",
-    val style: String = "经典",
     val quality: String = "",
     val resolution: Int = 1080,
     val aspect: String = "16:9",

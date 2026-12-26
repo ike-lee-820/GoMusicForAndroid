@@ -33,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -60,7 +62,10 @@ import java.io.File
 import java.io.FileOutputStream
 
 /** 预览 View 与编码器共用的一份绘制参数 */
-private data class RecDraw(val st: RecFrameState, val cfg: RecorderConfig, val tf: Typeface?)
+private data class RecDraw(
+    val st: RecFrameState, val cfg: RecorderConfig,
+    val tf: Typeface?, val infoTf: Typeface?,
+)
 
 /**
  * 录制歌曲视频：横竖屏共用的整页。
@@ -112,8 +117,14 @@ fun RecorderScreen(vm: MainViewModel) {
         NmLog.note("录制页音质识别：${found.joinToString(",")}")
     }
 
-    val cover by produceState<Bitmap?>(null, song?.coverUrl) {
+    // 26.12.55：自定义专辑图片优先，其次歌曲原封面；预览与正式编码共用这一张
+    val cover by produceState<Bitmap?>(null, song?.coverUrl, cfg.customCoverPath) {
         value = withContext(Dispatchers.IO) {
+            val custom = cfg.customCoverPath
+            if (custom.isNotBlank()) {
+                val b = runCatching { BitmapFactory.decodeFile(custom) }.getOrNull()
+                if (b != null) return@withContext b
+            }
             runCatching {
                 val url = song?.coverUrl ?: return@runCatching null
                 val c = OkHttpClient.Builder().devLogged().build()
@@ -125,8 +136,11 @@ fun RecorderScreen(vm: MainViewModel) {
         }
     }
 
-    val tf by remember(cfg.fontMode, cfg.fontPath, cfg.fontWeight) {
+    val tf by remember(cfg.fontMode, cfg.fontPath) {
         mutableStateOf(RecorderFlow.recTypeface(ctx, cfg))
+    }
+    val infoTf by remember(cfg.infoFontMode, cfg.infoFontPath) {
+        mutableStateOf(RecorderFlow.recInfoTypeface(ctx, cfg))
     }
 
     val rows: List<LyricRow> = remember(cfg.customLrc, vm.lyricRows) {
@@ -134,9 +148,72 @@ fun RecorderScreen(vm: MainViewModel) {
         else runCatching { buildLyricRows(lyricLines(cfg.customLrc)) }.getOrDefault(emptyList())
     }
     val duration = if (vm.durationMs > 0) vm.durationMs else 180_000L
-    // 预览只展示歌曲时长一半时的那一帧
-    val previewPos = duration / 2L
+    // 26.12.55：全时间预览 —— 可拖到整首歌任意时刻，也可自动走一遍
+    var previewPos by remember { mutableLongStateOf(duration / 2L) }
+    var previewPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(duration) {
+        if (previewPos > duration) previewPos = duration / 2L
+    }
+    LaunchedEffect(previewPlaying) {
+        if (!previewPlaying) return@LaunchedEffect
+        var last = android.os.SystemClock.elapsedRealtime()
+        while (previewPlaying) {
+            delay(50)
+            val now = android.os.SystemClock.elapsedRealtime()
+            val dt = (now - last).coerceAtLeast(0L)
+            last = now
+            val next = previewPos + dt
+            if (next >= duration) { previewPos = duration; previewPlaying = false; break }
+            previewPos = next
+        }
+    }
     val runningRec = RecorderHistory.items.firstOrNull { it.state == "进行中" }
+
+    /** 26.12.55：自定义专辑图片，落盘到私有目录（与任务快照的 rec_cover.png 不冲突） */
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val dst = File(ctx.filesDir, "rec_custom_cover.png")
+            val ok = runCatching {
+                val src = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                    ?: return@runCatching false
+                // 限制到 2048，避免超大图直接吃满内存
+                val k = (2048f / maxOf(src.width, src.height)).coerceAtMost(1f)
+                val b = if (k < 1f) Bitmap.createScaledBitmap(
+                    src, (src.width * k).toInt().coerceAtLeast(1),
+                    (src.height * k).toInt().coerceAtLeast(1), true,
+                ) else src
+                dst.outputStream().use { o -> b.compress(Bitmap.CompressFormat.PNG, 92, o) }
+                dst.length() > 1024
+            }.getOrDefault(false)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (ok) {
+                    persist(cfg.copy(customCoverPath = dst.absolutePath))
+                    Toast.makeText(ctx, "专辑图片已更换", Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(ctx, "图片读取失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 26.12.55：信息栏独立字体导入 */
+    val infoFontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val dst = File(ctx.filesDir, "rec_info_font.ttf")
+            val ok = runCatching {
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dst, false).use { out -> input.copyTo(out) }
+                }
+                dst.length() > 1024
+            }.getOrDefault(false)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (ok) {
+                    persist(cfg.copy(infoFontMode = "导入", infoFontPath = dst.absolutePath))
+                    Toast.makeText(ctx, "信息栏字体已导入", Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(ctx, "字体导入失败，请选 ttf / otf", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -186,6 +263,7 @@ fun RecorderScreen(vm: MainViewModel) {
             rows = rows,
             cover = cover,
             typeface = tf,
+            infoTypeface = infoTf,
             durationMs = duration,
             actualQuality = cfg.quality,
         )
@@ -235,12 +313,17 @@ fun RecorderScreen(vm: MainViewModel) {
                         .background(Color.Black)
                         .border(1.dp, go.surfaceHi, RoundedCornerShape(20.dp)),
                 ) {
-                    val draw = RecDraw(RecFrameState(song ?: Song(""), cover, rows, previewPos, duration), cfg, tf)
+                    val draw = RecDraw(
+                        RecFrameState(song ?: Song(""), cover, rows, previewPos, duration),
+                        cfg, tf, infoTf,
+                    )
                     AndroidView(
                         factory = { c ->
                             object : View(c) {
                                 override fun onDraw(cv: android.graphics.Canvas) {
-                                    (tag as? RecDraw)?.let { renderRecFrame(cv, it.st, it.cfg, it.tf) }
+                                    (tag as? RecDraw)?.let {
+                                        renderRecFrame(cv, it.st, it.cfg, it.tf, it.infoTf)
+                                    }
                                 }
                             }
                         },
@@ -252,10 +335,27 @@ fun RecorderScreen(vm: MainViewModel) {
         }
 
         Spacer(Modifier.height(8.dp))
+        // 26.12.55：全时间预览 —— 任意时刻可拖，自动播放走完整个时间轴
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Txt("预览 ${fmtShort(previewPos)} / ${fmtShort(duration)}", 12,
-                Modifier.weight(1f), color = go.muted)
+            Txt("全时间预览 ${fmtShort(previewPos)} / ${fmtShort(duration)}", 12,
+                Modifier.weight(1f), color = go.on)
+            GoButton(if (previewPlaying) "暂停" else "预览播放") {
+                if (previewPos >= duration) previewPos = 0L
+                previewPlaying = !previewPlaying
+            }
+        }
+        Slider(
+            value = previewPos.toFloat().coerceIn(0f, duration.toFloat().coerceAtLeast(1f)),
+            onValueChange = { previewPlaying = false; previewPos = it.toLong() },
+            valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt("00:00", 11, color = go.muted)
+            Spacer(Modifier.weight(1f))
             Txt(qualityProbe, 11, color = go.muted)
+            Spacer(Modifier.weight(1f))
+            Txt(fmtShort(duration), 11, color = go.muted)
         }
         if (status.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
@@ -290,8 +390,7 @@ fun RecorderScreen(vm: MainViewModel) {
         Spacer(Modifier.height(10.dp))
 
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            RecGroup("画面") {
-                RecChips("样式", cfg.style, RecStyle.values().map { it.label }) { persist(cfg.copy(style = it)) }
+            RecGroup("画面 · 横屏播放器原生样式") {
                 RecChips("比例", cfg.aspect, RecAspect.values().map { it.label }) { persist(cfg.copy(aspect = it)) }
                 RecChips("分辨率", "${cfg.resolution}p", REC_RESOLUTIONS.map { "${it}p" }) {
                     persist(cfg.copy(resolution = it.removeSuffix("p").toInt()))
@@ -302,48 +401,53 @@ fun RecorderScreen(vm: MainViewModel) {
                 RecChips("码率", "${cfg.bitrateMbps} Mbps", listOf("4 Mbps", "8 Mbps", "12 Mbps", "16 Mbps")) {
                     persist(cfg.copy(bitrateMbps = it.removeSuffix(" Mbps").toInt()))
                 }
-                RecStep("信息区 / 唱片大小", "${(cfg.infoRatio * 100).toInt()}%",
+                RecStep("信息区宽度", "${(cfg.infoRatio * 100).toInt()}%",
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio - 0.05f).coerceIn(0.18f, 0.60f))) },
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio + 0.05f).coerceIn(0.18f, 0.60f))) })
                 RecChips("背景", cfg.bgMode, REC_BG_MODES) { persist(cfg.copy(bgMode = it)) }
-                RecStep("信息字号", "${cfg.infoSizeSp} sp（$REC_INFO_MIN_SP–$REC_INFO_MAX_SP）",
-                    { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp - 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) },
-                    { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp + 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) })
+                // 26.12.55：自定义专辑图片
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt(if (cfg.customCoverPath.isBlank()) "专辑图片：歌曲原封面" else "专辑图片：自定义",
+                        12, Modifier.weight(1f), color = go.muted, maxLines = 1)
+                    GoButton("更换图片") { coverPicker.launch("image/*") }
+                    if (cfg.customCoverPath.isNotBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        GoButton("清除") { persist(cfg.copy(customCoverPath = "")) }
+                    }
+                }
             }
-            RecGroup("歌词") {
+            RecGroup("歌词文字") {
                 RecStep("歌词字号", "${cfg.lyricSizeSp} sp（$REC_LYRIC_MIN_SP–$REC_LYRIC_MAX_SP）",
                     { persist(cfg.copy(lyricSizeSp = (cfg.lyricSizeSp - 2).coerceIn(REC_LYRIC_MIN_SP, REC_LYRIC_MAX_SP))) },
                     { persist(cfg.copy(lyricSizeSp = (cfg.lyricSizeSp + 2).coerceIn(REC_LYRIC_MIN_SP, REC_LYRIC_MAX_SP))) })
-                RecStep("全体快进 / 延迟", "${cfg.lyricOffsetMs} ms",
-                    { persist(cfg.copy(lyricOffsetMs = (cfg.lyricOffsetMs - 100L).coerceIn(-5000L, 5000L))) },
-                    { persist(cfg.copy(lyricOffsetMs = (cfg.lyricOffsetMs + 100L).coerceIn(-5000L, 5000L))) })
-                RecChips("译文", if (cfg.showTrans) "开启" else "关闭", listOf("开启", "关闭")) {
-                    persist(cfg.copy(showTrans = it == "开启"))
-                }
-                RecChips("字体来源", cfg.fontMode, REC_FONT_MODES) { mode ->
+                RecStep("歌词行距", "${(cfg.lyricSpacing * 100).toInt()}%",
+                    { persist(cfg.copy(lyricSpacing = (cfg.lyricSpacing - 0.1f).coerceIn(REC_SPACING_MIN, REC_SPACING_MAX))) },
+                    { persist(cfg.copy(lyricSpacing = (cfg.lyricSpacing + 0.1f).coerceIn(REC_SPACING_MIN, REC_SPACING_MAX))) })
+                RecStep("歌词字重", "${cfg.fontWeight}",
+                    { persist(cfg.copy(fontWeight = (cfg.fontWeight - 100).coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX))) },
+                    { persist(cfg.copy(fontWeight = (cfg.fontWeight + 100).coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX))) })
+                RecChips("歌词字体", cfg.fontMode, REC_FONT_MODES) { mode ->
                     if (mode == "导入") {
                         persist(cfg.copy(fontMode = mode))
                         fontPicker.launch(arrayOf("*/*"))
-                    } else {
-                        persist(cfg.copy(fontMode = mode, fontPath = ""))
-                    }
+                    } else persist(cfg.copy(fontMode = mode, fontPath = ""))
                 }
                 if (cfg.fontMode == "导入") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Txt(if (cfg.fontPath.isBlank()) "未导入字体" else "已导入：${File(cfg.fontPath).name}",
+                        Txt(if (cfg.fontPath.isBlank()) "未导入歌词字体" else "已导入：${File(cfg.fontPath).name}",
                             11, Modifier.weight(1f), color = go.muted, maxLines = 1)
                         GoButton("重新选择") { fontPicker.launch(arrayOf("*/*")) }
                         Spacer(Modifier.width(6.dp))
                         GoButton("清除") { persist(cfg.copy(fontMode = "系统默认", fontPath = "")) }
                     }
                 }
-                if (cfg.fontMode != "系统默认") {
-                    RecStep("可变字重", "${cfg.fontWeight}（$WGHT_MIN–$WGHT_MAX）",
-                        { persist(cfg.copy(fontWeight = (cfg.fontWeight - 25).coerceIn(WGHT_MIN, WGHT_MAX))) },
-                        { persist(cfg.copy(fontWeight = (cfg.fontWeight + 25).coerceIn(WGHT_MIN, WGHT_MAX))) })
+                RecStep("全体快进 / 延迟", "${cfg.lyricOffsetMs} ms",
+                    { persist(cfg.copy(lyricOffsetMs = (cfg.lyricOffsetMs - 100L).coerceIn(-5000L, 5000L))) },
+                    { persist(cfg.copy(lyricOffsetMs = (cfg.lyricOffsetMs + 100L).coerceIn(-5000L, 5000L))) })
+                RecChips("译文", if (cfg.showTrans) "开启" else "关闭", listOf("开启", "关闭")) {
+                    persist(cfg.copy(showTrans = it == "开启"))
                 }
                 Spacer(Modifier.height(8.dp))
-                Spacer(Modifier.height(5.dp))
                 OutlinedTextField(
                     value = cfg.customLrc,
                     onValueChange = { persist(cfg.copy(customLrc = it)) },
@@ -354,6 +458,32 @@ fun RecorderScreen(vm: MainViewModel) {
                 )
                 Spacer(Modifier.height(6.dp))
                 GoButton("重置为原歌词") { persist(cfg.copy(customLrc = "")) }
+            }
+            RecGroup("信息栏文字") {
+                RecStep("信息字号", "${cfg.infoSizeSp} sp（$REC_INFO_MIN_SP–$REC_INFO_MAX_SP）",
+                    { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp - 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) },
+                    { persist(cfg.copy(infoSizeSp = (cfg.infoSizeSp + 2).coerceIn(REC_INFO_MIN_SP, REC_INFO_MAX_SP))) })
+                RecStep("信息行距", "${(cfg.infoSpacing * 100).toInt()}%",
+                    { persist(cfg.copy(infoSpacing = (cfg.infoSpacing - 0.1f).coerceIn(REC_SPACING_MIN, REC_SPACING_MAX))) },
+                    { persist(cfg.copy(infoSpacing = (cfg.infoSpacing + 0.1f).coerceIn(REC_SPACING_MIN, REC_SPACING_MAX))) })
+                RecStep("信息字重", "${cfg.infoWeight}",
+                    { persist(cfg.copy(infoWeight = (cfg.infoWeight - 100).coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX))) },
+                    { persist(cfg.copy(infoWeight = (cfg.infoWeight + 100).coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX))) })
+                RecChips("信息字体", cfg.infoFontMode, REC_FONT_MODES) { mode ->
+                    if (mode == "导入") {
+                        persist(cfg.copy(infoFontMode = mode))
+                        infoFontPicker.launch(arrayOf("*/*"))
+                    } else persist(cfg.copy(infoFontMode = mode, infoFontPath = ""))
+                }
+                if (cfg.infoFontMode == "导入") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Txt(if (cfg.infoFontPath.isBlank()) "未导入信息字体" else "已导入：${File(cfg.infoFontPath).name}",
+                            11, Modifier.weight(1f), color = go.muted, maxLines = 1)
+                        GoButton("重新选择") { infoFontPicker.launch(arrayOf("*/*")) }
+                        Spacer(Modifier.width(6.dp))
+                        GoButton("清除") { persist(cfg.copy(infoFontMode = "系统默认", infoFontPath = "")) }
+                    }
+                }
             }
             RecGroup("音频") {
                 Txt(qualityProbe, 11, color = go.muted)

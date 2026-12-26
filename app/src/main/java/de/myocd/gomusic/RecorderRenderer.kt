@@ -22,14 +22,16 @@ import kotlin.math.min
 import kotlin.math.PI
 import kotlin.math.sin
 
-/** 录制文字 Paint：统一注入字体来源与可变字体 wght 轴 */
-private fun recTextPaint(c: RecorderConfig, tf: Typeface?): Paint =
+/**
+ * 26.12.55：录制文字 Paint。歌词与信息栏各用自己的字体来源与字重；
+ * 可变字体写 wght 轴，系统字体按 >=600 用伪粗体兜底。
+ */
+private fun recPaint(mode: String, weight: Int, tf: Typeface?): Paint =
     Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = tf ?: Typeface.DEFAULT
-        if (c.fontMode != "系统默认") {
-            val w = c.fontWeight.coerceIn(WGHT_MIN, WGHT_MAX)
-            runCatching { setFontVariationSettings("'wght' $w") }
-        }
+        val w = weight.coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX)
+        if (mode != "系统默认") runCatching { setFontVariationSettings("'wght' $w") }
+        isFakeBoldText = mode == "系统默认" && w >= 600
     }
 
 /** 一帧需要的全部素材。预览与正式编码共用，保证「所见即所得」。 */
@@ -108,8 +110,10 @@ object RecFrameStats {
  * 就直接贴上一帧。逐帧只剩一次 drawBitmap，不再每帧缩放封面、重建渐变、重画文字。
  * 雨季 / 雪天的粒子是唯一需要逐帧画的东西，且仍然复用静态层。
  */
-fun renderRecFrame(cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?) =
-    RecFrameCache.render(cv, st, c, tf)
+fun renderRecFrame(
+    cv: Canvas, st: RecFrameState, c: RecorderConfig,
+    tf: Typeface?, infoTf: Typeface? = null,
+) = RecFrameCache.render(cv, st, c, tf, infoTf)
 
 /** 按可用宽度把过长歌词折成多行（中文按字、英文优先在空格断），放不下才省略。 */
 private fun wrapRecLines(text: String, p: Paint, maxW: Float, maxLines: Int): List<String> {
@@ -149,24 +153,18 @@ private fun ellipsizeRec(text: String, p: Paint, maxW: Float): String {
     return text.substring(0, lo) + "…"
 }
 
-private fun fmtRecTime(ms: Long): String {
-    val s = (ms.coerceAtLeast(0L) / 1000L).toInt()
-    return "%02d:%02d".format(s / 60, s % 60)
-}
-
 private data class StaticKey(
     val coverId: Int,
     val title: String,
     val artist: String,
     val album: String,
-    val style: String,
     val infoRatio: Float,
     val infoSizeSp: Int,
-    val bgMode: String,
-    val fontMode: String,
-    val fontWeight: Int,
-    val fontPath: String,
-    val tfId: Int,
+    val infoSpacing: Float,
+    val infoFontMode: String,
+    val infoWeight: Int,
+    val infoFontPath: String,
+    val infoTfId: Int,
     val w: Int,
     val h: Int,
 )
@@ -186,31 +184,36 @@ private object RecFrameCache {
 
     /** 画面签名：高亮行、进度条像素桶、全部影响排版的配置；动态雨/雪再带上时间。 */
     private fun frameSig(
-        st: RecFrameState, c: RecorderConfig, w: Int, h: Int, tf: Typeface?,
+        st: RecFrameState, c: RecorderConfig, w: Int, h: Int,
+        tf: Typeface?, infoTf: Typeface?,
     ): String {
         val posQ = (recLyricPos(st, c.lyricOffsetMs) * 24f).toInt()
-        val prog = if (st.durationMs > 0) (st.positionMs.toFloat() / st.durationMs).coerceIn(0f, 1f) else 0f
-        val bucket = (prog * w / 2f).toInt()
         // 雨季 / 雪天都是逐帧动画，禁用整帧复用；左侧信息静态层仍然复用。
         val dynamic = when (c.bgMode) {
             "雨季", "雪天" -> st.positionMs.toString()
             else -> ""
         }
         return listOf(
-            posQ, bucket, c.style, c.bgMode, c.lyricSizeSp, c.infoSizeSp, c.showTrans,
-            c.lyricOffsetMs, c.infoRatio, c.fontMode, c.fontWeight, c.fontPath,
-            System.identityHashCode(tf), System.identityHashCode(st.cover),
+            posQ, c.bgMode, c.lyricSizeSp, c.lyricSpacing, c.fontWeight,
+            c.infoSizeSp, c.infoSpacing, c.infoFontMode, c.infoWeight, c.infoFontPath,
+            c.showTrans, c.lyricOffsetMs, c.infoRatio, c.fontMode, c.fontPath,
+            c.customCoverPath,
+            System.identityHashCode(tf), System.identityHashCode(infoTf),
+            System.identityHashCode(st.cover),
             st.rows.size, st.song.title, w, h, dynamic,
         ).joinToString("|")
     }
 
     @Synchronized
-    fun render(cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?) {
+    fun render(
+        cv: Canvas, st: RecFrameState, c: RecorderConfig,
+        tf: Typeface?, infoTf: Typeface?,
+    ) {
         val w = cv.width
         val h = cv.height
         if (w <= 0 || h <= 0) return
         RecFrameStats.frames++
-        val sig = frameSig(st, c, w, h, tf)
+        val sig = frameSig(st, c, w, h, tf, infoTf)
         val cached = fullBmp
         if (cached != null && !cached.isRecycled &&
             cached.width == w && cached.height == h && sig == fullSig
@@ -220,7 +223,7 @@ private object RecFrameCache {
             return
         }
         val target = bitmap(cached, w, h)
-        drawFull(Canvas(target), st, c, tf, w.toFloat(), h.toFloat())
+        drawFull(Canvas(target), st, c, tf, infoTf, w.toFloat(), h.toFloat())
         cv.drawBitmap(target, 0f, 0f, null)
         fullBmp = target
         fullSig = sig
@@ -228,21 +231,20 @@ private object RecFrameCache {
 
     /** 静态层：只画左侧封面与歌曲信息，背景透明，整首歌只生成一次。 */
     private fun infoBitmap(
-        st: RecFrameState, c: RecorderConfig, tf: Typeface?, w: Int, h: Int,
+        st: RecFrameState, c: RecorderConfig, infoTf: Typeface?, w: Int, h: Int,
     ): Bitmap {
         val key = StaticKey(
             coverId = System.identityHashCode(st.cover),
             title = st.song.title,
             artist = st.song.artist,
             album = st.song.album,
-            style = c.style,
             infoRatio = c.infoRatio,
             infoSizeSp = c.infoSizeSp,
-            bgMode = c.bgMode,
-            fontMode = c.fontMode,
-            fontWeight = c.fontWeight,
-            fontPath = c.fontPath,
-            tfId = System.identityHashCode(tf),
+            infoSpacing = c.infoSpacing,
+            infoFontMode = c.infoFontMode,
+            infoWeight = c.infoWeight,
+            infoFontPath = c.infoFontPath,
+            infoTfId = System.identityHashCode(infoTf),
             w = w,
             h = h,
         )
@@ -253,10 +255,8 @@ private object RecFrameCache {
         val cv = Canvas(b)
         val scale = h / 1080f
         val pad = 28f * scale
-        when (RecStyle.of(c.style)) {
-            RecStyle.CLASSIC -> drawClassicInfo(cv, st, c, tf, w.toFloat(), h.toFloat(), pad, scale)
-            RecStyle.DISC -> drawDiscInfo(cv, st, c, tf, w.toFloat(), h.toFloat(), pad, scale)
-        }
+        // 26.12.55：唯一一套画面 —— 横屏播放器 CoverPane 的左栏
+        drawNativeInfo(cv, st, c, infoTf, w.toFloat(), h.toFloat(), pad, scale)
         staticBmp = b
         staticKey = key
         return b
@@ -320,17 +320,18 @@ private object RecFrameCache {
     }
 
     private fun drawFull(
-        cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?, w: Float, h: Float,
+        cv: Canvas, st: RecFrameState, c: RecorderConfig,
+        tf: Typeface?, infoTf: Typeface?, w: Float, h: Float,
     ) {
         val scale = h / 1080f
         val pad = 28f * scale
         val base = makeBackdrop(st.cover, w.toInt(), h.toInt(), c.bgMode)
         if (base == null) {
-            // 没有封面时也不留一整块死背景色
+            // 26.12.55：没有封面时也给一层原生播放器那样的浅色底
             val gp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     0f, 0f, w, h,
-                    Color.rgb(26, 24, 32), Color.rgb(10, 9, 13), Shader.TileMode.CLAMP,
+                    Color.rgb(250, 246, 244), Color.rgb(232, 228, 232), Shader.TileMode.CLAMP,
                 )
             }
             cv.drawRect(0f, 0f, w, h, gp)
@@ -345,23 +346,20 @@ private object RecFrameCache {
         } else {
             cv.drawBitmap(base, 0f, 0f, null)
         }
-        cv.drawBitmap(infoBitmap(st, c, tf, w.toInt(), h.toInt()), 0f, 0f, null)
+        // 26.12.55：对应 HigPlayerRoot 的 go.scrim —— 模糊封面上叠一层浅色，
+        // 字用深色；截图里的米白/浅粉底与黑灰字就是这么来的。
+        val scrim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(168, 249, 246, 244)
+        }
+        cv.drawRect(0f, 0f, w, h, scrim)
+        cv.drawBitmap(infoBitmap(st, c, infoTf, w.toInt(), h.toInt()), 0f, 0f, null)
         if (c.bgMode == "雪天") drawSnowLayer(cv, st, w, h)
         val infoW = (w * c.infoRatio.coerceIn(0.18f, 0.60f)).coerceAtMost(w * 0.60f)
-        when (RecStyle.of(c.style)) {
-            RecStyle.CLASSIC -> drawClassicLyrics(
-                cv, st, c, tf, infoW + pad,
-                (w - infoW - pad * 2f).coerceAtLeast(60f), h * 0.5f, h, scale,
-            )
-            RecStyle.DISC -> {
-                val gap = 16f * scale
-                drawArcLyrics(
-                    cv, st, c, tf, infoW + gap,
-                    (w - infoW - gap - pad).coerceAtLeast(60f), h * 0.5f, h, scale,
-                )
-            }
-        }
-        drawProgress(cv, st, w, h, pad, scale, c, tf)
+        // 26.12.55：唯一一套歌词 —— 横屏播放器 WordLyricsList 的大字左对齐列
+        drawNativeLyrics(
+            cv, st, c, tf, infoW + pad,
+            (w - infoW - pad * 2f).coerceAtLeast(60f), h * 0.5f, h, scale,
+        )
     }
 
     private var backCoverId = 0
@@ -483,122 +481,101 @@ private object RecFrameCache {
         e.renderTo(cv)
     }
 
-    private fun drawClassicInfo(
-        cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?,
+    /**
+     * 26.12.55：唯一一套信息栏，几何对齐横屏播放器 CoverPane
+     * （HigPlayer.kt 477–589）：大圆角封面 + 歌名（粗体深色）+ 歌手（灰）
+     * + 星标 / 更多两个圆钮。字体 / 字号 / 字重 / 行距全部独立可调。
+     */
+    private fun drawNativeInfo(
+        cv: Canvas, st: RecFrameState, c: RecorderConfig, infoTf: Typeface?,
         w: Float, h: Float, pad: Float, scale: Float,
     ) {
         val infoW = (w * c.infoRatio.coerceIn(0.18f, 0.60f)).coerceAtMost(w * 0.60f)
-        val coverSize = min(infoW - pad * 2f, h * 0.42f).coerceAtLeast(40f)
-        val cx = pad
-        val cy = h * 0.18f
-        val cp = Paint(Paint.ANTI_ALIAS_FLAG)
-        val coverBmp = st.cover
-        if (coverBmp != null && !coverBmp.isRecycled) {
-            cv.drawBitmap(coverBmp, null, RectF(cx, cy, cx + coverSize, cy + coverSize), cp)
+        val side = min(infoW * 0.74f, h * 0.60f).coerceAtLeast(40f)
+        val cx = pad + (infoW - pad * 2f - side) / 2f
+        val cy = (h - side) / 2f - h * 0.10f
+        val rect = RectF(cx, cy, cx + side, cy + side)
+        val radius = 16f * scale
+        val cp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val bmp = st.cover
+        if (bmp != null && !bmp.isRecycled) {
+            val sh = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val m = android.graphics.Matrix()
+            val k = max(side / bmp.width, side / bmp.height)
+            m.setScale(k, k)
+            m.postTranslate(cx + (side - bmp.width * k) / 2f, cy + (side - bmp.height * k) / 2f)
+            sh.setLocalMatrix(m)
+            cp.shader = sh
+            cv.drawRoundRect(rect, radius, radius, cp)
         } else {
-            cp.color = Color.rgb(40, 38, 48)
-            cv.drawRoundRect(RectF(cx, cy, cx + coverSize, cy + coverSize), 16f * scale, 16f * scale, cp)
+            cp.color = Color.rgb(214, 210, 214)
+            cv.drawRoundRect(rect, radius, radius, cp)
         }
-        val base = c.infoSizeSp.toFloat().coerceIn(REC_INFO_MIN_SP.toFloat(), REC_INFO_MAX_SP.toFloat()) * scale
-        val maxTextW = infoW - pad * 2f
-        val tp = recTextPaint(c, tf).apply { textAlign = Paint.Align.LEFT }
-        tp.color = Color.WHITE
-        tp.isFakeBoldText = true
-        tp.textSize = base * 1.35f
-        cv.drawText(ellipsizeRec(st.song.title, tp, maxTextW), pad, cy + coverSize + base * 1.9f, tp)
-        tp.isFakeBoldText = false
-        tp.textSize = base * 0.95f
-        tp.color = Color.argb(205, 255, 255, 255)
-        cv.drawText(ellipsizeRec(st.song.artist, tp, maxTextW), pad, cy + coverSize + base * 3.1f, tp)
-        tp.textSize = base * 0.88f
-        cv.drawText(ellipsizeRec(st.song.album, tp, maxTextW), pad, cy + coverSize + base * 4.1f, tp)
-    }
-
-    private fun drawDiscInfo(
-        cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?,
-        w: Float, h: Float, pad: Float, scale: Float,
-    ) {
-        val infoW = (w * c.infoRatio.coerceIn(0.18f, 0.60f)).coerceAtMost(w * 0.60f)
-        val coverSize = min(infoW * 0.66f, h * 0.56f).coerceAtLeast(40f)
-        val cx = pad
-        val cy = (h - coverSize) / 2f - h * 0.08f
-        val cp = Paint(Paint.ANTI_ALIAS_FLAG)
-        val coverBmp = st.cover
-        if (coverBmp != null && !coverBmp.isRecycled) {
-            cv.drawBitmap(coverBmp, null, RectF(cx, cy, cx + coverSize, cy + coverSize), cp)
-        } else {
-            cp.color = Color.rgb(40, 38, 48)
-            cv.drawRoundRect(RectF(cx, cy, cx + coverSize, cy + coverSize), 16f * scale, 16f * scale, cp)
-        }
-        val base = c.infoSizeSp.toFloat().coerceIn(REC_INFO_MIN_SP.toFloat(), REC_INFO_MAX_SP.toFloat()) * scale
-        val maxTextW = infoW - pad * 2f
-        val tp = recTextPaint(c, tf).apply {
-            color = Color.WHITE
+        val base = c.infoSizeSp.toFloat()
+            .coerceIn(REC_INFO_MIN_SP.toFloat(), REC_INFO_MAX_SP.toFloat()) * scale
+        val spacing = c.infoSpacing.coerceIn(REC_SPACING_MIN, REC_SPACING_MAX)
+        val gap = base * 0.75f * spacing
+        val maxTextW = infoW - pad * 2f - base * 2.6f
+        val tp = recPaint(c.infoFontMode, c.infoWeight, infoTf).apply {
             textAlign = Paint.Align.LEFT
         }
-        var ty = cy + coverSize + base * 1.35f
-        tp.textSize = base * 0.86f
-        tp.color = Color.argb(185, 255, 255, 255)
-        cv.drawText(ellipsizeRec(st.song.artist, tp, maxTextW), pad, ty, tp)
-        ty += base * 1.5f
-        tp.isFakeBoldText = true
-        tp.textSize = base * 1.25f
-        tp.color = Color.WHITE
+        var ty = cy + side + base * 1.55f
+        // 歌名：22sp SemiBold / go.on 的录制对应
+        tp.textSize = base * 1.22f
+        tp.color = Color.rgb(22, 20, 24)
+        tp.isFakeBoldText = c.infoFontMode == "系统默认" && c.infoWeight >= 500
         cv.drawText(ellipsizeRec(st.song.title, tp, maxTextW), pad, ty, tp)
-        ty += base * 1.45f
+        // 歌手：17sp / go.muted
+        ty += gap + base * 0.42f
+        tp.textSize = base * 0.86f
         tp.isFakeBoldText = false
-        tp.textSize = base * 0.8f
-        tp.color = Color.argb(165, 255, 255, 255)
-        cv.drawText(
-            ellipsizeRec(st.song.album.ifBlank { "未知专辑" }, tp, maxTextW), pad, ty, tp,
-        )
-    }
-
-    /** 经典歌词：过长歌词最多 3 行自动折行，译文最多 2 行；行距按字号联动。 */
-    private fun drawClassicLyrics(
-        cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?,
-        lx: Float, lw: Float, centerY: Float, h: Float, scale: Float,
-    ) {
-        val pos = recLyricPos(st, c.lyricOffsetMs)
-        val base = c.lyricSizeSp.toFloat()
-            .coerceIn(REC_LYRIC_MIN_SP.toFloat(), REC_LYRIC_MAX_SP.toFloat()) * scale
-        val hasTrans = c.showTrans && st.rows.any { !it.trans.isNullOrBlank() }
-        val lineH = base * (1.12f * 3f + (if (hasTrans) 1.05f else 0.35f))
-        val visible = (h * 0.78f / lineH).toInt().coerceIn(3, 7)
-        val half = visible / 2
-        val lp = recTextPaint(c, tf).apply { textAlign = Paint.Align.LEFT }
-        val lo = kotlin.math.floor(pos).toInt() - half - 1
-        val hi = kotlin.math.ceil(pos).toInt() + half + 1
-        for (i in lo.coerceAtLeast(0)..hi.coerceAtMost(st.rows.lastIndex)) {
-            val d = i - pos
-            val focus = recFocus(d)
-            val row = st.rows[i]
-            val y = centerY + d * lineH
-            lp.color = Color.argb((72 + 183 * focus).toInt().coerceIn(0, 255), 255, 255, 255)
-            lp.textSize = base * (0.84f + 0.30f * focus)
-            lp.isFakeBoldText = focus > 0.6f
-            val lines = wrapRecLines(row.text, lp, lw, 3)
-            var ly = y - (lines.size - 1) * base * 0.55f
-            for (l in lines) {
-                cv.drawText(l, lx, ly, lp)
-                ly += base * 1.06f
-            }
-            if (c.showTrans && !row.trans.isNullOrBlank()) {
-                lp.textSize = base * 0.56f
-                lp.isFakeBoldText = false
-                lp.color = Color.argb((64 + 126 * focus).toInt().coerceIn(0, 255), 210, 210, 225)
-                val tl = wrapRecLines(row.trans!!, lp, lw, 2)
-                var ty = ly + base * 0.12f
-                for (t in tl) {
-                    cv.drawText(t, lx, ty, lp)
-                    ty += base * 0.72f
-                }
-            }
+        tp.color = Color.rgb(122, 118, 126)
+        cv.drawText(ellipsizeRec(st.song.artist, tp, maxTextW), pad, ty, tp)
+        // 星标 / 更多两个圆钮（HigRoundBtn）
+        val btnR = base * 0.92f
+        val bx = infoW - pad - btnR * 2.6f
+        val by = ty - base * 0.75f
+        val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(46, 120, 116, 124)
+        }
+        cv.drawCircle(bx, by, btnR, bp)
+        cv.drawCircle(bx + btnR * 2.5f, by, btnR, bp)
+        val ip = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(48, 44, 52)
+            style = Paint.Style.FILL
+        }
+        // 空心五角星
+        val star = starOutline(bx, by, btnR * 0.52f)
+        val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(48, 44, 52)
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f * scale
+        }
+        cv.drawPath(star, sp)
+        for (k in -1..1) {
+            cv.drawCircle(bx + btnR * 2.5f, by + k * btnR * 0.42f, btnR * 0.11f, ip)
         }
     }
 
-    /** ArcLyrics 的 Canvas 版：几何照横屏播放器，歌词与译文都允许折行。 */
-    private fun drawArcLyrics(
+    /** 圆钮里的空心五角星路径 */
+    private fun starOutline(cx: Float, cy: Float, r: Float): Path {
+        val p = Path()
+        for (i in 0 until 10) {
+            val rr = if (i % 2 == 0) r else r * 0.45f
+            val a = (-PI.toFloat() / 2f) + i * PI.toFloat() / 5f
+            val x = cx + rr * cos(a)
+            val y = cy + rr * sin(a)
+            if (i == 0) p.moveTo(x, y) else p.lineTo(x, y)
+        }
+        p.close()
+        return p
+    }
+
+    /**
+     * 26.12.55：唯一一套歌词，形态对齐横屏播放器 WordLyricsList：
+     * 左对齐大字列、当前句深色加粗、其余灰色，行距随字号与倍率联动。
+     */
+    private fun drawNativeLyrics(
         cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?,
         lx: Float, lw: Float, centerY: Float, h: Float, scale: Float,
     ) {
@@ -607,79 +584,44 @@ private object RecFrameCache {
         val pos = recLyricPos(st, c.lyricOffsetMs)
         val base = c.lyricSizeSp.toFloat()
             .coerceIn(REC_LYRIC_MIN_SP.toFloat(), REC_LYRIC_MAX_SP.toFloat()) * scale
-        val hasTrans = c.showTrans && rows.any { !it.trans.isNullOrBlank() }
-        val rowSpan = base * 3.4f * (if (hasTrans) 1.6f else 1f)
-        val regionH = h * 0.86f
-        val visibleRows = (regionH / rowSpan).toInt().coerceIn(3, 25)
-        val span = (visibleRows / 2).coerceAtLeast(2)
-        val tiltRad = 20f * PI.toFloat() / 180f
-        val rPx = (span * rowSpan / tiltRad * 0.7f).coerceAtLeast(regionH * 0.35f)
-        val stepRad = rowSpan / rPx
-        val lineWPx = lw * 0.78f
-        val maxShift = ((lw - lineWPx) / 2f).coerceAtLeast(0f)
-        val shiftPx = (rPx * (1f - cos(span * stepRad)) / 2f).coerceAtMost(maxShift)
-        val edge = span + 1
-        val lp = recTextPaint(c, tf)
-        val lo = kotlin.math.floor(pos).toInt() - edge - 1
-        val hi = kotlin.math.ceil(pos).toInt() + edge + 1
+        val spacing = c.lyricSpacing.coerceIn(REC_SPACING_MIN, REC_SPACING_MAX)
+        val lineH = base * 1.55f * spacing
+        val lp = recPaint(c.fontMode, c.fontWeight, tf).apply { textAlign = Paint.Align.LEFT }
+        val half = ((h * 0.86f / lineH) / 2f).toInt().coerceIn(2, 12) + 1
+        val lo = kotlin.math.floor(pos).toInt() - half
+        val hi = kotlin.math.ceil(pos).toInt() + half
         for (i in lo.coerceAtLeast(0)..hi.coerceAtMost(rows.lastIndex)) {
             val d = i - pos
-            val th = d * stepRad
-            val x = -rPx * (1f - cos(th)) + shiftPx
-            val y = rPx * sin(th)
-            val t = (abs(d) / span.toFloat()).coerceIn(0f, 1f)
-            val fade = 1f - t * t * (3f - 2f * t)
             val focus = recFocus(d)
-            val isCur = focus > 0.75f
-            val alpha = (255f * (0.18f + 0.82f * fade) * (0.55f + 0.45f * focus))
-                .toInt().coerceIn(0, 255)
+            val isCur = focus > 0.62f
+            lp.textSize = base * (0.80f + 0.24f * focus)
+            val w = (c.fontWeight + if (isCur) 100 else 0)
+                .coerceIn(REC_WEIGHT_MIN, REC_WEIGHT_MAX)
+            if (c.fontMode != "系统默认") {
+                runCatching { lp.setFontVariationSettings("'wght' $w") }
+            } else {
+                lp.isFakeBoldText = w >= 600
+            }
+            lp.color = if (isCur) Color.rgb(20, 18, 22)
+            else Color.argb((96 + 70 * focus).toInt().coerceIn(0, 255), 112, 108, 116)
             val row = rows[i]
-            cv.save()
-            cv.translate(lx + x, centerY + y)
-            cv.rotate(th * 180f / PI.toFloat(), 0f, rowSpan * 0.5f)
-            lp.textSize = base * (0.86f + 0.26f * focus)
-            lp.isFakeBoldText = isCur
-            lp.color = Color.argb(alpha, 255, 255, 255)
-            val lines = wrapRecLines(row.text, lp, lineWPx, 2)
-            var ly = rowSpan * 0.5f - (lines.size - 1) * base * 0.5f
+            val lines = wrapRecLines(row.text, lp, lw, 3)
+            var ly = centerY + d * lineH - (lines.size - 1) * base * 0.55f
             for (l in lines) {
-                cv.drawText(l, 0f, ly, lp)
-                ly += base * 1.0f
+                cv.drawText(l, lx, ly, lp)
+                ly += base * 1.06f
             }
             if (c.showTrans && !row.trans.isNullOrBlank()) {
-                lp.textSize = base * 0.56f
+                lp.textSize = base * 0.52f
                 lp.isFakeBoldText = false
-                lp.color = Color.argb((alpha * 0.75f).toInt(), 210, 210, 225)
-                val tl = wrapRecLines(row.trans!!, lp, lineWPx, 2)
-                var ty = ly + base * 0.1f
-                for (t2 in tl) {
-                    cv.drawText(t2, 0f, ty, lp)
+                lp.color = Color.argb((70 + 90 * focus).toInt().coerceIn(0, 255), 128, 124, 132)
+                val tl = wrapRecLines(row.trans!!, lp, lw, 2)
+                var ty = ly + base * 0.12f
+                for (t in tl) {
+                    cv.drawText(t, lx, ty, lp)
                     ty += base * 0.7f
                 }
             }
-            cv.restore()
         }
-    }
-
-    /** 两套样式共用的底部进度条与时间 */
-    private fun drawProgress(
-        cv: Canvas, st: RecFrameState, w: Float, h: Float, pad: Float, scale: Float,
-        c: RecorderConfig, tf: Typeface?,
-    ) {
-        val barY = h - 26f * scale
-        val bp = Paint(Paint.ANTI_ALIAS_FLAG)
-        bp.color = Color.argb(90, 255, 255, 255)
-        cv.drawRect(pad, barY, w - pad, barY + 3f * scale, bp)
-        bp.color = Color.WHITE
-        val prog = if (st.durationMs > 0) (st.positionMs.toFloat() / st.durationMs).coerceIn(0f, 1f) else 0f
-        cv.drawRect(pad, barY, pad + (w - pad * 2f) * prog, barY + 3f * scale, bp)
-        val clock = recTextPaint(c, tf).apply {
-            color = Color.argb(175, 255, 255, 255)
-            textSize = 16f * scale
-        }
-        val a = fmtRecTime(st.positionMs)
-        val b = fmtRecTime(st.durationMs)
-        cv.drawText(a, pad, barY - 10f * scale, clock)
-        cv.drawText(b, w - pad - clock.measureText(b), barY - 10f * scale, clock)
     }
 }

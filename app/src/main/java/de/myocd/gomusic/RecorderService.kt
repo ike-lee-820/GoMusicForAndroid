@@ -78,7 +78,6 @@ class RecorderService : Service() {
             id = recId,
             title = job.song.title,
             artist = job.song.artist,
-            style = job.cfg.style,
             quality = if (job.actualQuality.isNotBlank()) job.actualQuality else job.cfg.quality,
             resolution = job.cfg.resolution,
             aspect = job.cfg.aspect,

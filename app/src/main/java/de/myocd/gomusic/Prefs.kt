@@ -423,6 +423,8 @@ class Prefs(ctx: Context) {
             ).toSet()
         }.getOrDefault(emptySet())
         set(v) {
+            sp.edit().putString("nm_pending_delete_pids", json.encodeToString(v.toList())).apply()
+        }
 
     /**
      * 26.12.55：本地歌单改动在「未登录 / 离线 / 云端不可写」时没能即时上传，
@@ -433,8 +435,6 @@ class Prefs(ctx: Context) {
             json.decodeFromString<Set<String>>(sp.getString("nm_pending_upload_ids", "[]")!!)
         }.getOrDefault(emptySet())
         set(v) { sp.edit().putString("nm_pending_upload_ids", json.encodeToString(v)).apply() }
-            sp.edit().putString("nm_pending_delete_pids", json.encodeToString(v.toList())).apply()
-        }
 
     /** 合并指纹：云端歌单更新时间+曲目数 与 本地喜欢集合的组合，没变就跳过自动合并 */
     var nmLikeStamp: String

@@ -201,11 +201,6 @@ private fun recScrollAt(
     return RecScroll(pos, lines, p.coerceIn(0f, 1f), true)
 }
 
-/** 连续的「当前行位置」：只由时间轴决定，跳帧 / 重排 / 缓存都安全 */
-private fun recLyricPos(
-    st: RecFrameState, c: RecorderConfig, offsetMs: Long, half: Int, h: Float,
-): Float = recScrollAt(st, c, offsetMs, half, recLineH(h, c)).pos
-
 /** 帧渲染统计：静态层预渲染 + 相同帧复用到底省了多少帧。 */
 object RecFrameStats {
     @Volatile var frames = 0
@@ -269,6 +264,63 @@ private fun ellipsizeRec(text: String, p: Paint, maxW: Float): String {
     return text.substring(0, lo) + "…"
 }
 
+/**
+ * 26.12.57：逐字行换行后的一行几何。
+ * [shift] = 全局字流累计宽度 − 行内局部 x，同一行内恒定，
+ * 于是「字流进度边界」可以精确换算成该行屏幕上的 x。
+ */
+private data class RecWordRowGeom(
+    val text: String,
+    val width: Float,
+    val shift: Float,
+    /** 行内每个字组的局部起点与宽度，用来把过渡带精确限制在边界字内 */
+    val starts: FloatArray,
+    val widths: FloatArray,
+)
+
+/** 一个歌词块的静态排版几何；逐帧只换 shader 边界，几何全部复用。 */
+private data class RecBlockGeom(
+    val kind: Int = 0,               // 0 正文 1 间奏三点 2 制作信息
+    val wordRows: List<RecWordRowGeom>? = null,
+    val textRows: List<String>? = null,
+    val transRows: List<String>? = null,
+    val romanRows: List<String>? = null,
+    val metaRows: List<String>? = null,
+    val linePx: Float = 0f,
+    val height: Float = 0f,
+    /** 逐字行全部字组的总像素宽，用来把归一化 edge 换算成像素边界 */
+    val totalW: Float = 0f,
+    /** 与 WordLineText 的 weights 同源的归一化区间，每帧只查不重算 */
+    val charStarts: FloatArray? = null,
+    val charEnds: FloatArray? = null,
+)
+
+/**
+ * 26.12.57：折行 / 字宽 / 换行位置每帧重算是录制卡顿的第二主因。
+ * 这些内容只随歌词、字体、字号、字重、可用宽度变化，按 key 缓存后
+ * 每帧只剩「算 shader 边界 + 每行一次 drawText」。
+ */
+private object RecLayoutCache {
+    private val map = HashMap<String, RecBlockGeom>(512)
+    private var sig = ""
+
+    fun clear() { map.clear(); sig = "" }
+
+    fun block(sig: String, key: String, build: () -> RecBlockGeom): RecBlockGeom {
+        if (this.sig != sig) { map.clear(); this.sig = sig }
+        return map.getOrPut(key, build)
+    }
+}
+
+private fun recLayoutSig(
+    st: RecFrameState, c: RecorderConfig, tf: Typeface?, maxW: Float, scale: Float,
+): String = listOf(
+    System.identityHashCode(st.word), System.identityHashCode(st.rows),
+    System.identityHashCode(tf), c.fontMode, c.fontWeight, c.fontPath,
+    c.lyricSizeSp, c.lyricSpacing, c.showTrans, c.lyricOffsetMs,
+    (maxW * 2f).toInt(), (scale * 1000f).toInt(),
+).joinToString("|")
+
 /** 26.12.56：静态层只画封面，文字走马灯移到每帧动态绘制 */
 private data class StaticKey(
     val coverId: Int,
@@ -282,8 +334,10 @@ private object RecFrameCache {
 
     private var staticKey: StaticKey? = null
     private var staticBmp: Bitmap? = null
-    private var fullBmp: Bitmap? = null
-    private var fullSig: String? = null
+    // 26.12.57：只缓存「背景 + scrim + 封面」静态底图；歌词与走马灯每帧直接画。
+    // 旧版缓存整帧、签名里塞了弹簧量化值，逐字扫光一帧一变导致整帧反复重绘（卡顿主因）。
+    private var baseBmp: Bitmap? = null
+    private var baseSig: String? = null
 
     private fun bitmap(old: Bitmap?, w: Int, h: Int): Bitmap {
         if (old != null && !old.isRecycled && old.width == w && old.height == h) return old
@@ -291,32 +345,11 @@ private object RecFrameCache {
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     }
 
-    /** 画面签名：高亮行、进度条像素桶、全部影响排版的配置；动态雨/雪再带上时间。 */
-    private fun frameSig(
-        st: RecFrameState, c: RecorderConfig, w: Int, h: Int,
-        tf: Typeface?, infoTf: Typeface?,
-    ): String {
-        val posQ = (recLyricPos(
-            st, c, c.lyricOffsetMs, recLyricHalf(h.toFloat(), c), h.toFloat(),
-        ) * 24f).toInt()
-        val sprQ = (recScrollAt(
-            st, c, c.lyricOffsetMs, recLyricHalf(h.toFloat(), c),
-            recLineH(h.toFloat(), c),
-        ).lines[0] * 8f).toInt()
-        // 26.12.56：歌名 / 歌手走马灯是时间驱动的，长文本时给帧签名一个
-        // 40ms 量化桶；短文本保持整帧复用（走马灯偏移恒为 0）。
-        val marquee = if (st.song.title.length > 10 || st.song.artist.length > 10)
-            (st.positionMs / 40L).toString() else ""
-        return listOf(
-            posQ, sprQ, c.lyricSizeSp, c.lyricSpacing, c.fontWeight,
-            c.infoSizeSp, c.infoSpacing, c.infoFontMode, c.infoWeight, c.infoFontPath,
-            c.showTrans, c.lyricOffsetMs, c.infoRatio, c.fontMode, c.fontPath,
-            c.customCoverPath, c.coverScale, marquee,
-            System.identityHashCode(tf), System.identityHashCode(infoTf),
-            System.identityHashCode(st.cover),
-            st.rows.size, st.song.title, w, h,
-        ).joinToString("|")
-    }
+    /** 26.12.57：静态底图签名 —— 只含影响背景 / 封面排版的因素 */
+    private fun baseSig(st: RecFrameState, c: RecorderConfig, w: Int, h: Int): String = listOf(
+        c.infoRatio, c.infoSizeSp, c.coverScale, c.customCoverPath,
+        System.identityHashCode(st.cover), w, h,
+    ).joinToString("|")
 
     @Synchronized
     fun render(
@@ -327,20 +360,30 @@ private object RecFrameCache {
         val h = cv.height
         if (w <= 0 || h <= 0) return
         RecFrameStats.frames++
-        val sig = frameSig(st, c, w, h, tf, infoTf)
-        val cached = fullBmp
+        val sig = baseSig(st, c, w, h)
+        val cached = baseBmp
         if (cached != null && !cached.isRecycled &&
-            cached.width == w && cached.height == h && sig == fullSig
+            cached.width == w && cached.height == h && sig == baseSig
         ) {
-            cv.drawBitmap(cached, 0f, 0f, null)
             RecFrameStats.reused++
-            return
+        } else {
+            val target = bitmap(cached, w, h)
+            val cvs = Canvas(target)
+            val scale = h / 1080f
+            val pad = 28f * scale
+            drawStaticBackdrop(cvs, st, c, w.toFloat(), h.toFloat(), scale, pad)
+            baseBmp = target
+            baseSig = sig
+            RecLayoutCache.clear()
         }
-        val target = bitmap(cached, w, h)
-        drawFull(Canvas(target), st, c, tf, infoTf, w.toFloat(), h.toFloat())
-        cv.drawBitmap(target, 0f, 0f, null)
-        fullBmp = target
-        fullSig = sig
+        cv.drawBitmap(baseBmp!!, 0f, 0f, null)
+        // 26.12.57：这两层是时间轴驱动的，每帧直接画（各只有 1 次全屏底图 + 文字）
+        drawNativeInfoText(cv, st, c, infoTf, w.toFloat(), h.toFloat(), 28f * h / 1080f, h / 1080f)
+        val infoW = (w * c.infoRatio.coerceIn(0.18f, 0.60f)).coerceAtMost(w * 0.60f)
+        drawNativeLyrics(
+            cv, st, c, tf, infoW + 28f * h / 1080f,
+            (w - infoW - 56f * h / 1080f).coerceAtLeast(60f), h * 0.5f, h.toFloat(), h / 1080f,
+        )
     }
 
     /** 静态层：只画左侧封面，背景透明，整首歌只生成一次。 */
@@ -368,14 +411,11 @@ private object RecFrameCache {
         return b
     }
 
-    private fun drawFull(
+    /** 26.12.57：静态底图 —— 模糊封面 + go.scrim + 左栏封面，一次生成反复复用。 */
+    private fun drawStaticBackdrop(
         cv: Canvas, st: RecFrameState, c: RecorderConfig,
-        tf: Typeface?, infoTf: Typeface?, w: Float, h: Float,
+        w: Float, h: Float, scale: Float, pad: Float,
     ) {
-        val scale = h / 1080f
-        val pad = 28f * scale
-        // 26.12.56：背景固定继承 HigPlayerRoot —— 等比放大的模糊封面 + go.scrim，
-        // 没有雨季 / 雪天 / 高斯模糊三选一，也不再有 GL 雨滴与粒子层。
         val base = makeBackdrop(st.cover, w.toInt(), h.toInt())
         if (base == null) {
             val gp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -388,21 +428,11 @@ private object RecFrameCache {
         } else {
             cv.drawBitmap(base, 0f, 0f, null)
         }
-        // 26.12.55：对应 HigPlayerRoot 的 go.scrim —— 模糊封面上叠一层浅色，
-        // 字用深色；截图里的米白/浅粉底与黑灰字就是这么来的。
         val scrim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(168, 249, 246, 244)
         }
         cv.drawRect(0f, 0f, w, h, scrim)
         cv.drawBitmap(infoBitmap(st, c, w.toInt(), h.toInt()), 0f, 0f, null)
-        // 26.12.56：歌名 / 歌手过长走马灯，按帧时间轴驱动（静态层只留封面）
-        drawNativeInfoText(cv, st, c, infoTf, w, h, pad, scale)
-        val infoW = (w * c.infoRatio.coerceIn(0.18f, 0.60f)).coerceAtMost(w * 0.60f)
-        // 26.12.55：唯一一套歌词 —— 横屏播放器 WordLyricsList 的大字左对齐列
-        drawNativeLyrics(
-            cv, st, c, tf, infoW + pad,
-            (w - infoW - pad * 2f).coerceAtLeast(60f), h * 0.5f, h, scale,
-        )
     }
 
     private var backCoverId = 0
@@ -631,77 +661,66 @@ private object RecFrameCache {
      * 26.12.56：字内分段绘制（对应 HigPlayer.drawBand）。
      * 同一个字形按 [from,to] 裁切上色，各段不重叠、不是背景条。
      */
-    private fun drawBandText(
-        cv: Canvas, p: Paint, text: String,
-        x: Float, y: Float, from: Float, to: Float, color: Int,
+    /**
+     * 26.12.57：逐字扫光的**每行一次 drawText** 版。
+     *
+     * 旧版对每个字做 save/clipRect/drawText/restore，过渡带还要 10 档重绘；
+     * 一帧 25 行 × 20 字就是几百次 Canvas 栅格化，逐字与滚动一起卡。
+     * 现在把「左亮 / 10 档软过渡 / 右暗」编码成一条 [LinearGradient] 交给
+     * Paint.shader，整行文本只栅格化一次，clipRect 归零。
+     * 边界位置由 [RecWordRowGeom.shift] 从全局字流进度换算到该行局部 x，
+     * 与 HigPlayer.WordLineText 的 14% 字宽 10 档过渡等价。
+     */
+    private fun drawWordRows(
+        cv: Canvas, rows: List<RecWordRowGeom>, p: Paint,
+        x: Float, y: Float, linePx: Float,
+        edgePx: Float, dark: Int, bright: Int,
     ) {
-        if (to <= from) return
-        val th = p.textSize
-        cv.save()
-        cv.clipRect(x + from, y - th * 1.2f, x + to, y + th * 0.4f)
-        p.color = color
-        cv.drawText(text, x, y, p)
-        cv.restore()
-    }
-
-    /** 逐字歌词的一行：frameAt 两档明暗 + 字内滚动式擦亮（软过渡带 10 档） */
-    private fun drawWordLine(
-        cv: Canvas, line: WordLine, posMs: Long, p: Paint,
-        x: Float, y: Float, maxW: Float, alpha: Float, scale: Float,
-    ) {
-        val frames = WordLyricParser.frameAt(line, posMs)
-        if (frames.isEmpty()) return
-        val widths = FloatArray(frames.size) { p.measureText(frames[it].char.text) }
-        val total = widths.sum().coerceAtLeast(1e-6f)
-        val starts = FloatArray(frames.size)
-        val ends = FloatArray(frames.size)
-        var acc = 0f
-        for (i in frames.indices) {
-            starts[i] = acc / total
-            acc += widths[i]
-            ends[i] = acc / total
-        }
-        val active = frames.indexOfFirst { it.phase == CharPhase.ACTIVE }
-        val lastSung = frames.indexOfLast { it.phase == CharPhase.SUNG }
-        val edge = when {
-            active >= 0 -> starts[active] + (ends[active] - starts[active]) * frames[active].progress
-            lastSung == frames.lastIndex -> 1.02f
-            lastSung >= 0 -> ends[lastSung]
-            else -> -0.02f
-        }
-        val on = Color.rgb(20, 18, 22)
-        val dark = Color.argb((255 * alpha * 0.32f).toInt().coerceIn(0, 255),
-            android.graphics.Color.red(on), android.graphics.Color.green(on), android.graphics.Color.blue(on))
-        val bright = Color.argb((255 * alpha).toInt().coerceIn(0, 255),
-            android.graphics.Color.red(on), android.graphics.Color.green(on), android.graphics.Color.blue(on))
-        var cx = x
-        for (i in frames.indices) {
-            val wch = widths[i]
-            if (cx + wch > x + maxW) break
-            val span = (ends[i] - starts[i]).coerceAtLeast(1e-6f)
-            val pr = ((edge - starts[i]) / span).coerceIn(0f, 1f)
+        for (r in rows.indices) {
+            val row = rows[r]
+            val ry = y + r * linePx
+            val bnd = edgePx - row.shift       // 亮/暗边界的行内 x
             when {
-                pr <= 0f -> drawBandText(cv, p, frames[i].char.text, cx, y, 0f, wch, dark)
-                pr >= 1f -> drawBandText(cv, p, frames[i].char.text, cx, y, 0f, wch, bright)
+                bnd <= 0f -> {
+                    p.shader = null
+                    p.color = dark
+                }
+                bnd >= row.width -> {
+                    p.shader = null
+                    p.color = bright
+                }
                 else -> {
-                    val px = wch * pr
-                    val half = minOf(wch * 0.14f, px, wch - px)
-                    val lo = px - half
-                    val hi = px + half
-                    drawBandText(cv, p, frames[i].char.text, cx, y, 0f, lo, bright)
-                    for (k in 0 until 10) {
-                        val aa = lo + (hi - lo) * k / 10f
-                        val bb = lo + (hi - lo) * (k + 1) / 10f
-                        drawBandText(
-                            cv, p, frames[i].char.text, cx, y, aa, bb,
-                            recMix(bright, dark, recSmoothstep((k + 0.5f) / 10f)),
-                        )
+                    // 过渡带限制在边界所在的那个字内（同 WordLineText 的 minOf）
+                    var half = 0.5f
+                    for (k in row.starts.indices) {
+                        if (bnd >= row.starts[k] && bnd < row.starts[k] + row.widths[k]) {
+                            val wch = row.widths[k]
+                            val inWord = bnd - row.starts[k]
+                            half = minOf(wch * 0.14f, inWord, wch - inWord)
+                                .coerceAtLeast(0.5f)
+                            break
+                        }
                     }
-                    drawBandText(cv, p, frames[i].char.text, cx, y, hi, wch, dark)
+                    val g0 = x + bnd - half
+                    val g1 = x + bnd + half
+                    val colors = IntArray(12)
+                    val pos = FloatArray(12)
+                    colors[0] = bright
+                    pos[0] = 0f
+                    for (k in 0 until 10) {
+                        colors[k + 1] = recMix(bright, dark, recSmoothstep((k + 0.5f) / 10f))
+                        pos[k + 1] = (k + 1) / 12f
+                    }
+                    colors[11] = dark
+                    pos[11] = 1f
+                    p.shader = LinearGradient(
+                        g0, 0f, g1, 0f, colors, pos, Shader.TileMode.CLAMP,
+                    )
                 }
             }
-            cx += wch
+            cv.drawText(row.text, x, ry, p)
         }
+        p.shader = null
     }
 
     /** 26.11.92 前奏 / 间奏三点：灰→黑逐个、间距收拢、段尾淡出 */
@@ -725,10 +744,120 @@ private object RecFrameCache {
         }
     }
 
+    /** 26.12.57：一个歌词块的静态排版 —— 只算一次，之后每帧复用。 */
+    private fun recBuildBlock(
+        st: RecFrameState, c: RecorderConfig, tf: Typeface?,
+        i: Int, lw: Float, base: Float, scale: Float,
+    ): RecBlockGeom {
+        val p = recPaint(c.fontMode, c.fontWeight, tf).apply { textAlign = Paint.Align.LEFT }
+        val line = st.word?.lines?.getOrNull(i)
+        val row = st.rows.getOrNull(i)
+        val linePx = base * LYRIC_LINE_HEIGHT_RATIO
+        if (line?.breakKind == 1) return RecBlockGeom(kind = 1, linePx = linePx, height = linePx)
+        if (line?.meta == true) {
+            p.textSize = (base * 0.46f).coerceIn(10f * scale, 16f * scale)
+            val mr = wrapRecLines(line.text, p, lw, 3)
+            return RecBlockGeom(
+                kind = 2, metaRows = mr, linePx = p.textSize * 1.3f,
+                height = mr.size * p.textSize * 1.3f,
+            )
+        }
+        p.textSize = base
+        val wordTiming = st.word?.hasWordTiming == true && line != null
+        var wordRows: List<RecWordRowGeom>? = null
+        var textRows: List<String>? = null
+        var totalW = 0f
+        if (wordTiming) {
+            // 26.12.57：逐字行也自动换行 —— 对齐 HigPlayer.WordLineText 的 places：
+            // 字组按测量宽度顺序排，x>0 且放不下就另起一行，而不是把尾部截掉。
+            val chars = line!!.chars
+            val ws = FloatArray(chars.size) { p.measureText(chars[it].text) }
+            totalW = ws.sum().coerceAtLeast(1e-6f)
+            val out = ArrayList<RecWordRowGeom>()
+            var sb = StringBuilder()
+            var starts = ArrayList<Float>()
+            var widths = ArrayList<Float>()
+            var x = 0f
+            var cum = 0f
+            var shift = 0f
+            var rowFirst = true
+            fun flush() {
+                if (sb.isEmpty()) return
+                out += RecWordRowGeom(
+                    text = sb.toString(), width = x, shift = shift,
+                    starts = starts.toFloatArray(), widths = widths.toFloatArray(),
+                )
+            }
+            for (k in chars.indices) {
+                val cw = ws[k]
+                if (x > 0f && x + cw > lw && lw > 0f) {
+                    flush()
+                    x = 0f
+                    sb = StringBuilder()
+                    starts = ArrayList()
+                    widths = ArrayList()
+                    rowFirst = true
+                }
+                if (rowFirst) { shift = cum - x; rowFirst = false }
+                starts += x
+                widths += cw
+                sb.append(chars[k].text)
+                x += cw
+                cum += cw
+            }
+            flush()
+            wordRows = out
+        } else {
+            val txt = line?.text ?: row?.text.orEmpty()
+            textRows = wrapRecLines(txt, p, lw, 6)
+        }
+        val n = (wordRows?.size ?: textRows?.size ?: 1).coerceAtLeast(1)
+        var height = n * linePx
+        var transRows: List<String>? = null
+        var romanRows: List<String>? = null
+        val tr = line?.trans ?: row?.trans
+        if (c.showTrans && !tr.isNullOrBlank()) {
+            p.textSize = (base * 0.50f).coerceIn(10f * scale, 18f * scale)
+            transRows = wrapRecLines(tr, p, lw, 3)
+            height += 4f * scale + transRows.size * p.textSize * 1.2f
+        }
+        if (!line?.roman.isNullOrBlank()) {
+            p.textSize = (base * 0.42f).coerceIn(9f * scale, 15f * scale)
+            romanRows = wrapRecLines(line!!.roman!!, p, lw, 3)
+            height += 3f * scale + romanRows.size * p.textSize * 1.2f
+        }
+        var cStarts: FloatArray? = null
+        var cEnds: FloatArray? = null
+        if (wordRows != null) {
+            val all = wordRows.flatMap { it.widths.asIterable() }
+            var sum = 0f
+            for (v in all) sum += v
+            sum = sum.coerceAtLeast(1e-6f)
+            cStarts = FloatArray(all.size)
+            cEnds = FloatArray(all.size)
+            var a = 0f
+            for (k in all.indices) {
+                cStarts[k] = a / sum
+                a += all[k]
+                cEnds[k] = a / sum
+            }
+        }
+        return RecBlockGeom(
+            kind = 0, wordRows = wordRows, textRows = textRows,
+            transRows = transRows, romanRows = romanRows,
+            linePx = linePx, height = height, totalW = totalW,
+            charStarts = cStarts, charEnds = cEnds,
+        )
+    }
+
     /**
      * 26.12.56：歌词区**完全继承** HigPlayer.WordLyricsList 的界面排版：
      * 逐字扫光、制作信息小字、前奏间奏三点、译文 / 罗马音字号与间距、
      * 0.32 / 1.0 两档 alpha 与行级交叉淡化，每行位移来自解析弹簧行波纹。
+     *
+     * 26.12.57：**过长歌词自动换行**（逐字行按字组换行、行级 / 译文 / 罗马音折行），
+     * 并按每个块的实际高度递推 y，换行后不会与下一句重叠；
+     * 逐字扫光改为每行一次 drawText，几何走 [RecLayoutCache]。
      */
     private fun drawNativeLyrics(
         cv: Canvas, st: RecFrameState, c: RecorderConfig, tf: Typeface?,
@@ -740,87 +869,125 @@ private object RecFrameCache {
         if (rows.isEmpty() && lines.isNullOrEmpty()) return
         val half = recLyricHalf(h, c)
         val lineH = recLineH(h, c)
-        // 26.12.56：滚动动画继承播放器弹簧场；底部无行可滚时 animate=false
         val scroll = recScrollAt(st, c, c.lyricOffsetMs, half, lineH)
         val pos = scroll.pos
         val base = c.lyricSizeSp.toFloat()
             .coerceIn(REC_LYRIC_MIN_SP.toFloat(), REC_LYRIC_MAX_SP.toFloat()) * scale
         val lp = recPaint(c.fontMode, c.fontWeight, tf).apply { textAlign = Paint.Align.LEFT }
+        lp.textSize = base
+        lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
         val posMs = st.positionMs - c.lyricOffsetMs
         val wordTiming = w?.hasWordTiming == true
         val active = w?.activeIndex(posMs) ?: -1
-        // 行级歌词：旧句淡出 / 新句淡入，随滚动进度连续过渡（26.12.5）
         val hlFrom = kotlin.math.floor(pos).toInt()
         val hlTo = kotlin.math.ceil(pos).toInt()
         val hlT = scroll.progress
-        val lo = kotlin.math.floor(pos).toInt() - half - 1
-        val hi = kotlin.math.ceil(pos).toInt() + half + 1
-        val last = (lines?.size ?: rows.size) - 1
-        for (i in lo.coerceAtLeast(0)..hi.coerceAtMost(last)) {
-            val waveIdx = i - (kotlin.math.floor(pos).toInt() - half)
+        val lo = (hlFrom - half - 1).coerceAtLeast(0)
+        val hi = (hlTo + half + 1).coerceAtMost((lines?.size ?: rows.size) - 1)
+        if (lo > hi) return
+        val sig = recLayoutSig(st, c, tf, lw, scale)
+        val blocks = HashMap<Int, RecBlockGeom>(hi - lo + 1)
+        for (i in lo..hi) {
+            blocks[i] = RecLayoutCache.block(sig, i.toString()) {
+                recBuildBlock(st, c, tf, i, lw, base, scale)
+            }
+        }
+        // 26.12.57：换行块比正常行高多少，就把它后面的歌词行往下推多少，
+        // 当前行仍锚在 centerY，滚动动画与行波纹不受影响。
+        val cur = hlFrom
+        val extra = HashMap<Int, Float>(hi - lo + 1)
+        var acc = 0f
+        for (j in cur..hi) {
+            extra[j] = acc
+            acc += ((blocks[j]?.height ?: lineH) - lineH).coerceAtLeast(0f)
+        }
+        acc = 0f
+        for (j in cur - 1 downTo lo) {
+            acc -= ((blocks[j]?.height ?: lineH) - lineH).coerceAtLeast(0f)
+            extra[j] = acc
+        }
+        val on = Color.rgb(20, 18, 22)
+        for (i in lo..hi) {
+            val g = blocks[i] ?: continue
+            val waveIdx = i - (hlFrom - half)
             val wave = scroll.lines.getOrNull(waveIdx) ?: 0f
-            val y = centerY + (i - pos) * lineH + wave
-            if (y < -lineH * 2f || y > h + lineH * 2f) continue
-            val alpha = if (wordTiming || (lines?.getOrNull(i)?.breakKind == 1)) {
+            val y = centerY + (i - pos) * lineH + (extra[i] ?: 0f) + wave
+            if (y < -g.height - lineH * 2f || y > h + lineH * 2f) continue
+            val alpha = if (wordTiming || g.kind == 1) {
                 if (active == i) 1f else 0.32f
             } else {
                 val f = if (i == hlFrom) 1f - hlT else 0f
                 val t = if (i == hlTo) hlT else 0f
                 0.32f + 0.68f * (f + t).coerceIn(0f, 1f)
             }
-            val line = lines?.getOrNull(i)
-            if (line == null) {
-                // 没有逐字模型时退回行级大字，仍用播放器的 alpha 规则
-                lp.textSize = base
-                lp.color = Color.argb((255 * alpha).toInt(), 20, 18, 22)
-                lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
-                val ls = wrapRecLines(rows.getOrNull(i)?.text.orEmpty(), lp, lw, 3)
-                var ly = y
-                for (l in ls) { cv.drawText(l, lx, ly, lp); ly += base * 1.06f }
-                val tr = rows.getOrNull(i)?.trans
-                if (c.showTrans && !tr.isNullOrBlank()) {
-                    lp.textSize = (base * 0.50f).coerceIn(10f * scale, 18f * scale)
-                    lp.isFakeBoldText = false
-                    lp.color = Color.argb((255 * alpha).toInt(), 122, 118, 126)
-                    val tl = wrapRecLines(tr, lp, lw, 2)
-                    var ty = ly + 4f * scale
-                    for (t in tl) { cv.drawText(t, lx, ty, lp); ty += lp.textSize * 1.2f }
+            val dark = Color.argb((255 * alpha * 0.32f).toInt().coerceIn(0, 255),
+                Color.red(on), Color.green(on), Color.blue(on))
+            val bright = Color.argb((255 * alpha).toInt().coerceIn(0, 255),
+                Color.red(on), Color.green(on), Color.blue(on))
+            when (g.kind) {
+                1 -> lines?.getOrNull(i)?.let {
+                    drawInterludeDots(cv, it, posMs, lx, y, base, scale, alpha)
                 }
-                continue
-            }
-            when {
-                line.breakKind == 1 -> drawInterludeDots(cv, line, posMs, lx, y, base, scale, alpha)
-                line.meta -> {
+                2 -> {
                     lp.textSize = (base * 0.46f).coerceIn(10f * scale, 16f * scale)
                     lp.isFakeBoldText = false
-                    lp.color = Color.argb((255 * 0.6f).toInt().coerceIn(0, 255), 122, 118, 126)
-                    cv.drawText(ellipsizeRec(line.text, lp, lw), lx, y, lp)
+                    lp.color = Color.argb((255 * 0.6f).toInt(), 122, 118, 126)
+                    var my = y
+                    for (m in g.metaRows.orEmpty()) {
+                        cv.drawText(m, lx, my, lp); my += g.linePx
+                    }
                 }
                 else -> {
-                    lp.textSize = base
-                    lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
                     var ly = y
-                    if (wordTiming) {
-                        drawWordLine(cv, line, posMs, lp, lx, ly, lw, alpha, scale)
-                        ly += base * LYRIC_LINE_HEIGHT_RATIO
+                    val wr0 = g.wordRows
+                    if (wr0 != null && lines != null) {
+                        // 逐字扫光：只在 frameAt 上算边界，几何与字宽全部来自缓存
+                        val line = lines[i]
+                        val frames = WordLyricParser.frameAt(line, posMs)
+                        val act = frames.indexOfFirst { it.phase == CharPhase.ACTIVE }
+                        val lastSung = frames.indexOfLast { it.phase == CharPhase.SUNG }
+                        val wr = wr0
+                        val starts = g.charStarts
+                        val ends = g.charEnds
+                        // 归一化进度区间来自缓存（同 WordLineText 的 weights）
+                        val edge = when {
+                            act >= 0 && starts != null && ends != null && act < starts.size ->
+                                starts[act] + (ends[act] - starts[act]) * frames[act].progress
+                            lastSung == frames.lastIndex -> 1.02f
+                            lastSung >= 0 && ends != null && lastSung < ends.size -> ends[lastSung]
+                            else -> -0.02f
+                        }
+                        lp.textSize = base
+                        lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
+                        drawWordRows(cv, wr, lp, lx, y, g.linePx,
+                            edge * g.totalW, dark, bright)
+                        ly += wr.size * g.linePx
+                        lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
                     } else {
-                        val ls = wrapRecLines(line.text, lp, lw, 3)
-                        lp.color = Color.argb((255 * alpha).toInt(), 20, 18, 22)
-                        for (l in ls) { cv.drawText(l, lx, ly, lp); ly += base * 1.06f }
+                        lp.textSize = base
+                        lp.color = bright
+                        for (l in g.textRows.orEmpty()) {
+                            cv.drawText(l, lx, ly, lp); ly += g.linePx
+                        }
                     }
-                    if (c.showTrans && !line.trans.isNullOrBlank()) {
+                    val trs = g.transRows
+                    if (trs != null) {
                         ly += 4f * scale
                         lp.textSize = (base * 0.50f).coerceIn(10f * scale, 18f * scale)
                         lp.isFakeBoldText = false
                         lp.color = Color.argb((255 * alpha).toInt(), 122, 118, 126)
-                        cv.drawText(ellipsizeRec(line.trans!!, lp, lw), lx, ly, lp)
-                        ly += lp.textSize * 1.2f
+                        for (t in trs) {
+                            cv.drawText(t, lx, ly, lp); ly += lp.textSize * 1.2f
+                        }
                     }
-                    if (!line.roman.isNullOrBlank()) {
+                    val rms = g.romanRows
+                    if (rms != null) {
                         ly += 3f * scale
                         lp.textSize = (base * 0.42f).coerceIn(9f * scale, 15f * scale)
                         lp.color = Color.argb((255 * alpha * 0.8f).toInt(), 122, 118, 126)
-                        cv.drawText(ellipsizeRec(line.roman!!, lp, lw), lx, ly, lp)
+                        for (r in rms) {
+                            cv.drawText(r, lx, ly, lp); ly += lp.textSize * 1.2f
+                        }
                     }
                 }
             }

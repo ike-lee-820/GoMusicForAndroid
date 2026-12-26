@@ -1,69 +1,54 @@
-# GoMusic 26.12.56
+# GoMusic 26.12.57
 
-versionCode 260 / versionName `26.12.56`。**录制原生样式精修，完全继承播放器**。
+versionCode 261 / versionName `26.12.57`。**修复录制歌词逐字与滚动动画卡顿、歌词过长不换行**。
 
-改动前建了回滚点：远端 tag `backup-26.12.55` 与分支 `backup/pre-26.12.56`，均指向 `c832ad7`（26.12.55）。
+改动前建了回滚点：远端 tag `backup-26.12.56` 与分支 `backup/pre-26.12.57`，均指向 `8bab946`（26.12.56）。
+本版只改 `RecorderRenderer.kt` 一个文件（+336 / −169）。
 
-## 一、录制原生样式精修
+## 一、卡顿
 
-### 删除星星和三个点按钮
-`RecorderRenderer` 里 `drawNativeInfo` 拆成 `drawNativeCover`（静态层）与 `drawNativeInfoText`（动态层），删掉 `HigRoundBtn` 两个圆钮、`starOutline` 空心五角星路径与三点绘制；信息栏文字宽度从「减掉按钮区」改为占满信息区。
+### 逐字扫光：每字多次 Canvas 操作 → 每行一次 drawText
+旧版 `drawBandText` 对每个字做 `save()` / `clipRect()` / `drawText()` / `restore()`，边界字还要 10 档重绘；一帧 25 行 × 20 字就是约 827 次 Canvas 栅格化。
 
-### 歌名、歌手过长走马灯
-新增 `drawMarqueeText`：静止 `REC_MARQUEE_HOLD_MS` 后按 `REC_MARQUEE_SPEED` 向左匀速滚动，第二份文本紧跟补进右侧，滚满一个 span 无缝回到起点；用 `positionMs` 作时钟，预览拖到任意时刻都是确定的一帧。短文本直接画。`frameSig` 对长文本加 40ms 量化桶，短文本仍走整帧复用。
+现在把「左亮 / 10 档软过渡 / 右暗」编码成一条 `LinearGradient` 交给 `Paint.shader`，整行文本只栅格化一次，`clipRect` 归零：
 
-### 允许调整专辑图片大小
-`RecorderConfig.coverScale`（0.40–1.60），录制页「专辑图片大小」步进；`recCoverSide` 把边长钳制在信息区宽度与「画面高 − 文字区」内，放大也不盖文字、不溢出右栏。静态封面层 key 带上 `coverScale`，改值立即生效。
+- 边界位置 `bnd = edge × 总字宽 − row.shift`，`shift = 全局字流累计 − 行内局部 x`（同一行内恒定），与 `HigPlayer.WordLineText` 的归一化进度一一对应
+- 过渡带仍用 `minOf(字宽×0.14, 字内已亮宽, 字内未亮宽)` 严格限制在边界字内，10 档色标按 `smoothstep` 混合
+- 超出渐变两端用 `CLAMP`，正好是「左全亮、右全暗」
 
-### 删除背景选择功能
-删 `REC_BG_MODES`、`bgMode` 字段、录制页「背景」选项，以及雨季的 `RainGlsl.render` / GL 空帧判定、雪天 `drawSnowLayer` / `SnowEffect`、引擎的雪天音频包络解码和三个频段能量。背景固定继承 `HigPlayerRoot`：等比放大的模糊封面 + `go.scrim` 浅色层。旧配置里的 `bgMode` 由 `ignoreUnknownKeys` 忽略。
+等效后每帧约 77 次 drawText（含译文/罗马音/信息栏），零 clipRect。
 
-## 二、录制的样式完全继承播放器
+### 折行与字宽每帧重算 → 布局缓存
+新增 `RecLayoutCache`：按「歌词模型 / 字体 / 字号 / 字重 / 字体来源 / 可用宽度 / 译文开关 / 缩放」签名缓存 `RecBlockGeom`（换行后的行文本、每行字组起点与宽度、归一化逐字区间、块高度）。每帧只算 `frameAt` 的边界与 shader，不再 `measureText` / 二分折行 / `flatMap`。
 
-### 逐字歌词界面排版
-数据链路改为与 `vm.wordLyric` 同源：`RecorderFlow` 用 `Netease.lyricRawAll(id)` 取 `/lyric/new` 六轨（yrc / lrc / ytlrc / yromalrc / tlyric / romalrc），`LyricTracks` 落盘、`buildWordLyric` 调 `WordLyricParser.parse`；`RecJob.word` / `RecorderJobStore` 快照把模型带到预览、编码与服务回收续跑（自定义 LRC 时退化为行级模型）。
+### 整帧缓存冻住逐字、弹簧又让整帧反复重绘
+这是卡顿主因：旧 `frameSig` 含 `posQ`（弹簧行位置量化）与 `sprQ`（行波纹量化），却没有逐字扫光进度 —— 弹簧收敛后签名不变，逐字扫光被整帧缓存冻住；动画期间签名一帧一变，又要整帧重绘（含背景、封面、信息栏、25 行歌词）。
 
-`drawNativeLyrics` 按 `HigPlayer.kt` 的 `WordLyricsList` 逐项重写：
+现在改为**静态底图缓存**：`baseSig` 只含背景/封面排版因素，底图（模糊封面 + `go.scrim` + 左栏封面）一次生成反复复用；每帧直接画走马灯文字与歌词层。逐字、走马灯、滚动每帧都是新画面，不会再被复用冻住，也不再触发整帧重建。
 
-| 播放器 | 录制 |
-|---|---|
-| `WordLineText` 逐字 `frameAt`、亮/暗两档、14% 字宽 10 档软过渡 | `drawWordLine` + `drawBandText` 分段裁切上色 |
-| 制作信息 `0.46` 限 10–16sp、`go.muted*0.6` | 同 |
-| 译文 `0.50` 限 10–18、罗马音 `0.42` 限 9–15，4dp / 3dp 间距 | 同（按输出 scale 归一化） |
-| 前奏间奏 `InterludeDots` 三点灰→黑、间距收拢、段尾淡出 | `drawInterludeDots` |
-| alpha `1 / 0.32`，行级 `0.32+0.68*(f+t)` 交叉淡化 | 同 |
-| `LYRIC_LINE_HEIGHT_RATIO` 行高 + `rowGap` | `recLineH` |
+## 二、歌词过长自动换行
 
-### 歌词滚动动画
-播放器的 `LyricSpringField`（`Spring.kt`）是逐帧积分状态机，录制却是离线编码 + 任意时刻预览，必须能在给定 `posMs` 直接求帧。因此用**同一个阻尼谐振子的解析解**叠加，常量与 `HigPlayer.kt:1186-1190` 对齐（`0.5s` / `0.16` / `CASCADE_STEP_MS=50` / `LYRIC_LIFT_DP=24`）：
+旧版逐字 `drawWordLine` 在 `cx + wch > x + maxW` 时直接 `break`，超宽部分被截掉；译文/罗马音/制作信息也是单行 `ellipsizeRec`。
 
-- 目标阶跃响应 `S(t)=1-e^{-ζωt}(cos ωd t + ζω/ωd sin ωd t)`
-- 初速度响应 `R(t)=(v0/ωd)e^{-ζωt} sin ωd t`
-- 整体滚动「逐份接力」：按可见行拆份，每 50ms 释放一份目标阶跃并线性叠加
-- 行波纹「传播波」：每行按 j×50ms 获得初速度冲量后各自回落
-- 高亮交叉淡化用本轮 `scrollProgress`
-
-数值验证：解析 `S(0.5s)=1.0070`，播放器 `DampedSpring.step` 数值积分 `1.0000`，差 `0.0070`。
-
-### 底部滚不动时关闭动画
-`recScrollAt` 在 `idx >= times.lastIndex - half`（下面已不足半屏行）时直接返回 `RecScroll(idx, lines全0, progress=1, animate=false)` —— 整数行、无弹簧余量、无行波纹，**不再使用歌词滚动动画**；帧签名也带弹簧量化 `sprQ`，保证缓存 key 与实际画面一致。
+- 逐字行按字组测量宽度换行，对齐播放器 `BoxWithConstraints` 里的 `places`：`x > 0 && x + w > maxW` 就另起一行，尾部字组完整保留
+- 行级原文折到 6 行，译文 / 罗马音 / 制作信息折到 3 行
+- 换行后按每个块的**实际高度递推 y**：`y_i = centerY + (i−pos)×lineH + extra_i + wave_i`，`extra_i` 是从当前行到 i 之间各块超出 `lineH` 的高度累加（向上为负）。当前行仍锚在 `centerY`，解析弹簧滚动与行波纹不受影响，相邻块不会重叠
 
 ## 等效验证
 
 | 组 | 结果 |
 |---|---|
-| 按钮删除 | 圆钮/星形路径残留 0，文字占满信息栏 ✅ |
-| 走马灯 | 超宽才滚、静止停留、双份无缝、帧签名量化 ✅ |
-| 封面缩放 | UI 步进 + 钳制 + 静态层 key ✅ |
-| 背景删除 | 三选一/雨 GL/雪粒子/雪天包络全删 ✅ |
-| 逐字排版 | 六轨→WordLyric→预览/编码/续跑全链路 ✅ |
-| 弹簧动画 | 解析解与播放器数值积分差 0.0070 ✅ |
-| 底部动画 | 末尾 half 行内 animate=false、整数行、波纹 0 ✅ |
+| 逐字换行 | 23 字 × 10px / 行宽 100 → 3 行（100/100/30），尾字保留，`shift` 换算恒定 ✅ |
+| shader 边界 | 过渡带 ≤14% 字宽、不越出边界字，`drawWordRows` 内零 clipRect/save ✅ |
+| 布局缓存 | 折行、字宽、归一化区间全部按签名缓存，每帧只查不测 ✅ |
+| 递推 y | 相邻块间距 ≥ 前块实际高度，当前行仍锚 centerY ✅ |
+| 静态底图签名 | `posQ`/`sprQ`/marquee 桶全删，底图一次生成 ✅ |
+| 绘制次数 | 约 827 → 77 次 drawText，零 clipRect ✅ |
+| 播放器继承 | frameAt / 交叉淡化 / 制作信息 / 三点 / 弹簧 / 底部关动画全保留 ✅ |
 
 ## 说明
 
-- 逐字扫光依赖 `/lyric/new` 的 yrc 轨；无 yrc 时退化为播放器的行级大字 + 交叉淡化，界面排版仍是同一套。
-- 解析弹簧是播放器逐帧积分的等价闭式解，允许任意时刻直接求帧；极短句连切时不会像状态机那样累积未收敛速度，这是离线编码必需的取舍。
-- 走马灯与行波纹都是时间轴纯函数，预览拖时间轴、编码跳帧、整帧缓存都不会错位。
-- 沙盒直连该域仍 403，**未做实机画面/录制验收**，以 CI 编译＋签名校验为准。建议实机：开录制页换自定义封面并调大小、看超长歌名走马灯、拖到歌曲末尾确认歌词不再抖、生成一段视频核对逐字扫光与滚动。
-- 26.12.55 及更早改动全部保留。
+- 逐字换行的字宽来自 `Paint.measureText(chars[].text)`，与播放器 `TextMeasurer` 逐字测量同语义；kerning 带来的极小宽度差不改变换行位置与亮暗边界的对应关系。
+- 解析弹簧与播放器 `LyricSpringField` 的等价关系（26.12.56）不变，本版只让每帧画面真正按时间轴刷新。
+- 沙盒直连该域仍 403，**未做实机画面/录制验收**，以 CI 编译＋签名校验为准。建议实机：用长歌词歌曲录一段，确认逐字扫光不跳帧、超长句自动换行且不与下一句重叠、拖到末尾确认不抖。
+- 26.12.56 及更早改动全部保留。

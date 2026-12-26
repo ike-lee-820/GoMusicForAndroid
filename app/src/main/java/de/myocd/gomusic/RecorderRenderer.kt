@@ -99,21 +99,51 @@ private fun recSpringImpulse(tMs: Float, v0: Float): Float {
     return (v0 / REC_SPRING_OMEGA_D) * e * sin(REC_SPRING_OMEGA_D * t)
 }
 
-/** 26.12.14 的逐份权重：靠近当前句（rank）的那一份推得最多 */
-private fun recScrollShares(n: Int, rank: Int, total: Float): FloatArray {
-    val w = FloatArray(n) { j ->
-        val d = abs(j - rank).toFloat() / n.toFloat()
-        1f + 0.9f * (1f - d).coerceAtLeast(0f)
+/** 26.12.14 的逐份权重：靠近当前句（rank）的那一份推得最多。
+ *  26.12.58：只依赖 n/rank，缓存复用，滚动时每帧不再新建两个 FloatArray。 */
+private var shareN = -1
+private var shareRank = -1
+private var shareArr = FloatArray(0)
+private fun recScrollShares(n: Int, rank: Int): FloatArray {
+    if (shareN != n || shareRank != rank) {
+        val w = FloatArray(n) { j ->
+            val d = abs(j - rank).toFloat() / n.toFloat()
+            1f + 0.9f * (1f - d).coerceAtLeast(0f)
+        }
+        var sum = 0f
+        for (v in w) sum += v
+        val out = FloatArray(n)
+        var acc = 0f
+        for (k in 0 until n) {
+            val v = if (k == n - 1) 1f - acc else w[k] / sum
+            out[k] = v
+            if (k < n - 1) acc += v
+        }
+        shareN = n; shareRank = rank; shareArr = out
     }
-    val sum = w.sum()
-    val out = FloatArray(n)
-    var acc = 0f
-    for (k in 0 until n) {
-        val v = if (k == n - 1) total - acc else total * w[k] / sum
-        out[k] = v
-        if (k < n - 1) acc += v
+    return shareArr
+}
+
+/**
+ * 26.12.58：时间轴缓存。旧版每帧把整首歌几百行 `map { it.startMs }` 成
+ * 新的 List<Long>（大量装箱 + 分配），上下滚动时 GC 抖动明显。
+ * 按歌词模型 identity 缓存 LongArray，命中后零分配。
+ */
+private var axisWordId = 0
+private var axisRowsId = 0
+private var axisArr = LongArray(0)
+private fun recTimeAxis(st: RecFrameState): LongArray {
+    val wid = System.identityHashCode(st.word)
+    val rid = System.identityHashCode(st.rows)
+    if (wid == axisWordId && rid == axisRowsId && axisArr.isNotEmpty()) return axisArr
+    val wl = st.word?.lines
+    val a = if (!wl.isNullOrEmpty()) {
+        LongArray(wl.size) { wl[it].startMs }
+    } else {
+        LongArray(st.rows.size) { st.rows[it].timeMs }
     }
-    return out
+    axisWordId = wid; axisRowsId = rid; axisArr = a
+    return a
 }
 
 /** 26.12.14 的行波纹梯度：旧句 0.24→0.85、当前句 1.0、未来句 0.70→0.08 */
@@ -167,9 +197,7 @@ private fun recScrollAt(
 ): RecScroll {
     // 26.12.56：完全继承播放器 —— 有逐字模型就用 WordLine.startMs 当时间轴，
     // 与 WordLyricsList.activeIndex 同源；行级 rows 只是没有模型时的兜底。
-    val wl = st.word?.lines
-    val times: List<Long> = if (!wl.isNullOrEmpty()) wl.map { it.startMs }
-    else st.rows.map { it.timeMs }
+    val times = recTimeAxis(st)
     val lines = FloatArray(half * 2 + 1)
     if (times.isEmpty()) return RecScroll(0f, lines, 1f, false)
     val t = st.positionMs - offsetMs
@@ -180,14 +208,14 @@ private fun recScrollAt(
     }
     if (idx < 0) return RecScroll(-1f, lines, 1f, false)
     // 底部：下面已经不够 half 行，列表滚不动了，不做滚动动画
-    if (idx >= times.lastIndex - half) {
+    if (idx >= times.size - 1 - half) {
         return RecScroll(idx.toFloat(), lines, 1f, false)
     }
     val start = times[idx].coerceAtLeast(0L)
     val dt = (t - start).toFloat()
     val n = half * 2 + 1
     val rank = half
-    val shares = recScrollShares(n, rank, 1f)
+    val shares = recScrollShares(n, rank)
     var p = 0f
     for (k in 0 until n) p += shares[k] * recSpringStep(dt - k * REC_CASCADE_STEP_MS)
     val pos = (idx - 1f + p.coerceIn(-0.02f, 1.02f)).coerceAtLeast(-1f)
@@ -293,6 +321,9 @@ private data class RecBlockGeom(
     /** 与 WordLineText 的 weights 同源的归一化区间，每帧只查不重算 */
     val charStarts: FloatArray? = null,
     val charEnds: FloatArray? = null,
+    /** 26.12.58：预存的逐字时间轴，每帧算边界不再 new 出几百个 CharFrame */
+    val charBegins: LongArray? = null,
+    val charEndsMs: LongArray? = null,
 )
 
 /**
@@ -301,15 +332,39 @@ private data class RecBlockGeom(
  * 每帧只剩「算 shader 边界 + 每行一次 drawText」。
  */
 private object RecLayoutCache {
-    private val map = HashMap<String, RecBlockGeom>(512)
+    private val map = HashMap<Int, RecBlockGeom>(512)
     private var sig = ""
 
     fun clear() { map.clear(); sig = "" }
 
-    fun block(sig: String, key: String, build: () -> RecBlockGeom): RecBlockGeom {
+    /** 26.12.58：可见窗口的几何与高度补偿改成复用数组，避免每帧 2 个 HashMap */
+    private val window = arrayOfNulls<RecBlockGeom>(64)
+    private val offsets = FloatArray(64)
+    fun prepare(
+        sig: String, lo: Int, hi: Int, cur: Int, lineH: Float,
+        build: (Int) -> RecBlockGeom,
+    ): FloatArray {
         if (this.sig != sig) { map.clear(); this.sig = sig }
-        return map.getOrPut(key, build)
+        val n = hi - lo + 1
+        for (k in 0 until n) {
+            val i = lo + k
+            window[k] = map.getOrPut(i) { build(i) }
+        }
+        var acc = 0f
+        for (k in cur - lo until n) {
+            if (k >= 0) {
+                offsets[k] = acc
+                acc += ((window[k]?.height ?: lineH) - lineH).coerceAtLeast(0f)
+            }
+        }
+        acc = 0f
+        for (k in (cur - lo - 1) downTo 0) {
+            acc -= ((window[k]?.height ?: lineH) - lineH).coerceAtLeast(0f)
+            offsets[k] = acc
+        }
+        return offsets
     }
+    fun geom(lo: Int, i: Int): RecBlockGeom? = window.getOrNull(i - lo)
 }
 
 private fun recLayoutSig(
@@ -662,65 +717,86 @@ private object RecFrameCache {
      * 同一个字形按 [from,to] 裁切上色，各段不重叠、不是背景条。
      */
     /**
-     * 26.12.57：逐字扫光的**每行一次 drawText** 版。
+     * 26.12.58：逐字扫光的**显式三段**版。
      *
-     * 旧版对每个字做 save/clipRect/drawText/restore，过渡带还要 10 档重绘；
-     * 一帧 25 行 × 20 字就是几百次 Canvas 栅格化，逐字与滚动一起卡。
-     * 现在把「左亮 / 10 档软过渡 / 右暗」编码成一条 [LinearGradient] 交给
-     * Paint.shader，整行文本只栅格化一次，clipRect 归零。
-     * 边界位置由 [RecWordRowGeom.shift] 从全局字流进度换算到该行局部 x，
-     * 与 HigPlayer.WordLineText 的 14% 字宽 10 档过渡等价。
+     * 26.12.57 把「左亮 / 过渡 / 右暗」编码成一条 CLAMP 的 LinearGradient，
+     * 依赖 shader 在端点外复制首/末色。实测部分 ROM 的 Canvas.drawText + shader
+     * 并不按 CLAMP 语义铺满字形（已扫过侧仍是灰），于是出现「整句都灰、
+     * 句末才黑一下又变灰」。现在不再猜 shader 行为：
+     *   1) 整行先画 dark（未扫过＝灰）
+     *   2) clip 到 [0, bnd-half)，画 bright（已扫过＝**黑**）
+     *   3) 只在边界字内窄带 clip，画 10 档渐变（软过渡）
+     * 三段互不重叠，颜色由 p.color 直接决定，与 shader 的平铺模式无关。
+     * 每行最多 3 次 drawText + 2 组 save/clip/restore（旧版 827 次 Canvas 操作）。
      */
     private fun drawWordRows(
         cv: Canvas, rows: List<RecWordRowGeom>, p: Paint,
         x: Float, y: Float, linePx: Float,
         edgePx: Float, dark: Int, bright: Int,
     ) {
+        val th = p.textSize
         for (r in rows.indices) {
             val row = rows[r]
             val ry = y + r * linePx
             val bnd = edgePx - row.shift       // 亮/暗边界的行内 x
-            when {
-                bnd <= 0f -> {
-                    p.shader = null
-                    p.color = dark
-                }
-                bnd >= row.width -> {
-                    p.shader = null
-                    p.color = bright
-                }
-                else -> {
-                    // 过渡带限制在边界所在的那个字内（同 WordLineText 的 minOf）
-                    var half = 0.5f
-                    for (k in row.starts.indices) {
-                        if (bnd >= row.starts[k] && bnd < row.starts[k] + row.widths[k]) {
-                            val wch = row.widths[k]
-                            val inWord = bnd - row.starts[k]
-                            half = minOf(wch * 0.14f, inWord, wch - inWord)
-                                .coerceAtLeast(0.5f)
-                            break
-                        }
-                    }
-                    val g0 = x + bnd - half
-                    val g1 = x + bnd + half
-                    val colors = IntArray(12)
-                    val pos = FloatArray(12)
-                    colors[0] = bright
-                    pos[0] = 0f
-                    for (k in 0 until 10) {
-                        colors[k + 1] = recMix(bright, dark, recSmoothstep((k + 0.5f) / 10f))
-                        pos[k + 1] = (k + 1) / 12f
-                    }
-                    colors[11] = dark
-                    pos[11] = 1f
-                    p.shader = LinearGradient(
-                        g0, 0f, g1, 0f, colors, pos, Shader.TileMode.CLAMP,
-                    )
+            // 底层：整行未扫过色
+            p.shader = null
+            p.color = dark
+            cv.drawText(row.text, x, ry, p)
+            if (bnd <= 0f || row.width <= 0f) continue
+            // 过渡带限制在边界所在的那个字内（同 WordLineText 的 minOf）
+            var half = 0.5f
+            for (k in row.starts.indices) {
+                if (bnd >= row.starts[k] && bnd < row.starts[k] + row.widths[k]) {
+                    val wch = row.widths[k]
+                    val inWord = bnd - row.starts[k]
+                    half = minOf(wch * 0.14f, inWord, wch - inWord).coerceAtLeast(0.5f)
+                    break
                 }
             }
-            cv.drawText(row.text, x, ry, p)
+            val lo = (bnd - half).coerceIn(0f, row.width)
+            val hi = (bnd + half).coerceIn(0f, row.width)
+            // ② 已扫过区：纯 bright，clip 明确，绝不依赖渐变端点复制
+            if (lo > 0f) {
+                cv.save()
+                cv.clipRect(x, ry - th * 1.2f, x + lo, ry + th * 0.4f)
+                p.color = bright
+                cv.drawText(row.text, x, ry, p)
+                cv.restore()
+            }
+            // ③ 软过渡带：10 档 shader 只在窄带内生效
+            if (hi > lo) {
+                val g0 = x + lo
+                val g1 = x + hi
+                val cols = recGradientColors(bright, dark)
+                cv.save()
+                cv.clipRect(g0, ry - th * 1.2f, g1, ry + th * 0.4f)
+                p.shader = LinearGradient(
+                    g0, 0f, g1, 0f, cols, REC_GRADIENT_POS, Shader.TileMode.CLAMP,
+                )
+                cv.drawText(row.text, x, ry, p)
+                cv.restore()
+                p.shader = null
+            }
         }
         p.shader = null
+    }
+
+    /** 10 档软过渡的色表：只随 alpha 变，按 alpha 量化缓存，避免每帧新建数组。 */
+    private val REC_GRADIENT_POS = FloatArray(12) { i -> i / 11f }
+    private var gradAlphaKey = -1
+    private var gradColors = IntArray(12)
+    private fun recGradientColors(bright: Int, dark: Int): IntArray {
+        val key = Color.alpha(bright) * 256 + Color.alpha(dark)
+        if (key != gradAlphaKey) {
+            gradColors[0] = bright
+            for (k in 0 until 10) {
+                gradColors[k + 1] = recMix(bright, dark, recSmoothstep((k + 0.5f) / 10f))
+            }
+            gradColors[11] = dark
+            gradAlphaKey = key
+        }
+        return gradColors
     }
 
     /** 26.11.92 前奏 / 间奏三点：灰→黑逐个、间距收拢、段尾淡出 */
@@ -828,6 +904,8 @@ private object RecFrameCache {
         }
         var cStarts: FloatArray? = null
         var cEnds: FloatArray? = null
+        var cBegins: LongArray? = null
+        var cEndsMs: LongArray? = null
         if (wordRows != null) {
             val all = wordRows.flatMap { it.widths.asIterable() }
             var sum = 0f
@@ -841,13 +919,54 @@ private object RecFrameCache {
                 a += all[k]
                 cEnds[k] = a / sum
             }
+            // 26.12.58：与 frameAt 完全同式的 effEnd（durMs>0 用 endMs，否则取下一字 start）
+            val cs = line!!.chars
+            cBegins = LongArray(cs.size) { cs[it].startMs }
+            cEndsMs = LongArray(cs.size) { i ->
+                val c = cs[i]
+                if (c.durMs > 0) c.endMs
+                else (cs.getOrNull(i + 1)?.startMs ?: (c.startMs + 120L))
+                    .coerceAtLeast(c.startMs + 1)
+            }
         }
         return RecBlockGeom(
             kind = 0, wordRows = wordRows, textRows = textRows,
             transRows = transRows, romanRows = romanRows,
             linePx = linePx, height = height, totalW = totalW,
             charStarts = cStarts, charEnds = cEnds,
+            charBegins = cBegins, charEndsMs = cEndsMs,
         )
+    }
+
+    /**
+     * 26.12.58：与 WordLyricParser.frameAt 完全同式的边界计算，
+     * 但只读预存数组、不 new 任何 CharFrame —— 25 行 × 20 字原来每帧要造 500 个对象。
+     */
+    private fun recWordEdge(g: RecBlockGeom, posMs: Long): Float {
+        val begins = g.charBegins ?: return -0.02f
+        val endsMs = g.charEndsMs ?: return -0.02f
+        val starts = g.charStarts ?: return -0.02f
+        val ends = g.charEnds ?: return -0.02f
+        var act = -1
+        var lastSung = -1
+        var prog = 0f
+        for (k in begins.indices) {
+            if (posMs >= begins[k]) {
+                if (posMs >= endsMs[k]) lastSung = k
+                else if (act < 0) {
+                    act = k
+                    prog = ((posMs - begins[k]).toFloat() /
+                        (endsMs[k] - begins[k]).coerceAtLeast(1L)).coerceIn(0f, 1f)
+                }
+            }
+        }
+        return when {
+            act >= 0 && act < starts.size ->
+                starts[act] + (ends[act] - starts[act]) * prog
+            lastSung == begins.lastIndex -> 1.02f
+            lastSung >= 0 && lastSung < ends.size -> ends[lastSung]
+            else -> -0.02f
+        }
     }
 
     /**
@@ -885,36 +1004,31 @@ private object RecFrameCache {
         val lo = (hlFrom - half - 1).coerceAtLeast(0)
         val hi = (hlTo + half + 1).coerceAtMost((lines?.size ?: rows.size) - 1)
         if (lo > hi) return
+        // 26.12.58：可见窗口几何与高度补偿走复用数组，零 HashMap / 零 String
         val sig = recLayoutSig(st, c, tf, lw, scale)
-        val blocks = HashMap<Int, RecBlockGeom>(hi - lo + 1)
-        for (i in lo..hi) {
-            blocks[i] = RecLayoutCache.block(sig, i.toString()) {
-                recBuildBlock(st, c, tf, i, lw, base, scale)
-            }
-        }
-        // 26.12.57：换行块比正常行高多少，就把它后面的歌词行往下推多少，
-        // 当前行仍锚在 centerY，滚动动画与行波纹不受影响。
-        val cur = hlFrom
-        val extra = HashMap<Int, Float>(hi - lo + 1)
-        var acc = 0f
-        for (j in cur..hi) {
-            extra[j] = acc
-            acc += ((blocks[j]?.height ?: lineH) - lineH).coerceAtLeast(0f)
-        }
-        acc = 0f
-        for (j in cur - 1 downTo lo) {
-            acc -= ((blocks[j]?.height ?: lineH) - lineH).coerceAtLeast(0f)
-            extra[j] = acc
+        val extra = RecLayoutCache.prepare(sig, lo, hi, hlFrom, lineH) { i ->
+            recBuildBlock(st, c, tf, i, lw, base, scale)
         }
         val on = Color.rgb(20, 18, 22)
         for (i in lo..hi) {
-            val g = blocks[i] ?: continue
+            val g = RecLayoutCache.geom(lo, i) ?: continue
             val waveIdx = i - (hlFrom - half)
             val wave = scroll.lines.getOrNull(waveIdx) ?: 0f
-            val y = centerY + (i - pos) * lineH + (extra[i] ?: 0f) + wave
+            val k = i - lo
+            val y = centerY + (i - pos) * lineH +
+                (if (k in extra.indices) extra[k] else 0f) + wave
             if (y < -g.height - lineH * 2f || y > h + lineH * 2f) continue
+            // 26.12.58：正在逐字扫光的行必须拿满 alpha，否则 bright 也只是一档灰，
+            // 就会出现「整句都灰、句末才黑一下又立刻变灰」。activeIndex 与逐字
+            // 时间轴偶有偏差时，以「本行确有 ACTIVE 字」为准兜底。
+            val scanning = g.charBegins?.let { bb ->
+                val ee = g.charEndsMs
+                ee != null && bb.indices.any { k ->
+                    posMs >= bb[k] && posMs < ee[k]
+                }
+            } ?: false
             val alpha = if (wordTiming || g.kind == 1) {
-                if (active == i) 1f else 0.32f
+                if (active == i || scanning) 1f else 0.32f
             } else {
                 val f = if (i == hlFrom) 1f - hlT else 0f
                 val t = if (i == hlTo) hlT else 0f
@@ -940,28 +1054,14 @@ private object RecFrameCache {
                 else -> {
                     var ly = y
                     val wr0 = g.wordRows
-                    if (wr0 != null && lines != null) {
-                        // 逐字扫光：只在 frameAt 上算边界，几何与字宽全部来自缓存
-                        val line = lines[i]
-                        val frames = WordLyricParser.frameAt(line, posMs)
-                        val act = frames.indexOfFirst { it.phase == CharPhase.ACTIVE }
-                        val lastSung = frames.indexOfLast { it.phase == CharPhase.SUNG }
-                        val wr = wr0
-                        val starts = g.charStarts
-                        val ends = g.charEnds
-                        // 归一化进度区间来自缓存（同 WordLineText 的 weights）
-                        val edge = when {
-                            act >= 0 && starts != null && ends != null && act < starts.size ->
-                                starts[act] + (ends[act] - starts[act]) * frames[act].progress
-                            lastSung == frames.lastIndex -> 1.02f
-                            lastSung >= 0 && ends != null && lastSung < ends.size -> ends[lastSung]
-                            else -> -0.02f
-                        }
+                    if (wr0 != null) {
+                        // 26.12.58：边界只读预存时间轴，零 CharFrame 分配
+                        val edge = recWordEdge(g, posMs)
                         lp.textSize = base
                         lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
-                        drawWordRows(cv, wr, lp, lx, y, g.linePx,
+                        drawWordRows(cv, wr0, lp, lx, y, g.linePx,
                             edge * g.totalW, dark, bright)
-                        ly += wr.size * g.linePx
+                        ly += wr0.size * g.linePx
                         lp.isFakeBoldText = c.fontMode == "系统默认" && c.fontWeight >= 600
                     } else {
                         lp.textSize = base

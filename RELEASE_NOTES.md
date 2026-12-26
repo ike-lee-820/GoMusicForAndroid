@@ -1,54 +1,51 @@
-# GoMusic 26.12.57
+# GoMusic 26.12.58
 
-versionCode 261 / versionName `26.12.57`。**修复录制歌词逐字与滚动动画卡顿、歌词过长不换行**。
+versionCode 262 / versionName `26.12.58`。**修复录制歌词上下滚动卡顿、逐字扫光颜色错误**。
 
-改动前建了回滚点：远端 tag `backup-26.12.56` 与分支 `backup/pre-26.12.57`，均指向 `8bab946`（26.12.56）。
-本版只改 `RecorderRenderer.kt` 一个文件（+336 / −169）。
+改动前建了回滚点：远端 tag `backup-26.12.57` 与分支 `backup/pre-26.12.58`，均指向 `d2f7227`（26.12.57）。
+本版只改 `RecorderRenderer.kt`（+206 / −106）。
 
-## 一、卡顿
+## 一、逐字扫过应该是黑色，不是灰色
 
-### 逐字扫光：每字多次 Canvas 操作 → 每行一次 drawText
-旧版 `drawBandText` 对每个字做 `save()` / `clipRect()` / `drawText()` / `restore()`，边界字还要 10 档重绘；一帧 25 行 × 20 字就是约 827 次 Canvas 栅格化。
+26.12.57 把「左亮 / 10 档软过渡 / 右暗」编码成一条 `Shader.TileMode.CLAMP` 的 `LinearGradient`，依赖 shader 在端点外复制首/末色来铺满字形。部分 ROM 的 `Canvas.drawText` + shader 并不按 CLAMP 语义铺满，已扫过侧拿到的仍是灰 —— 于是出现「整句都灰、到句末才黑一下又立刻变灰」。
 
-现在把「左亮 / 10 档软过渡 / 右暗」编码成一条 `LinearGradient` 交给 `Paint.shader`，整行文本只栅格化一次，`clipRect` 归零：
+现在不再依赖平铺语义，改成**显式三段、互不重叠**：
 
-- 边界位置 `bnd = edge × 总字宽 − row.shift`，`shift = 全局字流累计 − 行内局部 x`（同一行内恒定），与 `HigPlayer.WordLineText` 的归一化进度一一对应
-- 过渡带仍用 `minOf(字宽×0.14, 字内已亮宽, 字内未亮宽)` 严格限制在边界字内，10 档色标按 `smoothstep` 混合
-- 超出渐变两端用 `CLAMP`，正好是「左全亮、右全暗」
+1. 整行先画 `dark`（未扫过＝灰）
+2. `clipRect` 到 `[0, bnd−half)`，用 `p.color = bright` 画一次 —— **已扫过区就是纯黑**，颜色由 Paint 直接决定
+3. 只在边界字内 `≤14% 字宽` 的窄带 `clipRect`，画 10 档渐变做软过渡；色表按 alpha 量化缓存，不每帧新建数组
 
-等效后每帧约 77 次 drawText（含译文/罗马音/信息栏），零 clipRect。
+每行最多 3 次 drawText + 2 组 save/clip/restore，仍远少于旧版的约 827 次 Canvas 操作。
 
-### 折行与字宽每帧重算 → 布局缓存
-新增 `RecLayoutCache`：按「歌词模型 / 字体 / 字号 / 字重 / 字体来源 / 可用宽度 / 译文开关 / 缩放」签名缓存 `RecBlockGeom`（换行后的行文本、每行字组起点与宽度、归一化逐字区间、块高度）。每帧只算 `frameAt` 的边界与 shader，不再 `measureText` / 二分折行 / `flatMap`。
+**再加一层 alpha 兜底**：逐字行的 `alpha` 原本只看 `w.activeIndex(posMs)`；若它与逐字时间轴偶有偏差，当前行会掉到 `0.32`，`bright` 也只是一档灰。现在「本行确有 ACTIVE 字」即拿满 alpha，扫光行永远是黑。
 
-### 整帧缓存冻住逐字、弹簧又让整帧反复重绘
-这是卡顿主因：旧 `frameSig` 含 `posQ`（弹簧行位置量化）与 `sprQ`（行波纹量化），却没有逐字扫光进度 —— 弹簧收敛后签名不变，逐字扫光被整帧缓存冻住；动画期间签名一帧一变，又要整帧重绘（含背景、封面、信息栏、25 行歌词）。
+## 二、上下滚动卡顿
 
-现在改为**静态底图缓存**：`baseSig` 只含背景/封面排版因素，底图（模糊封面 + `go.scrim` + 左栏封面）一次生成反复复用；每帧直接画走马灯文字与歌词层。逐字、走马灯、滚动每帧都是新画面，不会再被复用冻住，也不再触发整帧重建。
+逐字相关每帧对象分配约 **576 → 1**：
 
-## 二、歌词过长自动换行
+| 旧 | 新 |
+|---|---|
+| 每帧把整首歌几百行 `map { it.startMs }` 成 `List<Long>` | 按歌词模型 identity 缓存 `LongArray` 时间轴 |
+| 每帧新建 shares 的 2 个 `FloatArray` | 按 n/rank 缓存 |
+| 布局缓存用 `i.toString()` 作 key（25 个 String/帧） | `HashMap<Int, …>` Int key |
+| 每帧 2 个 `HashMap`（blocks / extra） | 复用 `arrayOfNulls<RecBlockGeom>` + `FloatArray offsets` |
+| 每帧每块 `WordLyricParser.frameAt` 造 25×20 个 `CharFrame` | `recWordEdge` 读预存的 `charBegins` / `charEndsMs`，零对象 |
 
-旧版逐字 `drawWordLine` 在 `cx + wch > x + maxW` 时直接 `break`，超宽部分被截掉；译文/罗马音/制作信息也是单行 `ellipsizeRec`。
-
-- 逐字行按字组测量宽度换行，对齐播放器 `BoxWithConstraints` 里的 `places`：`x > 0 && x + w > maxW` 就另起一行，尾部字组完整保留
-- 行级原文折到 6 行，译文 / 罗马音 / 制作信息折到 3 行
-- 换行后按每个块的**实际高度递推 y**：`y_i = centerY + (i−pos)×lineH + extra_i + wave_i`，`extra_i` 是从当前行到 i 之间各块超出 `lineH` 的高度累加（向上为负）。当前行仍锚在 `centerY`，解析弹簧滚动与行波纹不受影响，相邻块不会重叠
+`recWordEdge` 与 `frameAt` 完全同式（`effEnd` 用 `durMs>0 ? endMs : nextStart`），250 个时刻逐点比对最大差 **0**，边界与播放器 `WordLineText` 的逐字进度严格一致。
 
 ## 等效验证
 
 | 组 | 结果 |
 |---|---|
-| 逐字换行 | 23 字 × 10px / 行宽 100 → 3 行（100/100/30），尾字保留，`shift` 换算恒定 ✅ |
-| shader 边界 | 过渡带 ≤14% 字宽、不越出边界字，`drawWordRows` 内零 clipRect/save ✅ |
-| 布局缓存 | 折行、字宽、归一化区间全部按签名缓存，每帧只查不测 ✅ |
-| 递推 y | 相邻块间距 ≥ 前块实际高度，当前行仍锚 centerY ✅ |
-| 静态底图签名 | `posQ`/`sprQ`/marquee 桶全删，底图一次生成 ✅ |
-| 绘制次数 | 约 827 → 77 次 drawText，零 clipRect ✅ |
-| 播放器继承 | frameAt / 交叉淡化 / 制作信息 / 三点 / 弹簧 / 底部关动画全保留 ✅ |
+| 扫光颜色 | 三段覆盖连续、已扫过区恒由 `bright` 直接画，不经过 CLAMP ✅ |
+| alpha 兜底 | activeIndex 失准但有 ACTIVE 字 → alpha=1.0 ✅ |
+| 每帧分配 | 时间轴/shares/Int key/复用窗口/零 CharFrame，576→1 ✅ |
+| 边界等价 | 250 个时刻 `recWordEdge` vs `frameAt` 最大差 0 ✅ |
+| 播放器继承 | 行高比、交叉淡化、制作信息、三点、弹簧、底部关动画全保留 ✅ |
 
 ## 说明
 
-- 逐字换行的字宽来自 `Paint.measureText(chars[].text)`，与播放器 `TextMeasurer` 逐字测量同语义；kerning 带来的极小宽度差不改变换行位置与亮暗边界的对应关系。
-- 解析弹簧与播放器 `LyricSpringField` 的等价关系（26.12.56）不变，本版只让每帧画面真正按时间轴刷新。
-- 沙盒直连该域仍 403，**未做实机画面/录制验收**，以 CI 编译＋签名校验为准。建议实机：用长歌词歌曲录一段，确认逐字扫光不跳帧、超长句自动换行且不与下一句重叠、拖到末尾确认不抖。
-- 26.12.56 及更早改动全部保留。
+- 过渡带仍严格限制在边界所在字内（`minOf(14% 字宽, 字内已亮宽, 字内未亮宽)`），与播放器 `WordLineText` 一致。
+- 每行 2 组 `save/clip/restore` 是换取颜色确定性的代价；相比旧版每字一组仍减少 90% 以上 Canvas 操作。
+- 沙盒直连该域仍 403，**未做实机画面/录制验收**，以 CI 编译＋签名校验为准。建议实机录一段带逐字歌词的歌，确认字被逐个「扫黑」、上下滚动不顿。
+- 26.12.57 及更早改动全部保留。

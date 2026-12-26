@@ -2946,9 +2946,14 @@ try {
      */
     private val playStateClient: OkHttpClient = OkHttpClient.Builder()
         .devLogged()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        // 26.12.60：8s 是回归。日志实测 8009ms 命中 callTimeout 被 OkHttp
+        // cancel()，RetryAndFollowUpInterceptor:72 抛 IOException: Canceled ——
+        // 那是本地闸门，不是服务端结果，一次上报就这么丢了。relay 要回源做
+        // 会话追踪 / 播放模式记录，天然比普通查询慢（同 /song/url/match）。
+        // 这是 fire-and-forget 的独立客户端，放宽不阻塞起播、不占播放连接池。
+        .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
     /**
@@ -2957,25 +2962,39 @@ try {
      * `GET /relay/play/state/submit?id=<歌曲 id>&progress=<当前音乐的总秒数>`
      * 接口说明支持会话追踪与播放模式记录，未传 sessionId 时后端自动生成，
      * 所以这里不传 sessionId。单次、不重试、fire-and-forget，失败只记日志。
-     * 凭证只作本次请求的 [cookieOverride]，绝不改全局 [cookie]
-     * （26.12.30 的全局 cookie 踩踏就是这么来的）。
+     *
+     * 26.12.60：改走**短 URL 通道**。26.12.59 复用了 get() 的通用拼接，
+     * 把 1306 字符登录 cookie 一起塞进 query，用户给的正确形态却是
+     * `?id=…&progress=…&unblock=true&randomCNIP=true&cookie=`（cookie 空）。
+     * 现在显式带一个空 `cookie` 参数、并把 [cookieOverride] 置空串，
+     * get() 便不会再自动追加长凭证 —— 不复制 URL 拼接、不改 get() 行为、
+     * 也不动全局 [cookie]（26.12.30 的全局 cookie 踩踏就是这么来的）。
      */
-    fun submitPlayState(id: Long, progressSec: Long, cookieOverride: String? = null): Boolean {
+    fun submitPlayState(id: Long, progressSec: Long, cookieOverride: String? = ""): Boolean {
         if (id <= 0L) return false
         val sec = progressSec.coerceAtLeast(0L)
+        val ck = cookieOverride ?: ""
+        val qp = ArrayList<Pair<String, String>>(3)
+        qp += "id" to id.toString()
+        qp += "progress" to sec.toString()
+        // cookieOverride 非空时不再保留空参数，避免两个 cookie 键
+        if (ck.isBlank()) qp += "cookie" to ""
         val r = runCatching {
             get(
                 "/relay/play/state/submit",
-                "id" to id.toString(),
-                "progress" to sec.toString(),
+                *qp.toTypedArray(),
                 http = playStateClient, tries = 1,
-                cookieOverride = cookieOverride,
+                cookieOverride = ck,
             )
         }.getOrNull() ?: return false
-        val ok = r.code() == 200
+        val code = r.code()
+        val ok = code == 200
         NmLog.note(
-            "提交播放状态 id=$id progress=${sec}s -> " +
-                if (ok) "成功" else "失败 code=${r.code()}",
+            "提交播放状态 id=$id progress=${sec}s -> " + when {
+                ok -> "成功"
+                code == -1 -> "本地取消/超时（无业务码），本次上报未送达"
+                else -> "失败 code=$code"
+            },
         )
         return ok
     }

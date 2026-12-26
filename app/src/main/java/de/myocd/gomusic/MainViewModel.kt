@@ -3568,7 +3568,8 @@ try {
      *   同一首只算一次，避免「点一次播发两遍」；稍后重新点同一首仍会发。
      * - MediaController 的 getter 只能在主线程读：先在主线程最多等 600ms
      *   拿总时长，再切 IO 发请求，全程仍只发一次，不阻塞起播。
-     * - sessionId 不传，由后端自动生成（接口说明）。
+     * - sessionId 不传，由后端自动生成（接口说明）；26.12.60 起 cookie 也留空，
+     *   走与接口示例一致的短 URL，不再把 1306 字符登录凭证拼进 query。
      */
     private fun reportPlayState(ssid: String?) {
         if (ssid.isNullOrBlank()) return
@@ -3581,7 +3582,6 @@ try {
         if (ssid == stateSsid && now - stateAt < 600L) return
         stateSsid = ssid
         stateAt = now
-        val ck = runCatching { Prefs(app).nmCookie.takeIf { it.isNotBlank() } }.getOrNull()
         viewModelScope.launch {
             var sec = 0L
             for (k in 0 until 6) {
@@ -3593,7 +3593,7 @@ try {
                 delay(120)
             }
             withContext(Dispatchers.IO) {
-                runCatching { Netease.submitPlayState(nid, sec, ck) }
+                runCatching { Netease.submitPlayState(nid, sec) }
                     .onFailure { NmLog.err("提交播放状态异常", it) }
             }
         }

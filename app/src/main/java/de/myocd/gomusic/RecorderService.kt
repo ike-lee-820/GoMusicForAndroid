@@ -99,8 +99,11 @@ class RecorderService : Service() {
                 val prepared = job.copy(
                     audioFile = inputs.audioFile,
                     rows = inputs.rows,
+                    word = inputs.word,
                     actualQuality = inputs.quality,
                 )
+                // 26.12.56：把六轨原文存进快照，服务被回收后仍能重建逐字歌词
+                RecorderJobStore.saveTracks(applicationContext, inputs.lyricTracks)
                 RecorderEngine(applicationContext).render(
                     prepared, tmp,
                     onProgress = { p -> notifyProgress(p) },

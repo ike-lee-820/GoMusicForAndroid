@@ -30,13 +30,21 @@ val REC_QUALITIES = listOf(
 /** 录制字体来源：系统默认 / 内置可变思源宋体 / 内置可变思源黑体 / 用户导入 */
 val REC_FONT_MODES = listOf("系统默认", "思源宋体", "思源黑体", "导入")
 
-/** 背景效果：三种都以专辑封面为底；雨季玻璃雨滴折射、雪天按 sn.html 原实现随音频能量飘落 */
-val REC_BG_MODES = listOf("高斯模糊", "雨季", "雪天")
+/**
+ * 26.12.56：删除背景选择功能。背景固定继承横屏播放器
+ * （HigPlayerRoot：模糊高清封面 + go.scrim），不再有高斯模糊 / 雨季 / 雪天三选一。
+ */
 
 /** 字号范围：歌词 8–96sp、信息区 10–64sp，两者互不影响 */
 /** 26.12.55：行距倍率范围（歌词 / 信息栏各自独立） */
 const val REC_SPACING_MIN = 0.70f
 const val REC_SPACING_MAX = 2.00f
+/** 26.12.56：专辑图片缩放范围 */
+const val REC_COVER_SCALE_MIN = 0.40f
+const val REC_COVER_SCALE_MAX = 1.60f
+/** 走马灯：起步停留 ms、每毫秒滚动像素（按 1080p 归一化） */
+const val REC_MARQUEE_HOLD_MS = 1200L
+const val REC_MARQUEE_SPEED = 0.055f
 /** 字重范围（可变字体 wght 轴，系统字体退化为伪粗体） */
 const val REC_WEIGHT_MIN = 100
 const val REC_WEIGHT_MAX = 900
@@ -89,10 +97,10 @@ data class RecorderConfig(
     val bitrateMbps: Int = 8,
     /** 歌曲信息区独立字号（sp，按输出高度归一化），与歌词字号分开控制 */
     val infoSizeSp: Int = 30,
-    /** 背景效果，见 [REC_BG_MODES] */
-    val bgMode: String = "高斯模糊",
     /** 26.12.55：自定义专辑图片在私有目录的绝对路径，空 = 用歌曲原封面 */
     val customCoverPath: String = "",
+    /** 26.12.56：专辑图片大小倍率，见 [REC_COVER_SCALE_MIN] / [REC_COVER_SCALE_MAX] */
+    val coverScale: Float = 1.00f,
 )
 
 object RecorderPrefs {
@@ -102,8 +110,8 @@ object RecorderPrefs {
     fun load(ctx: Context): RecorderConfig = runCatching {
         val raw = ctx.getSharedPreferences(SP, Context.MODE_PRIVATE).getString("cfg", "") ?: ""
         val c0 = if (raw.isBlank()) RecorderConfig() else json.decodeFromString<RecorderConfig>(raw)
-        // 26.11.30：液态玻璃已移除，旧配置回退到高斯模糊
-        val c = if (c0.bgMode !in REC_BG_MODES) c0.copy(bgMode = "高斯模糊") else c0
+        // 26.12.56：背景选择已删，旧配置里的 bgMode 由 ignoreUnknownKeys 忽略
+        val c = c0
         // 兼容旧版：以前只有 fontPath，没有 fontMode；有导入文件时迁移成「导入」
         val migrated = if (c.fontMode == "系统默认" && c.fontPath.isNotBlank())
             c.copy(fontMode = "导入") else c

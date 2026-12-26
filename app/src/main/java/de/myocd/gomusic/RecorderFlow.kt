@@ -3,6 +3,7 @@ package de.myocd.gomusic
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
@@ -20,6 +21,10 @@ data class RecInputs(
     val audioFile: File,
     val rows: List<LyricRow>,
     val quality: String,
+    /** 26.12.56：逐字歌词模型，录制画面完全继承播放器排版 */
+    val word: WordLyric? = null,
+    /** 26.12.56：歌词原文，服务被回收后用来重建 word */
+    val lyricTracks: RecorderFlow.LyricTracks = RecorderFlow.LyricTracks(),
 )
 
 /**
@@ -61,9 +66,10 @@ object RecorderFlow {
         onProgress(RecProgress(2, "步骤 1/3 · 下载素材", "确认所选音质：$lv"))
         val audio = downloadExactAudio(ctx, song, lv, onProgress)
         onProgress(RecProgress(24, "步骤 1/3 · 下载素材", "请求歌词 /lyric?id=${song.nmId}"))
-        val rows = downloadLyricRows(ctx, cfg, song)
+        val (rows, tracks) = downloadLyricTracks(ctx, cfg, song)
+        val word = buildWordLyric(tracks)
         onProgress(RecProgress(30, "步骤 1/3 · 下载素材", "音频与歌词下载完成，准备音频处理"))
-        return RecInputs(audio, rows, lv)
+        return RecInputs(audio, rows, lv, word, tracks)
     }
 
     /** 严格同档位：本地已下载文件优先，否则只请求这一档，不降档、不解灰、不换文件 */
@@ -114,29 +120,65 @@ object RecorderFlow {
         return out
     }
 
-    /** 下载 /lyric 原始 LRC 与 tlyric；自定义 LRC 仍可覆盖原文 */
-    private fun downloadLyricRows(ctx: Context, cfg: RecorderConfig, song: Song): List<LyricRow> {
+    /** 26.12.56：六轨原文，服务被回收后靠它重建逐字歌词 */
+    @Serializable
+    data class LyricTracks(
+        val yrc: String = "",
+        val lrc: String = "",
+        val ytlrc: String = "",
+        val yromalrc: String = "",
+        val tlyric: String = "",
+        val romalrc: String = "",
+    )
+
+    /** 用六轨原文构造与播放器 wordLyric 同源的逐字模型 */
+    fun buildWordLyric(t: LyricTracks): WordLyric? = runCatching {
+        if (t.yrc.isBlank() && t.lrc.isBlank()) return null
+        WordLyricParser.parse(
+            yrc = t.yrc, lrc = t.lrc,
+            ytlrc = t.ytlrc, yromalrc = t.yromalrc,
+            tlyric = t.tlyric, romalrc = t.romalrc,
+        )
+    }.getOrNull()
+
+    /** 下载 /lyric/new 六轨；自定义 LRC 覆盖原文，失败退回老 /lyric */
+    private fun downloadLyricTracks(
+        ctx: Context, cfg: RecorderConfig, song: Song,
+    ): Pair<List<LyricRow>, LyricTracks> {
         val id = if (song.source == SRC_NETEASE) song.nmId else 0L
-        val rawBytes = if (id > 0) Http.bytes("$NM_BASE/lyric?id=$id") else null
-        val raw = rawBytes?.let { String(it, Charsets.UTF_8) }.orEmpty()
-        val root = if (raw.isBlank()) null else runCatching {
-            Http.json.parseToJsonElement(raw) as? JsonObject
-        }.getOrNull()
-        var lrc = lyricField(root, "lrc")
-        val tLrc = lyricField(root, "tlyric")
-        if (lrc.isBlank() && id > 0) lrc = Netease.lyric(id)
-        // 26.11.95：非网易云歌不再有任何在线歌词接口，留空由自定义 LRC 兜底
-        val finalLrc = cfg.customLrc.takeIf { it.isNotBlank() } ?: lrc
+        // 26.12.56：与播放器同源的 /lyric/new 六轨（含 yrc 逐字时间轴）
+        val all = if (id > 0) runCatching { Netease.lyricRawAll(id) }.getOrNull() else null
+        var yrc = all?.yrc.orEmpty()
+        var lrc = all?.lrc.orEmpty()
+        val ytlrc = all?.ytlrc.orEmpty()
+        val yromalrc = all?.yromalrc.orEmpty()
+        val tLrc = all?.tlyric.orEmpty()
+        val romalrc = all?.romalrc.orEmpty()
+        if (lrc.isBlank() && id > 0) {
+            val rawBytes = runCatching { Http.bytes("$NM_BASE/lyric?id=$id") }.getOrNull()
+            val raw = rawBytes?.let { String(it, Charsets.UTF_8) }.orEmpty()
+            val root = if (raw.isBlank()) null else runCatching {
+                Http.json.parseToJsonElement(raw) as? JsonObject
+            }.getOrNull()
+            lrc = lyricField(root, "lrc")
+            if (lrc.isBlank()) lrc = runCatching { Netease.lyric(id) }.getOrDefault("")
+        }
+        val custom = cfg.customLrc
+        val finalLrc = custom.takeIf { it.isNotBlank() } ?: lrc
+        // 自定义 LRC 时逐字轴作废，只保留行级
+        if (custom.isNotBlank()) yrc = ""
+        val tracks = LyricTracks(yrc, finalLrc, ytlrc, yromalrc, tLrc, romalrc)
         runCatching { File(ctx.cacheDir, "rec_lyric_${id}_${System.currentTimeMillis()}.lrc").writeText(finalLrc) }
         runCatching { File(ctx.cacheDir, "rec_tlyric_${id}_${System.currentTimeMillis()}.lrc").writeText(tLrc) }
         val base = runCatching { buildLyricRows(lyricLines(finalLrc)) }.getOrDefault(emptyList())
         val transMap = runCatching {
             lyricLines(tLrc).associate { it.timeMs to it.text }
         }.getOrDefault(emptyMap<Long, String>())
-        return base.map { r ->
+        val rows = base.map { r ->
             if (r.trans != null) r
             else r.copy(trans = transMap[r.timeMs]?.trim()?.takeIf { it.isNotEmpty() })
         }
+        return rows to tracks
     }
 
     private fun lyricField(root: JsonObject?, name: String): String {

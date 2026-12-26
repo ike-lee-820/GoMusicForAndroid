@@ -34,13 +34,39 @@ data class RecJobSpec(
     val durationMs: Long,
     val actualQuality: String,
     val coverPath: String = "",
+    /** 26.12.56：六轨歌词原文落盘路径，恢复后重建逐字歌词 */
+    val lyricPath: String = "",
 )
 
 object RecorderJobStore {
     private const val NAME = "rec_resume.json"
+    private const val TRACKS = "rec_lyric_tracks.json"
     private val json = Http.json
 
+    /** 26.12.56：六轨原文单独落盘（不塞进任务快照，避免 JSON 转义大段歌词） */
+    fun saveTracks(ctx: Context, t: RecorderFlow.LyricTracks) {
+        runCatching {
+            File(ctx.filesDir, TRACKS).writeText(json.encodeToString(t))
+        }
+    }
+
+    private fun loadTracks(ctx: Context): RecorderFlow.LyricTracks? = runCatching {
+        val f = File(ctx.filesDir, TRACKS)
+        if (f.exists()) json.decodeFromString<RecorderFlow.LyricTracks>(f.readText()) else null
+    }.getOrNull()
+
+    private fun tracksField(ctx: Context, spec: RecJobSpec): RecorderFlow.LyricTracks? =
+        loadTracks(ctx) ?: runCatching {
+            if (spec.lyricPath.isNotBlank())
+                json.decodeFromString<RecorderFlow.LyricTracks>(File(spec.lyricPath).readText())
+            else null
+        }.getOrNull()
+
     fun save(ctx: Context, job: RecJob) {
+        // 26.12.56：预览里已经构造好的逐字模型，先把六轨原文存下来
+        runCatching {
+            job.tracks?.let { saveTracks(ctx, it) }
+        }
         runCatching {
             val s = job.song
             val bmp = job.cover
@@ -57,6 +83,7 @@ object RecorderJobStore {
                 nmArtistId = s.nmArtistId, mvId = s.mvId,
                 durationMs = job.durationMs, actualQuality = job.actualQuality,
                 coverPath = coverPath,
+                lyricPath = File(ctx.filesDir, TRACKS).absolutePath,
             )
             File(ctx.filesDir, NAME).writeText(json.encodeToString(spec))
         }
@@ -79,11 +106,13 @@ object RecorderJobStore {
                 .getOrDefault(Typeface.DEFAULT)
             val infoTf = runCatching { RecorderFlow.recInfoTypeface(ctx, spec.cfg) }
                 .getOrDefault(Typeface.DEFAULT)
+            val tracks = tracksField(ctx, spec)
             RecJob(
                 cfg = spec.cfg,
                 song = song,
                 audioFile = File(ctx.cacheDir, "rec_resume_${System.currentTimeMillis()}.bin"),
                 rows = emptyList(),
+                word = tracks?.let { RecorderFlow.buildWordLyric(it) },
                 cover = cover,
                 typeface = tf,
                 infoTypeface = infoTf,
@@ -96,5 +125,6 @@ object RecorderJobStore {
     fun clear(ctx: Context) {
         runCatching { File(ctx.filesDir, NAME).delete() }
         runCatching { File(ctx.filesDir, "rec_cover.png").delete() }
+        runCatching { File(ctx.filesDir, TRACKS).delete() }
     }
 }

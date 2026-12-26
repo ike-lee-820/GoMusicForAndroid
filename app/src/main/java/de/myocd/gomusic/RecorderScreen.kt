@@ -147,6 +147,12 @@ fun RecorderScreen(vm: MainViewModel) {
         if (cfg.customLrc.isBlank()) vm.lyricRows
         else runCatching { buildLyricRows(lyricLines(cfg.customLrc)) }.getOrDefault(emptyList())
     }
+    // 26.12.56：预览与成品都用播放器同源的逐字歌词模型（自定义 LRC 时按行级重建）
+    val word: WordLyric? = remember(cfg.customLrc, vm.wordLyric) {
+        if (cfg.customLrc.isNotBlank())
+            runCatching { WordLyricParser.parse(lrc = cfg.customLrc) }.getOrNull()
+        else vm.wordLyric
+    }
     val duration = if (vm.durationMs > 0) vm.durationMs else 180_000L
     // 26.12.55：全时间预览 —— 可拖到整首歌任意时刻，也可自动走一遍
     var previewPos by remember { mutableLongStateOf(duration / 2L) }
@@ -261,6 +267,7 @@ fun RecorderScreen(vm: MainViewModel) {
             song = s,
             audioFile = pendingAudio,
             rows = rows,
+            word = word,
             cover = cover,
             typeface = tf,
             infoTypeface = infoTf,
@@ -314,7 +321,10 @@ fun RecorderScreen(vm: MainViewModel) {
                         .border(1.dp, go.surfaceHi, RoundedCornerShape(20.dp)),
                 ) {
                     val draw = RecDraw(
-                        RecFrameState(song ?: Song(""), cover, rows, previewPos, duration),
+                        RecFrameState(
+                            song = song ?: Song(""), cover = cover, rows = rows,
+                            word = word, positionMs = previewPos, durationMs = duration,
+                        ),
                         cfg, tf, infoTf,
                     )
                     AndroidView(
@@ -404,7 +414,10 @@ fun RecorderScreen(vm: MainViewModel) {
                 RecStep("信息区宽度", "${(cfg.infoRatio * 100).toInt()}%",
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio - 0.05f).coerceIn(0.18f, 0.60f))) },
                     { persist(cfg.copy(infoRatio = (cfg.infoRatio + 0.05f).coerceIn(0.18f, 0.60f))) })
-                RecChips("背景", cfg.bgMode, REC_BG_MODES) { persist(cfg.copy(bgMode = it)) }
+                // 26.12.56：专辑图片大小独立可调
+                RecStep("专辑图片大小", "${(cfg.coverScale * 100).toInt()}%（${(REC_COVER_SCALE_MIN * 100).toInt()}–${(REC_COVER_SCALE_MAX * 100).toInt()}）",
+                    { persist(cfg.copy(coverScale = (cfg.coverScale - 0.1f).coerceIn(REC_COVER_SCALE_MIN, REC_COVER_SCALE_MAX))) },
+                    { persist(cfg.copy(coverScale = (cfg.coverScale + 0.1f).coerceIn(REC_COVER_SCALE_MIN, REC_COVER_SCALE_MAX))) })
                 // 26.12.55：自定义专辑图片
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Txt(if (cfg.customCoverPath.isBlank()) "专辑图片：歌曲原封面" else "专辑图片：自定义",

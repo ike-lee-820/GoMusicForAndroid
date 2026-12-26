@@ -29,6 +29,10 @@ data class RecJob(
     val song: Song,
     val audioFile: File,
     val rows: List<LyricRow>,
+    /** 26.12.56：逐字歌词模型，画面完全继承播放器排版 */
+    val word: WordLyric? = null,
+    /** 26.12.56：六轨原文，服务被回收后重建 word */
+    val tracks: RecorderFlow.LyricTracks? = null,
     val cover: Bitmap?,
     val typeface: Typeface?,
     /** 26.12.55：信息栏独立字体；null 时退回歌词字体 */
@@ -124,17 +128,7 @@ class RecorderEngine(private val ctx: Context) {
             else if (job.durationMs > 0) job.durationMs else 180_000L
         val totalFrames = ((durationMs / 1000f) * fps).roundToInt().coerceIn(1, 60 * 60 * fps)
 
-        // 雪天 = AUDIO REACTIVE：只解码算每 100ms 的 RMS 包络，不改音轨、不重编码。
-        // 原声直封装路径同样适用；拿不到包络就退回固定能量 0.35。
-        val envelope = if (job.cfg.bgMode == "雪天") {
-            val v = runCatching { RecAudioEnergy.of(job.audioFile, durationMs) }
-                .onFailure { NmLog.note("雪天音频包络不可用，改用基准能量：${it.message}") }
-                .getOrNull()
-            if (v != null) NmLog.note("雪天音频包络：${v.size} 段（每 100ms 一段）")
-            v
-        } else null
-        fun energyAt(ms: Long): Float = envelope?.at(ms) ?: 0.35f
-        fun bandsAt(ms: Long): FloatArray = envelope?.bands(ms) ?: floatArrayOf(0f, 0f, 0f)
+        // 26.12.56：背景选择已删，不再需要雪天的音频包络解码
 
         val vfmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
         vfmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -203,12 +197,13 @@ class RecorderEngine(private val ctx: Context) {
                     var ok = false
                     try {
                         val posMs = i * 1000L / fps
-                        val bands = bandsAt(posMs)
                         renderRecFrame(
                             c,
                             RecFrameState(
-                                job.song, job.cover, job.rows, posMs, durationMs,
-                                energyAt(posMs), bands[0], bands[1], bands[2],
+                                song = job.song, cover = job.cover, rows = job.rows,
+                                word = job.word, positionMs = posMs, durationMs = durationMs,
+                                // 26.12.56：频段能量仅保留接口兼容，不再驱动背景
+                                energy = 0.35f,
                             ),
                             job.cfg,
                             job.typeface,

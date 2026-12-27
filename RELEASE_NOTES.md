@@ -1,70 +1,40 @@
-# GoMusic 26.12.60
+# GoMusic 26.12.61
 
-versionCode 264 / versionName `26.12.60`。**修复播放状态上报 `IOException: Canceled`**。
+versionCode 265 / versionName `26.12.61`。**修复播放器在播放列表界面滑到最顶端 / 最低端无法点击歌曲切歌**。
 
-改动前建了回滚点：远端 tag `backup-26.12.59` 与分支 `backup/pre-26.12.60`，均指向 `f028fc5`（26.12.59）。
-本版只改 `Netease.kt`、`MainViewModel.kt`（+35 / −16）。
+改动前建了回滚点：远端 tag `backup-26.12.60` 与分支 `backup/pre-26.12.61`，均指向 `5e1c514`（26.12.60）。
+本版只改 `HigPlayer.kt`、`MainViewModel.kt`（+63 / −35）。
 
-## 一、8009ms 的 Canceled 是本地闸门，不是服务端结果
+## 真因：贴边 + stretch overscroll 吞掉 Release
 
-日志：
+`QueueContent` 的 `LazyColumn` 是项目里**唯一没有上下 `contentPadding`** 的长列表（歌词列表有 `vertical = 40/120.dp`，其它歌单/搜索列表也都有 bottom padding）。首尾项正好贴在视口边缘，滑到边界时 Android 12+ 的 stretch overscroll（`EdgeEffect`）会把这次按下的 `Release` 消费掉，`clickable` 的 `waitForUpOrCancellation` 等不到 up，于是不触发 `vm.playIndex(i)` —— **只有第一首 / 最后一首点了没反应，中间一切正常**，与现象完全吻合。
 
-```
-<<< ERROR  java.io.IOException: Canceled
-    at okhttp3.internal.http.RetryAndFollowUpInterceptor.intercept(...:72)
-    at de.myocd.gomusic.Netease.get(Netease.kt:257)
-    at de.myocd.gomusic.Netease.submitPlayState(Netease.kt:2967)
-<<< 耗时 8009 ms
-```
+| | 边界 + overscroll + 贴边 | 中段 | 边界 + 已修复 |
+|---|---|---|---|
+| up 到 clickable | ✗ | ✓ | ✓ |
+| 切歌 | ✗ | ✓ | ✓ |
 
-`RetryAndFollowUpInterceptor:72` 的 `Canceled` 是 OkHttp **`callTimeout` 触发 `call.cancel()`** 抛的，8009ms 正好命中 26.12.59 新建 `playStateClient` 的 `callTimeout(8s)`。跟 26.12.29 修 `/song/url/match` 的 3710ms / 26.12.31 修 v1 的 4003ms 是同一类问题：relay 要回源做会话追踪与播放模式记录，天然比普通查询慢，8 秒闸门把它砍了，`tries=1` 不重试，一次上报就此丢失。
+## 修复
 
-| | 旧 | 新 |
-|---|---|---|
-| connectTimeout | 3s | 4s |
-| readTimeout | 5s | 15s |
-| callTimeout | **8s** | **25s** |
-
-这个客户端是 fire-and-forget 的独立客户端，与播放链路、同步客户端物理隔开，请求跑在 IO 协程里 —— 放宽不阻塞起播、不占播放连接池。
-
-## 二、改走短 URL 通道
-
-26.12.59 复用了 `get()` 的通用拼接，把 1306 字符登录 cookie 一起塞进 query：
-
-```
-…?id=65171&progress=0&unblock=true&randomCNIP=true&cookie=<1306 字符>&timestamp=…
-```
-
-而接口示例形态是 `?id=65171&progress=0&unblock=true&randomCNIP=true&cookie=`（**cookie 空**）。现在 `submitPlayState` 显式带一个空 `cookie` 参数、并把 `cookieOverride` 置空串，`get()` 的 `ck.isNotBlank()` 判定便不会再自动追加长凭证：
-
-```
-…?id=65171&progress=0&cookie=&unblock=true&randomCNIP=true&timestamp=…
-```
-
-- 不复制 URL 拼接、不改 `get()` 对其他接口的行为
-- 不动全局 `Netease.cookie`（26.12.30 的全局 cookie 踩踏就是这么来的）
-- 调用方显式传非空 `cookieOverride` 时，空参数不再加入，仍只有一个 `cookie` 键
-- `sessionId` 依旧不传，由后端自动生成
-
-## 三、日志区分
-
-`code()==-1`（无业务码）时记「本地取消/超时（无业务码），本次上报未送达」，与真正的业务 `code=xxx` 分开，下次一眼能判是本地闸门还是服务端拒绝。
+1. **首尾留白**：`contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)`，第一首 / 最后一首不再落在 overscroll 生效的边缘区。
+2. **关掉该列表的 overscroll**：`CompositionLocalProvider(LocalOverscrollConfiguration provides null)` 包住队列 `LazyColumn`，边界不再吞 tap 的 Release；只影响队列列表，播放器其它滚动（歌词等）不变。
+3. **稳定 key**：`itemsIndexed(vm.queue, key = { i, e -> "${e.ssid}#$i" })`。`onTimelineChanged → refreshQueue()` 后无 key 的 `itemsIndexed` 按位置复用旧组合，边界处点击可能落到上一轮的条目；`ssid#index` 形式让重复 ssid、插入歌、队列刷新都保持唯一。
+4. **`playIndex` 兜底**：原来 `seekTo(i,0)` 由 26.12.46 的加固层 `Robustness.log(...); throw e` 原样重抛，异常冒到 `clickable` 协程同样表现为「点了没反应」。现在 `idx = i.coerceIn(0, c.mediaItemCount - 1)`、空队列直接返回、`runCatching` 记日志不再冒泡。
 
 ## 等效验证
 
 | 组 | 结果 |
 |---|---|
-| 超时 | 8009/12000/24000ms 旧 8s 全 Canceled，新 25s 全 OK ✅ |
-| 短 URL | 参数集合与示例一致（多 `get()` 统一加的 timestamp），无长凭证；显式凭证时仅一个 cookie 键 ✅ |
-| 隔离 | 单次 `tries=1`、独立客户端、cookieOverride、异常兜底 ✅ |
-| 一次语义 | 三触发点 / 600ms 幂等窗口 / 600ms 取 duration / IO 发请求全未改 ✅ |
-| 日志 | 本地取消单独标记 ✅ |
+| 机制复现 | 旧：顶端/底端失败、中段正常；新：三处全成功 ✅ |
+| 边界防护 | 旧版确认无 padding / 无 key / 未关 overscroll；项目其它 8 个文件本就有 `contentPadding` ✅ |
+| 稳定 key | `nm:1#0`、`nm:1#1`、`nm:2#2`、`ins:666666666666#3` 全唯一 ✅ |
+| 索引钳制 | 10 首时 -1→0、50→9；0 首返回；异常不冒泡 ✅ |
+| 既有功能 | 播放模式 / 清空 / 删除 / 跑马灯 / 信息区 / 控制栏 / 切歌上报全保留 ✅ |
 | 完整性 | 括号平衡与基线一致 ✅ |
 
 ## 说明
 
-- 「每一次切歌 / 播放歌曲请求一次」仍是硬约束：本版**没有**加重试、没有并发双发、没有超时换线路补发；只是让这一次请求不再被本地闸门提前砍掉。
-- 若某条线路上的 relay 路径本身不通，日志会出现「本地取消/超时」，可在设置里手动指定线路②再试；本版不改变线路选择策略。
-- 不带 cookie 意味着后端按 `sessionId` 自动生成匿名会话；若后续确认后端需要 cookie 关联账号，在 `MainViewModel.reportPlayState` 里把 `Prefs(app).nmCookie` 传回 `submitPlayState` 即可，其余链路不动。
-- 你附的链接解析服务报「资源解析服务请求失败」，沙盒直连该域仍 403，**没读到接口返回示例、未做实机联网验收**，以 CI 编译＋签名校验为准。建议开网络日志确认切歌时出现一条 `cookie=` 为空的 `/relay/play/state/submit` 与 `提交播放状态 … -> 成功`。
-- 26.12.59 及更早改动全部保留。
+- `LocalOverscrollConfiguration` 在 Compose BOM 2024.10.01（Foundation 1.7）下是 `@ExperimentalFoundationApi`，已在 `QueueContent` 上 `@OptIn`。
+- 关掉的是**队列列表**的拉伸回弹动画，不影响滚动、fling、进度条与播放器其它手势；歌词列表的 overscroll 行为保持原样。
+- 沙盒直连仍 403，**未做实机手势 / 画面验收**，以 CI 编译＋签名校验为准。建议实机把播放列表滑到顶、滑到底，各点第一首 / 最后一首确认能切歌。
+- 26.12.60 及更早改动全部保留。

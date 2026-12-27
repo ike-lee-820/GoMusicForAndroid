@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1876,7 +1877,15 @@ private fun QueuePane(
     }
 }
 
-/** 队列内容（播放模式 / 继续播放 / 清空 / 列表）：竖屏与横屏右栏共用 */
+/** 队列内容（播放模式 / 继续播放 / 清空 / 列表）：竖屏与横屏右栏共用
+ *
+ * 26.12.61：列表滑到最顶端 / 最低端时点击歌曲不切歌 —— 队列列表是项目里
+ * 唯一没有上下 contentPadding 的 LazyColumn，首尾项正好贴着视口边缘；
+ * Android 12+ 的 stretch overscroll 在边界会把这次按下的 Release 交给
+ * EdgeEffect 消费，clickable 等不到 up，于是「点第一首 / 最后一首没反应」，
+ * 中间的歌却正常。这里给首尾留白并关掉该列表的 overscroll。
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QueueContent(vm: MainViewModel, go: GoColors, modifier: Modifier = Modifier.fillMaxSize()) {
     Column(modifier) {
@@ -1928,42 +1937,51 @@ private fun QueueContent(vm: MainViewModel, go: GoColors, modifier: Modifier = M
             }
         }
         Spacer(Modifier.height(8.dp))
-        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-            itemsIndexed(vm.queue) { i, e ->
-                val cur = i == vm.curIndex
-                Row(
-                    Modifier.fillMaxWidth().height(64.dp)
-                        .clickable { vm.playIndex(i) }
-                        .padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Cover(e.cover, Modifier.size(48.dp), 8.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        // 26.12.17：播放列表每行超长也跑马灯，不再硬截断
-                        MarqueeText(e.title, 16, FontWeight.Medium,
-                            Modifier.fillMaxWidth(), color = if (cur) go.primary else go.on)
-                        MarqueeText(e.artist, 13, FontWeight.Normal,
-                            Modifier.fillMaxWidth(), color = go.muted)
-                    }
-                    Icon(
-                        Icons.Outlined.MoreVert, "拖动排序", tint = go.muted,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    // 26.11.68：每首歌右侧新增删除按钮，直接从播放队列移除这一首
-                    Box(
-                        Modifier.size(36.dp).clip(CircleShape)
-                            .clickable { vm.removeQueue(i) },
-                        contentAlignment = Alignment.Center,
+        // 26.12.61：关掉 stretch overscroll，边界不再吞掉 clickable 的 Release；
+        // 首尾各留白，第一首 / 最后一首不贴在视口边缘（与歌词列表同规格）。
+        CompositionLocalProvider(LocalOverscrollConfiguration provides null) {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+            ) {
+                // 26.12.61：稳定 key。队列刷新（onTimelineChanged）后无 key 的
+                // itemsIndexed 会按位置复用旧组合，边界处点击可能落到上一轮的条目。
+                itemsIndexed(vm.queue, key = { i, e -> "${e.ssid}#$i" }) { i, e ->
+                    val cur = i == vm.curIndex
+                    Row(
+                        Modifier.fillMaxWidth().height(64.dp)
+                            .clickable { vm.playIndex(i) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Cover(e.cover, Modifier.size(48.dp), 8.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            // 26.12.17：播放列表每行超长也跑马灯，不再硬截断
+                            MarqueeText(e.title, 16, FontWeight.Medium,
+                                Modifier.fillMaxWidth(), color = if (cur) go.primary else go.on)
+                            MarqueeText(e.artist, 13, FontWeight.Normal,
+                                Modifier.fillMaxWidth(), color = go.muted)
+                        }
                         Icon(
-                            Icons.Outlined.Close, "从播放列表移除",
-                            tint = go.muted.copy(alpha = 0.85f),
-                            modifier = Modifier.size(18.dp),
+                            Icons.Outlined.MoreVert, "拖动排序", tint = go.muted,
+                            modifier = Modifier.size(20.dp),
                         )
+                        // 26.11.68：每首歌右侧新增删除按钮，直接从播放队列移除这一首
+                        Box(
+                            Modifier.size(36.dp).clip(CircleShape)
+                                .clickable { vm.removeQueue(i) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.Close, "从播放列表移除",
+                                tint = go.muted.copy(alpha = 0.85f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
+                    Box(Modifier.fillMaxWidth().height((0.5f).dp).padding(start = 60.dp).background(go.separator))
                 }
-                Box(Modifier.fillMaxWidth().height((0.5f).dp).padding(start = 60.dp).background(go.separator))
             }
         }
     }

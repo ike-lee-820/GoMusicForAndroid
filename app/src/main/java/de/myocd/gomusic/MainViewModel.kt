@@ -3650,10 +3650,20 @@ try {
 } catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; Robustness.log("MainViewModel.prefetchCurrent", e) }
     }
 
+    /**
+     * 26.12.61：播放列表点歌切歌。原来 seekTo 越界 / 控制器状态异常时
+     * 由加固层原样重抛，异常冒到 clickable 的协程里就是「点了没反应」。
+     * 现在钳到真实队列长度、单次兜底不再冒泡，并记一行日志便于定位。
+     */
     fun playIndex(i: Int) {
-try {
-        controller?.let { it.seekTo(i, 0); it.play() }
-} catch (e: Throwable) { Robustness.log("MainViewModel.playIndex", e); throw e }
+        val c = controller ?: return
+        val n = c.mediaItemCount
+        if (n <= 0) return
+        val idx = i.coerceIn(0, n - 1)
+        runCatching {
+            c.seekTo(idx, 0)
+            c.play()
+        }.onFailure { NmLog.err("播放列表切歌失败 idx=$idx/$n", it) }
     }
 
     fun togglePlay() {
